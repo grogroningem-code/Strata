@@ -429,6 +429,10 @@ struct NcRollbackDesc {
 };
 void nc_rollback_copy(const NcRollbackDesc* d_desc, int n_desc, int accepted, size_t max_bytes, cudaStream_t stream);
 
+// Gather `n_rows` contiguous rows of `row_bytes` bytes each from `src` at indices `d_ids[0..n_rows-1]` into `dst`.
+void nc_gather_rows(const uint8_t* src, uint8_t* dst, const int32_t* d_ids,
+                    int n_rows, size_t row_bytes, cudaStream_t stream);
+
 void nc_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val, cudaStream_t stream,
                      const volatile uint32_t* d_abort_dev = nullptr,
                      uint64_t timeout_ns = 5000000000ULL,

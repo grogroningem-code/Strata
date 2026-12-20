@@ -6,6 +6,7 @@
 #include "nc_kernels.cuh"
 #include "nc_tq_kernels.cuh"
 #include "nc_kvarn_test.hpp"
+#include "nc_draft_vocab_test.hpp"
 #include "nc_mmproj.hpp"
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
@@ -3965,6 +3966,7 @@ int main(int argc, char** argv) {
     ok &= test_tq2_t_synthetic_parity();
     ok &= test_tq2_t_real_gyro_expert(gyro_expert_path, gyro_meta_path);
     ok &= strata::nemochonk::run_nc_kvarn_unit_tests() == 0;
+    ok &= run_nc_draft_vocab_tests() == 0;
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

@@ -4,6 +4,7 @@
 #include "nc_engine.hpp"
 #include "nc_kvarn.cuh"
 #include "nc_tq_kernels.cuh"
+#include "nc_draft_vocab.hpp"
 #include "nc_elastic.hpp"
 #define NC_MMPROJ_STB_IMPL
 #include "nc_mmproj.hpp"
@@ -441,6 +442,8 @@ struct GpuCtx {
     float*         d_readout_logit = nullptr;
     __nv_bfloat16* d_final_norm_w = nullptr;
     NcLinearWeight output_w;
+    NcLinearWeight draft_output_w;
+    std::vector<int32_t> h_draft_vocab;
     __nv_bfloat16* d_final_h = nullptr;
     __nv_bfloat16* d_saved_last_h = nullptr;
     __nv_bfloat16* d_mtp_concat = nullptr;
@@ -495,6 +498,8 @@ struct GpuCtx {
         cold_stage_slots = 0;
         for (void* p : allocs) cudaFree(p);
         allocs.clear();
+        draft_output_w = NcLinearWeight{};
+        h_draft_vocab.clear();
         d_had_signs.clear();
         elastic_exp_vmm.release();
         elastic_moes.clear();
@@ -3386,6 +3391,12 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         err = "Quantized KV cache (--kv q8_0/q4_0) requires head_dim % 32 == 0 (got " + std::to_string(cfg_.head_dim) + ")";
         return false;
     }
+    std::vector<int32_t> draft_vocab_ids;
+    if (!opts.mtp_draft_vocab_path.empty()) {
+        if (!nc_load_draft_vocab_file(opts.mtp_draft_vocab_path, cfg_.vocab_size, draft_vocab_ids, err)) {
+            return false;
+        }
+    }
     if (opts.load_mtp && !opts.mtp_dir.empty()) {
         if (NcGgufDir::is_gguf_path(opts.mtp_dir)) {
             if (!impl_->mtp_gguf.open(opts.mtp_dir, err)) return false;
@@ -3524,6 +3535,24 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
     const int n_blocks = cfg_.num_blocks();
     placement_ = NcPlacementSummary{};
+    size_t draft_head_est_bytes = 0;
+    if (opts.load_mtp && cfg_.has_mtp && !draft_vocab_ids.empty()) {
+        NcQuantType est_qt = NcQuantType::BF16;
+        if (impl_->is_gguf) {
+            if (const GgufTensorInfo* oti = impl_->gguf.find("output.weight")) {
+                est_qt = (oti->qtype == NcQuantType::MXFP4_BLK) ? NcQuantType::BF16 : oti->qtype;
+            }
+        } else if (const TensorLoc* oloc = impl_->st.find("output.weight")) {
+            if (oloc->dtype == "F8_E4M3" || oloc->dtype == "U8") est_qt = NcQuantType::FP8_B32;
+        }
+        if (!nc_draft_vocab_qtype_supported(est_qt, cfg_.dim)) {
+            err = std::string("unsupported output.weight quantization type for --mtp-draft-vocab: ") +
+                  nc_qtype_name(est_qt);
+            return false;
+        }
+        draft_head_est_bytes = nc_draft_vocab_head_bytes(est_qt, (int)draft_vocab_ids.size(), cfg_.dim);
+    }
+
     placement_.num_gpus = n_gpus;
     placement_.gpu_ids = opts.gpu_ids;
     placement_.block_start.resize((size_t)n_gpus);
@@ -3543,14 +3572,16 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         placement_.block_end[1]   = n_blocks;
     } else if (n_gpus == 2 && n_blocks == 40 &&
                std::abs((double)free_vram[0] - (double)free_vram[1]) < 0.15 * (double)std::max(free_vram[0], free_vram[1])) {
-        const int auto_split = (impl_->is_gguf && !(opts.load_mtp && cfg_.has_mtp)) ? 20 : 21;
+        int auto_split = (impl_->is_gguf && !(opts.load_mtp && cfg_.has_mtp)) ? 20 : 21;
+        // Shift one extra block off GPU 1 when a large draft head (>= 512 MiB, e.g. 64K BF16) is added.
+        if (draft_head_est_bytes >= (512ULL << 20) && auto_split < n_blocks - 1) auto_split += 1;
         placement_.block_start[0] = 0;
         placement_.block_end[0]   = auto_split;
         placement_.block_start[1] = auto_split;
         placement_.block_end[1]   = n_blocks;
     } else {
         std::vector<double> w((size_t)n_gpus, 1.0);
-        double lm_head_reserve = (double)cfg_.vocab_size * (double)cfg_.dim * 2.0 + (opts.load_mtp ? 1.8e9 : 0.0);
+        double lm_head_reserve = (double)cfg_.vocab_size * (double)cfg_.dim * 2.0 + (opts.load_mtp ? 1.8e9 : 0.0) + (double)draft_head_est_bytes;
         double wsum = 0.0;
         for (int i = 0; i < n_gpus; ++i) {
             double avail = (double)free_vram[(size_t)i] - (i == n_gpus - 1 ? lm_head_reserve : 0.0);
@@ -3640,7 +3671,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             const size_t rot_b    = (size_t)n_gpus * 2u * 4096u * (size_t)cfg_.head_dim * sizeof(float);
             kv_est += n_dsa_est * (tok_m_b + grp_m_b + stage_b) + rot_b;
         }
-        const size_t need_b = model_bytes + kv_est;
+        const size_t need_b = model_bytes + kv_est + draft_head_est_bytes;
         const size_t headroom = (sum_free_b > need_b) ? (sum_free_b - need_b) : 0;
         const bool allow_1024 = (opts.peer_device >= 0 || n_gpus > 1 || sum_free_b >= (20ULL << 30));
         if (headroom >= (8ULL << 30))                                        Tmax = 4096;
@@ -3972,6 +4003,23 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             impl_->max_eb_total = std::max(impl_->max_eb_total, m.moe.eb.total());
             m.loaded = true;
             placement_.mtp_loaded = true;
+            if (!draft_vocab_ids.empty()) {
+                auto alloc_fn = [&](size_t nb, std::string& aerr) -> uint8_t* {
+                    return gl.dev_alloc<uint8_t>(nb, aerr);
+                };
+                if (!nc_gather_draft_head(gl.output_w, draft_vocab_ids, gl.draft_output_w, alloc_fn, gl.stream, err)) {
+                    return false;
+                }
+                gl.h_draft_vocab = draft_vocab_ids;
+                const double draft_mib = (double)nc_draft_vocab_head_bytes(gl.output_w.qtype, gl.draft_output_w.N, H) / (1024.0 * 1024.0);
+                const double full_mib  = (double)nc_draft_vocab_head_bytes(gl.output_w.qtype, cfg_.vocab_size, H) / (1024.0 * 1024.0);
+                if (!opts.quiet) {
+                    std::fprintf(stderr, "[nc] MTP draft head: %d/%d tokens (%s, %.1f MiB vs %.1f MiB full)\n",
+                                 gl.draft_output_w.N, cfg_.vocab_size, nc_qtype_name(gl.output_w.qtype), draft_mib, full_mib);
+                }
+            }
+        } else if (!draft_vocab_ids.empty() && !opts.quiet) {
+            std::fprintf(stderr, "[nc] Note: --mtp-draft-vocab has no effect because MTP is not loaded\n");
         }
 
         size_t fb1 = 0;
@@ -5089,11 +5137,24 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             impl_->run_mtp_step(gl, cfg_, cur_tok, cur_h, gl.d_final_h,
                                 opts_.shortcut_overlap, opts_.promote_thresh, stats_, d > 0);
             cur_h = gl.d_final_h;
-            nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
-            nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+            if (!gl.h_draft_vocab.empty()) {
+                nc_linear_f32(gl.cublas, gl.d_final_h, gl.draft_output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+                nc_argmax_f32(gl.d_logits, gl.draft_output_w.N, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+            } else {
+                nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+                nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+            }
             int pred = 0;
-            cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
-            cudaStreamSynchronize(gl.stream);
+            NC_CUDA_CHECK(cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+            NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+            if (!gl.h_draft_vocab.empty()) {
+                if (pred < 0 || (size_t)pred >= gl.h_draft_vocab.size()) {
+                    err = "MTP draft head: argmax index " + std::to_string(pred) + " outside the " +
+                          std::to_string(gl.h_draft_vocab.size()) + "-token draft vocabulary";
+                    return false;
+                }
+                pred = gl.h_draft_vocab[(size_t)pred];
+            }
             draft_ids.push_back(pred);
             cur_tok = pred;
         }

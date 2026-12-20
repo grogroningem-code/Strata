@@ -5082,6 +5082,34 @@ void nc_rollback_copy(const NcRollbackDesc* d_desc, int n_desc, int accepted, si
     k_rollback_copy<<<dim3(gx, (unsigned)n_desc), 256, 0, stream>>>(d_desc, accepted);
 }
 
+__global__ void k_gather_rows(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst,
+                              const int32_t* __restrict__ ids, int n_rows, size_t row_bytes) {
+    const int r = (int)blockIdx.x;
+    if (r >= n_rows) return;
+    const size_t src_row = (size_t)ids[r];
+    const uint8_t* s = src + src_row * row_bytes;
+    uint8_t* d = dst + (size_t)r * row_bytes;
+    if ((((uintptr_t)s | (uintptr_t)d | row_bytes) & 15u) == 0) {
+        const uint4* s4 = reinterpret_cast<const uint4*>(s);
+        uint4* d4 = reinterpret_cast<uint4*>(d);
+        const size_t n4 = row_bytes >> 4;
+        for (size_t i = (size_t)threadIdx.x; i < n4; i += (size_t)blockDim.x) d4[i] = s4[i];
+    } else if ((((uintptr_t)s | (uintptr_t)d | row_bytes) & 3u) == 0) {
+        const uint32_t* s1 = reinterpret_cast<const uint32_t*>(s);
+        uint32_t* d1 = reinterpret_cast<uint32_t*>(d);
+        const size_t n1 = row_bytes >> 2;
+        for (size_t i = (size_t)threadIdx.x; i < n1; i += (size_t)blockDim.x) d1[i] = s1[i];
+    } else {
+        for (size_t i = (size_t)threadIdx.x; i < row_bytes; i += (size_t)blockDim.x) d[i] = s[i];
+    }
+}
+
+void nc_gather_rows(const uint8_t* src, uint8_t* dst, const int32_t* d_ids,
+                    int n_rows, size_t row_bytes, cudaStream_t stream) {
+    if (n_rows <= 0 || row_bytes == 0) return;
+    k_gather_rows<<<(unsigned)n_rows, 256, 0, stream>>>(src, dst, d_ids, n_rows, row_bytes);
+}
+
 #include "nc_trunk_fused.inc"
 
 }  // namespace strata::nemochonk
