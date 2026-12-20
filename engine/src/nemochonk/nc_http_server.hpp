@@ -3,9 +3,16 @@
 #pragma once
 
 #include "nc_engine.hpp"
+#include "nc_slot_router.hpp"
 #include "nc_tekken.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -44,6 +51,28 @@ using nc_sock_t = int;
 static constexpr nc_sock_t NC_INVALID_SOCK = -1;
 static inline void nc_close_sock(nc_sock_t s) { if (s >= 0) ::close(s); }
 #endif
+
+static inline bool nc_sock_peer_closed(nc_sock_t s) {
+    if (s == NC_INVALID_SOCK) return true;
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(s, &rfds);
+    timeval tv{0, 0};
+#ifdef _WIN32
+    int r = ::select(0, &rfds, nullptr, nullptr, &tv);
+#else
+    int r = ::select(s + 1, &rfds, nullptr, nullptr, &tv);
+#endif
+    if (r <= 0) return false;
+    char b = 0;
+#ifdef _WIN32
+    int n = ::recv(s, &b, 1, MSG_PEEK);
+    return n == 0 || (n < 0 && WSAGetLastError() != WSAEWOULDBLOCK);
+#else
+    ssize_t n = ::recv(s, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+    return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK);
+#endif
+}
 
 namespace strata::nemochonk {
 
@@ -636,6 +665,996 @@ static inline std::string extract_message_text(const JVal& content_val, std::vec
 
 } // namespace http_detail
 
+
+inline int run_openai_http_server_batched(NcEngine& eng,
+                                          const TekkenTokenizer& tok,
+                                          const NcEngineOpts& opts,
+                                          const NcHttpServerConfig& scfg,
+                                          NcSampleFn sample_fn,
+                                          nc_sock_t srv,
+                                          const std::string& model_id,
+                                          bool bind_loopback) {
+    using namespace http_detail;
+    const auto& pl = eng.placement();
+    const int n_slots = eng.num_slots();
+
+    struct PrefillOp {
+        bool is_image = false;
+        std::vector<int> ids;
+        std::vector<uint16_t> emb_bf16;
+        int len = 0;
+        int off = 0;
+        bool checkpoint_after = false;
+    };
+
+    struct HttpBatchJob {
+        uint64_t req_id = 0;
+        std::string comp_id;
+        int64_t created_ts = 0;
+        bool stream = false;
+        std::vector<int> prompt_ids;
+        std::vector<std::string> image_urls;
+        int max_tokens = 2048;
+        float temp = 0.0f;
+        float top_p = 1.0f;
+        float min_p = 0.005f;
+        int top_k = 0;
+        uint64_t seed = 42;
+        std::vector<std::string> stop_seqs;
+        std::string cors_hdrs;
+
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<int> out_tokens;
+        bool started_decode = false;
+        bool done = false;
+        bool failed = false;
+        std::string err_msg;
+        std::atomic<bool> cancelled{false};
+
+        int slot = -1;
+        int cache_n = 0;
+        int delta_n = 0;
+        double pp_ms = 0.0;
+        double tg_ms = 0.0;
+        int gen_tokens = 0;
+        double hit_pct = 0.0;
+        double mtp_pct = 0.0;
+
+        // Scheduler-thread-only fields
+        enum class Phase { Prefill, Decode } phase = Phase::Prefill;
+        std::vector<PrefillOp> prefill_ops;
+        size_t op_idx = 0;
+        std::mt19937_64 rng;
+        int last_token = -1;
+        std::chrono::steady_clock::time_point t_pp0;
+        std::chrono::steady_clock::time_point t_tg0;
+    };
+
+    struct Scheduler {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<std::shared_ptr<HttpBatchJob>> pending;
+        std::atomic<uint64_t> req_counter{0};
+        std::atomic<int> busy_slots{0};
+        std::atomic<bool> stop{false};
+    } sched;
+
+    auto now_ms = []() -> int64_t {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+
+    // Dedicated GPU scheduler thread: exclusively owns NcEngine + NcSlotRouter.
+    std::thread gpu_thread([&]() {
+        NcSlotRouter router(n_slots);
+        std::vector<std::shared_ptr<HttpBatchJob>> active((size_t)n_slots);
+        const int step_chunk = std::max(1, eng.max_chunk());
+        const int H = eng.config().dim;
+        int prefill_rr = 0;
+
+        auto finish_slot = [&](int s, bool failed, const std::string& err_msg) {
+            auto job = active[(size_t)s];
+            if (!job) return;
+            if (!failed && job->gen_tokens > 0 && job->image_urls.empty() && eng.slot_pos(s) >= 16) {
+                eng.save_prefix_checkpoint_slot(s);
+            }
+            const auto& st = eng.stats();
+            const double hit_pct = st.total_expert_lookups > 0
+                ? (100.0 * (double)(st.vram_expert_hits + st.peer_expert_hits) / (double)st.total_expert_lookups) : 0.0;
+            const double mtp_pct = st.mtp_drafted > 0
+                ? (100.0 * (double)st.mtp_accepted / (double)st.mtp_drafted) : 0.0;
+            double tg_ms = 0.0;
+            if (job->started_decode) {
+                tg_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - job->t_tg0).count();
+            }
+            {
+                std::lock_guard<std::mutex> lk(job->mu);
+                job->tg_ms = tg_ms;
+                job->hit_pct = hit_pct;
+                job->mtp_pct = mtp_pct;
+                job->failed = failed;
+                if (failed) job->err_msg = err_msg;
+                job->done = true;
+            }
+            job->cv.notify_all();
+            router.mark_idle(s, eng.slot_pos(s), eng.slot_tokens(s), now_ms(), !job->image_urls.empty());
+            router.set_checkpoints(s, eng.slot_checkpoint_tokens(s));
+            active[(size_t)s].reset();
+            sched.busy_slots.store(router.busy_count(), std::memory_order_release);
+        };
+
+        auto fail_unassigned = [](const std::shared_ptr<HttpBatchJob>& job, const std::string& msg) {
+            {
+                std::lock_guard<std::mutex> lk(job->mu);
+                job->failed = true;
+                job->err_msg = msg;
+                job->done = true;
+            }
+            job->cv.notify_all();
+        };
+
+        while (!sched.stop.load(std::memory_order_acquire)) {
+            // 1. Release any slots whose HTTP client disconnected or hit a stop condition.
+            for (int s = 0; s < n_slots; ++s) {
+                if (active[(size_t)s] && active[(size_t)s]->cancelled.load(std::memory_order_acquire)) {
+                    finish_slot(s, false, "");
+                }
+            }
+
+            // 2. Admit pending requests into idle slots via NcSlotRouter.
+            while (router.idle_count() > 0) {
+                std::shared_ptr<HttpBatchJob> job;
+                {
+                    std::lock_guard<std::mutex> lk(sched.mu);
+                    while (!sched.pending.empty() && sched.pending.front()->cancelled.load(std::memory_order_acquire)) {
+                        sched.pending.pop_front();
+                    }
+                    if (sched.pending.empty()) break;
+                    job = sched.pending.front();
+                    sched.pending.pop_front();
+                }
+
+                const int64_t t_now = now_ms();
+                int route_len = (int)job->prompt_ids.size();
+                if (!job->image_urls.empty() && eng.has_mmproj()) {
+                    int inst_split = 1;
+                    for (int i = (int)job->prompt_ids.size() - 1; i >= 0; --i) {
+                        if (job->prompt_ids[(size_t)i] == TekkenTokenizer::ID_INST) { inst_split = i + 1; break; }
+                    }
+                    route_len = std::min<int>(inst_split, (int)job->prompt_ids.size());
+                }
+                NcRouteDecision dec = router.select_slot(job->prompt_ids.data(), route_len, t_now);
+                if (dec.slot_id < 0) {
+                    std::lock_guard<std::mutex> lk(sched.mu);
+                    sched.pending.push_front(job);
+                    break;
+                }
+                const int s = dec.slot_id;
+                router.mark_busy(s, t_now);
+                sched.busy_slots.store(router.busy_count(), std::memory_order_release);
+
+                std::string err;
+                int cache_n = 0;
+                if (!job->image_urls.empty() && eng.has_mmproj()) {
+                    eng.reset_slot(s);
+                    cache_n = 0;
+                } else {
+                    cache_n = eng.reuse_prefix_slot(s, job->prompt_ids.data(), (int)job->prompt_ids.size(), err);
+                    if (cache_n < 0) {
+                        router.mark_idle(s, eng.slot_pos(s), eng.slot_tokens(s), now_ms(), !job->image_urls.empty());
+            router.set_checkpoints(s, eng.slot_checkpoint_tokens(s));
+                        sched.busy_slots.store(router.busy_count(), std::memory_order_release);
+                        fail_unassigned(job, err);
+                        continue;
+                    }
+                }
+
+                std::fprintf(stderr, "[nc-http] #%llu -> slot %d (reused %d/%zu tokens, reason=%s)\n",
+                             (unsigned long long)job->req_id, s, cache_n, job->prompt_ids.size(),
+                             nc_route_reason_name(dec.reason));
+                std::fflush(stderr);
+
+                job->slot = s;
+                job->cache_n = cache_n;
+                job->delta_n = (int)job->prompt_ids.size() - cache_n;
+                job->rng.seed(job->seed);
+                job->t_pp0 = std::chrono::steady_clock::now();
+                job->phase = HttpBatchJob::Phase::Prefill;
+                job->prefill_ops.clear();
+                job->op_idx = 0;
+
+                if (!job->image_urls.empty() && eng.has_mmproj() && cache_n == 0) {
+                    int inst_split = 1;
+                    for (int i = (int)job->prompt_ids.size() - 1; i >= 0; --i) {
+                        if (job->prompt_ids[(size_t)i] == TekkenTokenizer::ID_INST) { inst_split = i + 1; break; }
+                    }
+                    if (inst_split > 0) {
+                        PrefillOp op;
+                        op.is_image = false;
+                        op.ids.assign(job->prompt_ids.begin(), job->prompt_ids.begin() + inst_split);
+                        op.len = (int)op.ids.size();
+                        job->prefill_ops.push_back(std::move(op));
+                    }
+                    bool img_ok = true;
+                    for (const auto& u : job->image_urls) {
+                        PrefillOp img_op;
+                        img_op.is_image = true;
+                        int img_toks = 0;
+                        if (!eng.encode_image_url(u, img_op.emb_bf16, img_toks, err)) {
+                            img_ok = false;
+                            break;
+                        }
+                        if (img_toks > 0) {
+                            img_op.len = img_toks;
+                            job->prefill_ops.push_back(std::move(img_op));
+                        }
+                        PrefillOp end_op;
+                        end_op.is_image = false;
+                        end_op.ids = {TekkenTokenizer::ID_IMG_END};
+                        end_op.len = 1;
+                        job->prefill_ops.push_back(std::move(end_op));
+                    }
+                    if (!img_ok) {
+                        router.mark_idle(s, eng.slot_pos(s), eng.slot_tokens(s), now_ms(), !job->image_urls.empty());
+            router.set_checkpoints(s, eng.slot_checkpoint_tokens(s));
+                        sched.busy_slots.store(router.busy_count(), std::memory_order_release);
+                        fail_unassigned(job, err);
+                        continue;
+                    }
+                    if (inst_split < (int)job->prompt_ids.size()) {
+                        PrefillOp tail_op;
+                        tail_op.is_image = false;
+                        tail_op.ids.assign(job->prompt_ids.begin() + inst_split, job->prompt_ids.end());
+                        tail_op.len = (int)tail_op.ids.size();
+                        job->prefill_ops.push_back(std::move(tail_op));
+                    }
+                } else {
+                    const int split_pos = nc_prefix_split_pos(
+                        job->prompt_ids.data(), (int)job->prompt_ids.size(), cache_n,
+                        TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END);
+                    if (split_pos > cache_n && split_pos < (int)job->prompt_ids.size()) {
+                        PrefillOp op1;
+                        op1.is_image = false;
+                        op1.ids.assign(job->prompt_ids.begin() + cache_n, job->prompt_ids.begin() + split_pos);
+                        op1.len = (int)op1.ids.size();
+                        op1.checkpoint_after = true;
+                        job->prefill_ops.push_back(std::move(op1));
+
+                        PrefillOp op2;
+                        op2.is_image = false;
+                        op2.ids.assign(job->prompt_ids.begin() + split_pos, job->prompt_ids.end());
+                        op2.len = (int)op2.ids.size();
+                        job->prefill_ops.push_back(std::move(op2));
+                    } else {
+                        PrefillOp op;
+                        op.is_image = false;
+                        op.ids.assign(job->prompt_ids.begin() + cache_n, job->prompt_ids.end());
+                        op.len = (int)op.ids.size();
+                        job->prefill_ops.push_back(std::move(op));
+                    }
+                }
+                active[(size_t)s] = job;
+            }
+
+            // 3. Sleep if nothing is active or pending.
+            bool any_active = false;
+            for (int s = 0; s < n_slots; ++s) {
+                if (active[(size_t)s]) { any_active = true; break; }
+            }
+            if (!any_active) {
+                std::unique_lock<std::mutex> lk(sched.mu);
+                sched.cv.wait_for(lk, std::chrono::milliseconds(50), [&]() {
+                    return !sched.pending.empty() || sched.stop.load(std::memory_order_acquire);
+                });
+                continue;
+            }
+
+            // 4. Interleaved chunked prefill: run at most ONE chunk for one prefilling slot per tick
+            //    so active decoding slots never stall longer than one chunk.
+            int pf_slot = -1;
+            for (int k = 0; k < n_slots; ++k) {
+                int s = (prefill_rr + k) % n_slots;
+                if (active[(size_t)s] && active[(size_t)s]->phase == HttpBatchJob::Phase::Prefill) {
+                    pf_slot = s;
+                    prefill_rr = (s + 1) % n_slots;
+                    break;
+                }
+            }
+            if (pf_slot >= 0) {
+                auto job = active[(size_t)pf_slot];
+                if (job->cancelled.load(std::memory_order_acquire)) {
+                    finish_slot(pf_slot, false, "");
+                } else if (job->op_idx < job->prefill_ops.size()) {
+                    auto& op = job->prefill_ops[job->op_idx];
+                    const int chunk = std::min(op.len - op.off, step_chunk);
+                    const bool is_last_chunk_of_op = (op.off + chunk == op.len);
+                    const bool is_final_op = (job->op_idx + 1 == job->prefill_ops.size());
+                    const bool is_final = is_last_chunk_of_op && is_final_op;
+
+                    std::string err;
+                    int next_id = 0;
+                    bool ok = false;
+                    if (op.is_image) {
+                        std::vector<float> logits;
+                        const bool want_logits = is_final && (job->temp > 0.0f);
+                        ok = eng.forward_embeddings_bf16_slot(
+                            pf_slot, op.emb_bf16.data() + (size_t)op.off * (size_t)H, chunk,
+                            want_logits, want_logits ? &logits : nullptr,
+                            is_final ? &next_id : nullptr, err);
+                        if (ok && want_logits) {
+                            next_id = sample_fn(logits, job->temp, job->top_p, job->min_p, job->top_k, job->rng);
+                        }
+                    } else if (is_final) {
+                        ok = eng.forward_and_sample_slot(
+                            pf_slot, op.ids.data() + op.off, chunk,
+                            job->temp, job->top_p, job->min_p, job->top_k, job->rng(), &next_id, err);
+                    } else {
+                        ok = eng.forward_tokens_slot(
+                            pf_slot, op.ids.data() + op.off, chunk, false, nullptr, nullptr, err);
+                    }
+
+                    if (!ok) {
+                        finish_slot(pf_slot, true, err);
+                    } else {
+                        op.off += chunk;
+                        if (is_last_chunk_of_op) {
+                            if (op.checkpoint_after && eng.slot_pos(pf_slot) >= 16) {
+                                eng.save_prefix_checkpoint_slot(pf_slot);
+                            }
+                            job->op_idx++;
+                        }
+                        if (is_final) {
+                            job->pp_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - job->t_pp0).count();
+                            if (job->image_urls.empty() && eng.slot_pos(pf_slot) >= 16) {
+                                eng.save_prefix_checkpoint_slot(pf_slot);
+                            }
+                            job->t_tg0 = std::chrono::steady_clock::now();
+                            job->phase = HttpBatchJob::Phase::Decode;
+                            job->last_token = next_id;
+                            const bool is_eos = (next_id == TekkenTokenizer::ID_EOS);
+                            if (!is_eos) job->gen_tokens++;
+                            {
+                                std::lock_guard<std::mutex> lk(job->mu);
+                                job->started_decode = true;
+                                job->out_tokens.push_back(next_id);
+                            }
+                            job->cv.notify_all();
+                            if (is_eos || job->gen_tokens >= job->max_tokens || eng.slot_pos(pf_slot) >= opts.max_ctx) {
+                                finish_slot(pf_slot, false, "");
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 5. Batched decode across all active decoding slots in ONE forward pass.
+            std::vector<int> mtp_slots;
+            std::vector<int> plain_slots;
+            for (int s = 0; s < n_slots; ++s) {
+                auto& job = active[(size_t)s];
+                if (!job || job->phase != HttpBatchJob::Phase::Decode) continue;
+                if (job->cancelled.load(std::memory_order_acquire)) {
+                    finish_slot(s, false, "");
+                    continue;
+                }
+                if (job->gen_tokens >= job->max_tokens || eng.slot_pos(s) >= opts.max_ctx) {
+                    finish_slot(s, false, "");
+                    continue;
+                }
+                const bool use_mtp = (pl.mtp_loaded || opts.lookup_min_match > 0) &&
+                                     (job->temp <= 0.0f || opts.mtp_sample);
+                if (use_mtp) mtp_slots.push_back(s);
+                else plain_slots.push_back(s);
+            }
+
+            if (!mtp_slots.empty()) {
+                std::vector<NcMtpBatchSlot> mb(mtp_slots.size());
+                std::vector<NcSamplingParams> sps(mtp_slots.size());
+                for (size_t i = 0; i < mtp_slots.size(); ++i) {
+                    auto& job = active[(size_t)mtp_slots[i]];
+                    mb[i].slot = mtp_slots[i];
+                    mb[i].last_token = job->last_token;
+                    mb[i].depth = opts.mtp_depth;
+                    if (job->temp > 0.0f) {
+                        sps[i] = NcSamplingParams{job->temp, job->top_p, job->min_p, job->top_k};
+                        mb[i].sp = &sps[i];
+                        mb[i].rng = &job->rng;
+                    }
+                }
+                std::string err;
+                if (!eng.step_mtp_batch(mb, err)) {
+                    for (int s : mtp_slots) finish_slot(s, true, err);
+                } else {
+                    for (size_t i = 0; i < mtp_slots.size(); ++i) {
+                        const int s = mtp_slots[i];
+                        auto& job = active[(size_t)s];
+                        bool slot_done = false;
+                        {
+                            std::lock_guard<std::mutex> lk(job->mu);
+                            for (int tid : mb[i].out_tokens) {
+                                job->out_tokens.push_back(tid);
+                                if (tid == TekkenTokenizer::ID_EOS) {
+                                    slot_done = true;
+                                    break;
+                                }
+                                job->gen_tokens++;
+                                job->last_token = tid;
+                                if (job->gen_tokens >= job->max_tokens || eng.slot_pos(s) >= opts.max_ctx) {
+                                    slot_done = true;
+                                    break;
+                                }
+                            }
+                        }
+                        job->cv.notify_all();
+                        if (slot_done || job->cancelled.load(std::memory_order_acquire)) {
+                            finish_slot(s, false, "");
+                        }
+                    }
+                }
+            }
+
+            if (!plain_slots.empty()) {
+                const size_t B = plain_slots.size();
+                std::vector<int> tok_in(B);
+                std::vector<int> greedy_out(B, 0);
+                std::vector<std::vector<float>> logits_out(B);
+                std::vector<NcBatchItem> items(B);
+                for (size_t i = 0; i < B; ++i) {
+                    auto& job = active[(size_t)plain_slots[i]];
+                    tok_in[i] = job->last_token;
+                    items[i].slot = plain_slots[i];
+                    items[i].token_ids = &tok_in[i];
+                    items[i].count = 1;
+                    items[i].need_full_logits = (job->temp > 0.0f);
+                    items[i].out_last_logits = (job->temp > 0.0f) ? &logits_out[i] : nullptr;
+                    items[i].out_greedy_id = (job->temp <= 0.0f) ? &greedy_out[i] : nullptr;
+                }
+                std::string err;
+                if (!eng.forward_batch(items, err)) {
+                    for (int s : plain_slots) finish_slot(s, true, err);
+                } else {
+                    for (size_t i = 0; i < B; ++i) {
+                        const int s = plain_slots[i];
+                        auto& job = active[(size_t)s];
+                        const int tid = (job->temp > 0.0f)
+                            ? sample_fn(logits_out[i], job->temp, job->top_p, job->min_p, job->top_k, job->rng)
+                            : greedy_out[i];
+                        const bool is_eos = (tid == TekkenTokenizer::ID_EOS);
+                        if (!is_eos) {
+                            job->gen_tokens++;
+                            job->last_token = tid;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(job->mu);
+                            job->out_tokens.push_back(tid);
+                        }
+                        job->cv.notify_all();
+                        if (is_eos || job->gen_tokens >= job->max_tokens || eng.slot_pos(s) >= opts.max_ctx ||
+                            job->cancelled.load(std::memory_order_acquire)) {
+                            finish_slot(s, false, "");
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    auto handle_client = [&](nc_sock_t cli) {
+        int nodelay = 1;
+        ::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+#ifdef _WIN32
+        DWORD rcv_to = 30000;
+        ::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcv_to), sizeof(rcv_to));
+        ::setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&rcv_to), sizeof(rcv_to));
+#else
+        timeval rcv_to{30, 0};
+        ::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &rcv_to, sizeof(rcv_to));
+        ::setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, &rcv_to, sizeof(rcv_to));
+#endif
+
+        HttpRequest req;
+        if (!read_http_request(cli, req)) {
+            nc_close_sock(cli);
+            return;
+        }
+
+        std::string req_origin;
+        if (auto oit = req.headers.find("origin"); oit != req.headers.end()) req_origin = oit->second;
+        const std::string cors_hdrs = build_cors_headers(bind_loopback, req_origin);
+
+        if (req.method == "OPTIONS") {
+            std::string resp =
+                "HTTP/1.1 204 No Content\r\n" +
+                cors_hdrs +
+                "Content-Length: 0\r\nConnection: close\r\n\r\n";
+            send_str(cli, resp);
+            nc_close_sock(cli);
+            return;
+        }
+
+        if (req.method == "GET" && (req.path == "/health" || req.path == "/v1/health")) {
+            std::ostringstream oss;
+            oss << "{\"status\":\"ok\",\"arch\":\"nemochonk\",\"model\":\"" << json_escape(model_id)
+                << "\",\"gpus\":" << pl.num_gpus
+                << ",\"peer_device\":" << opts.peer_device
+                << ",\"peer_direct\":" << opts.peer_direct_signal
+                << ",\"mtp\":" << (pl.mtp_loaded ? "true" : "false")
+                << ",\"mtp_depth\":" << opts.mtp_depth
+                << ",\"max_ctx\":" << opts.max_ctx
+                << ",\"max_slots\":" << n_slots
+                << ",\"busy_slots\":" << sched.busy_slots.load(std::memory_order_acquire)
+                << ",\"vram_experts\":" << pl.total_vram_experts
+                << ",\"total_experts\":" << pl.total_moe_experts
+                << ",\"requests_served\":" << sched.req_counter.load(std::memory_order_acquire) << "}";
+            send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
+            nc_close_sock(cli);
+            return;
+        }
+
+        if (req.method == "GET" && req.path == "/props") {
+            std::ostringstream oss;
+            oss << "{\"default_generation_settings\":{\"n_ctx\":" << opts.max_ctx
+                << "},\"total_slots\":" << n_slots << ",\"arch\":\"nemochonk\",\"model_path\":\""
+                << json_escape(model_id) << "\"}";
+            send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
+            nc_close_sock(cli);
+            return;
+        }
+
+        if (req.method == "GET" && (req.path == "/v1/models" || req.path == "/models")) {
+            std::ostringstream oss;
+            oss << "{\"object\":\"list\",\"data\":[{\"id\":\"" << json_escape(model_id)
+                << "\",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"strata-nemochonk\"}]}";
+            send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
+            nc_close_sock(cli);
+            return;
+        }
+
+        if (req.method != "POST" || (req.path != "/v1/chat/completions" && req.path != "/chat/completions")) {
+            send_json_response(cli, 404, "Not Found", "{\"error\":{\"message\":\"Not found\",\"type\":\"not_found\"}}", cors_hdrs);
+            nc_close_sock(cli);
+            return;
+        }
+
+        JVal jreq;
+        JParser parser{req.body, 0};
+        if (!parser.parse_value(jreq) || jreq.type != JVal::Obj) {
+            send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
+            nc_close_sock(cli);
+            return;
+        }
+
+        const JVal* jmsgs = jreq.get("messages");
+        if (!jmsgs || jmsgs->type != JVal::Arr || jmsgs->arr.empty()) {
+            send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Missing messages array\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
+            nc_close_sock(cli);
+            return;
+        }
+        if (const JVal* jrf = jreq.get("response_format"); jrf && jrf->type != JVal::Null) {
+            const bool is_text = (jrf->type == JVal::Obj && jrf->get("type") && jrf->get("type")->as_str() == "text");
+            if (!is_text) {
+                send_json_response(cli, 400, "Bad Request",
+                    "{\"error\":{\"message\":\"response_format is not supported by standalone --port; use serve.server for structured outputs\",\"type\":\"invalid_request_error\"}}",
+                    cors_hdrs);
+                nc_close_sock(cli);
+                return;
+            }
+        }
+
+        auto job = std::make_shared<HttpBatchJob>();
+        std::vector<TekkenTokenizer::ChatMessage> msgs;
+        msgs.reserve(jmsgs->arr.size());
+        for (const auto& jm : jmsgs->arr) {
+            if (jm.type != JVal::Obj) continue;
+            TekkenTokenizer::ChatMessage m;
+            if (const auto* r = jm.get("role")) m.role = r->as_str("user");
+            if (const auto* c = jm.get("content")) m.content = extract_message_text(*c, &job->image_urls);
+            if (const auto* rc = jm.get("reasoning_content")) m.reasoning_content = rc->as_str();
+            if (const auto* tcs = jm.get("tool_calls"); tcs && tcs->type == JVal::Arr) {
+                for (const auto& jtc : tcs->arr) {
+                    if (jtc.type != JVal::Obj) continue;
+                    const JVal* jfn = jtc.get("function");
+                    const JVal* src = (jfn && jfn->type == JVal::Obj) ? jfn : &jtc;
+                    TekkenTokenizer::ToolCall tc;
+                    if (const auto* nm = src->get("name")) tc.name = nm->as_str();
+                    if (const auto* ar = src->get("arguments")) {
+                        tc.arguments = (ar->type == JVal::Str) ? ar->s : ar->dump();
+                    }
+                    if (tc.arguments.empty()) tc.arguments = "{}";
+                    if (!tc.name.empty()) m.tool_calls.push_back(std::move(tc));
+                }
+            }
+            msgs.push_back(std::move(m));
+        }
+
+        std::string tools_json;
+        const JVal* jtc_choice = jreq.get("tool_choice");
+        const bool tools_disabled = (jtc_choice && jtc_choice->type == JVal::Str && jtc_choice->s == "none");
+        if (!tools_disabled) {
+            if (const auto* jtools = jreq.get("tools"); jtools && jtools->type == JVal::Arr && !jtools->arr.empty()) {
+                tools_json = jtools->dump();
+            }
+        }
+
+        job->stream = jreq.get("stream") ? jreq.get("stream")->as_bool(false) : false;
+        job->max_tokens = scfg.default_max_tokens;
+        if (const auto* mt = jreq.get("max_completion_tokens")) job->max_tokens = mt->as_int(job->max_tokens);
+        else if (const auto* mt2 = jreq.get("max_tokens")) job->max_tokens = mt2->as_int(job->max_tokens);
+        if (job->max_tokens < 1) job->max_tokens = 1;
+
+        job->temp = jreq.get("temperature") ? (float)jreq.get("temperature")->as_num(scfg.default_temp) : scfg.default_temp;
+        job->top_p = jreq.get("top_p") ? (float)jreq.get("top_p")->as_num(scfg.default_top_p) : scfg.default_top_p;
+        job->min_p = jreq.get("min_p") ? (float)jreq.get("min_p")->as_num(scfg.default_min_p) : scfg.default_min_p;
+        job->top_k = jreq.get("top_k") ? jreq.get("top_k")->as_int(scfg.default_top_k) : scfg.default_top_k;
+        job->seed = jreq.get("seed") ? (uint64_t)std::llround(jreq.get("seed")->as_num((double)scfg.default_seed)) : scfg.default_seed;
+
+        std::string reasoning_effort = scfg.default_reasoning_effort;
+        if (const auto* re = jreq.get("reasoning_effort")) reasoning_effort = re->as_str(reasoning_effort);
+        if (const auto* ctk = jreq.get("chat_template_kwargs")) {
+            if (const auto* et = ctk->get("enable_thinking")) {
+                if (et->type == JVal::Bool && !et->b) reasoning_effort = "none";
+            }
+            if (const auto* re2 = ctk->get("reasoning_effort")) reasoning_effort = re2->as_str(reasoning_effort);
+        }
+
+        if (const auto* js = jreq.get("stop")) {
+            if (js->type == JVal::Str && !js->s.empty()) job->stop_seqs.push_back(js->s);
+            else if (js->type == JVal::Arr) {
+                for (const auto& it : js->arr) {
+                    if (it.type == JVal::Str && !it.s.empty()) job->stop_seqs.push_back(it.s);
+                }
+            }
+        }
+
+        job->prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort, tools_json);
+        if ((int)job->prompt_ids.size() >= opts.max_ctx) {
+            send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Prompt exceeds configured max_ctx\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
+            nc_close_sock(cli);
+            return;
+        }
+        const int room = opts.max_ctx - (int)job->prompt_ids.size();
+        if (job->max_tokens > room) job->max_tokens = room;
+
+        job->req_id = sched.req_counter.fetch_add(1, std::memory_order_acq_rel) + 1;
+        job->created_ts = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        job->comp_id = "chatcmpl-nc-" + std::to_string(job->created_ts) + "-" + std::to_string(job->req_id);
+        job->cors_hdrs = cors_hdrs;
+
+        {
+            std::lock_guard<std::mutex> lk(sched.mu);
+            sched.pending.push_back(job);
+        }
+        sched.cv.notify_one();
+
+        bool client_alive = true;
+        bool sse_started = false;
+        bool in_think = false;
+        bool in_tool_call = false;
+        bool in_tool_args = false;
+        std::string cur_call_name, cur_call_args;
+        struct OutToolCall { std::string id, name, arguments; };
+        std::vector<OutToolCall> tool_calls_acc;
+        std::string utf8_pending, stop_pending, reasoning_acc, content_acc;
+        int gen_cnt = 0;
+        const char* finish_reason = "length";
+        bool hit_stop_seq = false;
+
+        auto ensure_sse_started = [&]() -> bool {
+            if (!job->stream || sse_started) return client_alive;
+            sse_started = true;
+            std::string sse_hdr =
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/event-stream; charset=utf-8\r\n"
+                "Cache-Control: no-cache\r\n"
+                "X-Accel-Buffering: no\r\n" +
+                cors_hdrs +
+                "Connection: close\r\n\r\n";
+            client_alive = send_str(cli, sse_hdr);
+            if (client_alive) {
+                std::ostringstream c0;
+                c0 << "data: {\"id\":\"" << job->comp_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
+                   << job->created_ts << ",\"model\":\"" << json_escape(model_id)
+                   << "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
+                client_alive = send_str(cli, c0.str());
+            }
+            return client_alive;
+        };
+
+        auto flush_current_tool_call = [&]() -> bool {
+            if (!in_tool_call) return true;
+            in_tool_call = false;
+            in_tool_args = false;
+            if (cur_call_name.empty()) { cur_call_args.clear(); return true; }
+            OutToolCall tc;
+            const size_t idx = tool_calls_acc.size();
+            tc.id = "call_nc_" + std::to_string(job->req_id) + "_" + std::to_string(idx);
+            tc.name = std::move(cur_call_name);
+            tc.arguments = cur_call_args.empty() ? "{}" : std::move(cur_call_args);
+            cur_call_name.clear();
+            cur_call_args.clear();
+            tool_calls_acc.push_back(tc);
+            if (!job->stream) return true;
+            if (!ensure_sse_started()) return false;
+            std::ostringstream ev;
+            ev << "data: {\"id\":\"" << job->comp_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
+               << job->created_ts << ",\"model\":\"" << json_escape(model_id)
+               << "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":" << idx
+               << ",\"id\":\"" << tc.id << "\",\"type\":\"function\",\"function\":{\"name\":\""
+               << json_escape(tc.name) << "\",\"arguments\":\"" << json_escape(tc.arguments)
+               << "\"}}]},\"finish_reason\":null}]}\n\n";
+            return send_str(cli, ev.str());
+        };
+
+        auto emit_piece = [&](const std::string& piece, bool is_reasoning) -> bool {
+            if (piece.empty()) return true;
+            if (is_reasoning) reasoning_acc += piece;
+            else content_acc += piece;
+            if (!job->stream) return true;
+            if (!ensure_sse_started()) return false;
+            std::ostringstream ev;
+            ev << "data: {\"id\":\"" << job->comp_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
+               << job->created_ts << ",\"model\":\"" << json_escape(model_id)
+               << "\",\"choices\":[{\"index\":0,\"delta\":{\""
+               << (is_reasoning ? "reasoning_content" : "content") << "\":\""
+               << json_escape(piece) << "\"},\"finish_reason\":null}]}\n\n";
+            return send_str(cli, ev.str());
+        };
+
+        auto feed_visible_piece = [&](const std::string& piece) -> bool {
+            if (piece.empty()) return true;
+            if (job->stop_seqs.empty()) {
+                if (!emit_piece(piece, false)) { client_alive = false; return false; }
+                return true;
+            }
+            stop_pending += piece;
+            size_t earliest = std::string::npos;
+            for (const auto& s : job->stop_seqs) {
+                if (s.empty()) continue;
+                size_t p = stop_pending.find(s);
+                if (p != std::string::npos && (earliest == std::string::npos || p < earliest)) earliest = p;
+            }
+            if (earliest != std::string::npos) {
+                if (earliest > 0 && !emit_piece(stop_pending.substr(0, earliest), false)) client_alive = false;
+                stop_pending.clear();
+                finish_reason = "stop";
+                hit_stop_seq = true;
+                return false;
+            }
+            size_t hold = 0;
+            for (const auto& s : job->stop_seqs) {
+                if (s.size() <= 1) continue;
+                const size_t max_k = std::min(stop_pending.size(), s.size() - 1);
+                for (size_t k = max_k; k > hold; --k) {
+                    if (stop_pending.compare(stop_pending.size() - k, k, s, 0, k) == 0) { hold = k; break; }
+                }
+            }
+            size_t emit_len = stop_pending.size() - hold;
+            while (emit_len > 0 && (((unsigned char)stop_pending[emit_len] & 0xC0u) == 0x80u)) --emit_len;
+            if (emit_len > 0) {
+                std::string safe_out = stop_pending.substr(0, emit_len);
+                stop_pending.erase(0, emit_len);
+                if (!emit_piece(safe_out, false)) { client_alive = false; return false; }
+            }
+            return true;
+        };
+
+        auto flush_stop_pending = [&]() -> bool {
+            if (stop_pending.empty()) return true;
+            std::string rem = std::move(stop_pending);
+            stop_pending.clear();
+            if (!emit_piece(rem, false)) { client_alive = false; return false; }
+            return true;
+        };
+
+        auto consume_token = [&](int tid) -> bool {
+            if (tid == TekkenTokenizer::ID_EOS) { finish_reason = "stop"; return false; }
+            ++gen_cnt;
+            if (tid == TekkenTokenizer::ID_THINK) {
+                if (!utf8_pending.empty()) {
+                    bool ok_p = in_think ? emit_piece(utf8_pending, true) : feed_visible_piece(utf8_pending);
+                    utf8_pending.clear();
+                    if (!ok_p) { if (!hit_stop_seq) client_alive = false; return false; }
+                }
+                if (!in_think && !flush_stop_pending()) return false;
+                in_think = true;
+                return gen_cnt < job->max_tokens;
+            }
+            if (tid == TekkenTokenizer::ID_THINK_END) {
+                if (!utf8_pending.empty()) {
+                    if (!emit_piece(utf8_pending, in_think)) { client_alive = false; return false; }
+                    utf8_pending.clear();
+                }
+                in_think = false;
+                return gen_cnt < job->max_tokens;
+            }
+            if (!in_think && tid == TekkenTokenizer::ID_TOOL_CALLS) {
+                if (!utf8_pending.empty()) {
+                    if (in_tool_call) (in_tool_args ? cur_call_args : cur_call_name) += utf8_pending;
+                    else if (!feed_visible_piece(utf8_pending)) return false;
+                    utf8_pending.clear();
+                }
+                if (!in_tool_call && !flush_stop_pending()) return false;
+                if (!flush_current_tool_call()) { client_alive = false; return false; }
+                in_tool_call = true;
+                in_tool_args = false;
+                return gen_cnt < job->max_tokens;
+            }
+            if (!in_think && in_tool_call && tid == TekkenTokenizer::ID_ARGS) {
+                if (!utf8_pending.empty()) { cur_call_name += utf8_pending; utf8_pending.clear(); }
+                in_tool_args = true;
+                return gen_cnt < job->max_tokens;
+            }
+            utf8_pending += tok.decode_token(tid, false);
+            std::string ready = flush_complete_utf8(utf8_pending);
+            if (!ready.empty()) {
+                if (in_think) {
+                    if (!emit_piece(ready, true)) { client_alive = false; return false; }
+                } else if (in_tool_call) {
+                    (in_tool_args ? cur_call_args : cur_call_name) += ready;
+                } else {
+                    if (!feed_visible_piece(ready)) return false;
+                }
+            }
+            return gen_cnt < job->max_tokens;
+        };
+
+        bool failed = false;
+        std::string err_msg;
+        bool stop_consuming = false;
+        while (!stop_consuming) {
+            std::vector<int> batch_toks;
+            bool is_done = false;
+            {
+                std::unique_lock<std::mutex> lk(job->mu);
+                job->cv.wait_for(lk, std::chrono::milliseconds(200), [&]() {
+                    return !job->out_tokens.empty() || job->done;
+                });
+                while (!job->out_tokens.empty()) {
+                    batch_toks.push_back(job->out_tokens.front());
+                    job->out_tokens.pop_front();
+                }
+                is_done = job->done;
+                failed = job->failed;
+                if (failed) err_msg = job->err_msg;
+            }
+            if (batch_toks.empty() && !is_done) {
+                if (nc_sock_peer_closed(cli)) {
+                    client_alive = false;
+                    job->cancelled.store(true, std::memory_order_release);
+                    sched.cv.notify_one();
+                    break;
+                }
+                continue;
+            }
+            if (!batch_toks.empty() && job->stream && !sse_started) {
+                if (!ensure_sse_started()) {
+                    job->cancelled.store(true, std::memory_order_release);
+                    sched.cv.notify_one();
+                    break;
+                }
+            }
+            for (int tid : batch_toks) {
+                if (!consume_token(tid)) {
+                    stop_consuming = true;
+                    job->cancelled.store(true, std::memory_order_release);
+                    sched.cv.notify_one();
+                    break;
+                }
+            }
+            if (is_done || !client_alive) break;
+        }
+
+        if (failed && !sse_started) {
+            send_json_response(cli, 500, "Internal Server Error",
+                "{\"error\":{\"message\":\"" + json_escape(err_msg) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+            nc_close_sock(cli);
+            return;
+        }
+
+        if (client_alive && !hit_stop_seq) {
+            if (!utf8_pending.empty()) {
+                const std::string rep = "\xEF\xBF\xBD";
+                if (in_think) emit_piece(rep, true);
+                else if (in_tool_call) (in_tool_args ? cur_call_args : cur_call_name) += rep;
+                else feed_visible_piece(rep);
+                utf8_pending.clear();
+            }
+            if (in_tool_call && !flush_current_tool_call()) client_alive = false;
+            if (client_alive && !hit_stop_seq) flush_stop_pending();
+        }
+        if (!tool_calls_acc.empty() && std::string(finish_reason) == "stop") {
+            finish_reason = "tool_calls";
+        }
+
+        const int pp_total_n = (int)job->prompt_ids.size();
+        const int cache_n = job->cache_n;
+        const int pp_n = job->delta_n;
+        const double pp_ms = job->pp_ms;
+        const double tg_ms = job->tg_ms;
+        const int pred_n = std::max(0, gen_cnt - 1);
+        const double pp_tps = (double)pp_n / std::max(pp_ms / 1000.0, 1e-9);
+        const double tg_tps = (double)pred_n / std::max(tg_ms / 1000.0, 1e-9);
+
+        std::ostringstream tail;
+        tail << "\"usage\":{\"prompt_tokens\":" << pp_total_n
+             << ",\"completion_tokens\":" << gen_cnt
+             << ",\"total_tokens\":" << (pp_total_n + gen_cnt)
+             << ",\"prompt_tokens_details\":{\"cached_tokens\":" << cache_n << "}}"
+             << ",\"timings\":{\"cache_n\":" << cache_n << ",\"prompt_n\":" << pp_n
+             << ",\"prompt_ms\":" << pp_ms
+             << ",\"prompt_per_second\":" << pp_tps
+             << ",\"predicted_n\":" << pred_n
+             << ",\"predicted_ms\":" << tg_ms
+             << ",\"predicted_per_second\":" << tg_tps
+             << ",\"vram_hit_pct\":" << job->hit_pct
+             << ",\"mtp_accept_pct\":" << job->mtp_pct << "}";
+
+        if (job->stream) {
+            if (client_alive && ensure_sse_started()) {
+                std::ostringstream fin;
+                fin << "data: {\"id\":\"" << job->comp_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
+                    << job->created_ts << ",\"model\":\"" << json_escape(model_id)
+                    << "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" << finish_reason << "\"}],"
+                    << tail.str() << "}\n\ndata: [DONE]\n\n";
+                send_str(cli, fin.str());
+            }
+        } else if (client_alive) {
+            std::ostringstream body;
+            body << "{\"id\":\"" << job->comp_id << "\",\"object\":\"chat.completion\",\"created\":"
+                 << job->created_ts << ",\"model\":\"" << json_escape(model_id)
+                 << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":";
+            if (content_acc.empty() && !tool_calls_acc.empty()) body << "null";
+            else body << "\"" << json_escape(content_acc) << "\"";
+            if (!reasoning_acc.empty()) body << ",\"reasoning_content\":\"" << json_escape(reasoning_acc) << "\"";
+            if (!tool_calls_acc.empty()) {
+                body << ",\"tool_calls\":[";
+                for (size_t i = 0; i < tool_calls_acc.size(); ++i) {
+                    if (i > 0) body << ',';
+                    body << "{\"id\":\"" << json_escape(tool_calls_acc[i].id)
+                         << "\",\"type\":\"function\",\"function\":{\"name\":\""
+                         << json_escape(tool_calls_acc[i].name) << "\",\"arguments\":\""
+                         << json_escape(tool_calls_acc[i].arguments) << "\"}}";
+                }
+                body << "]";
+            }
+            body << "},\"finish_reason\":\"" << finish_reason << "\"}]," << tail.str() << "}";
+            send_json_response(cli, 200, "OK", body.str(), cors_hdrs);
+        }
+
+        std::fprintf(stderr,
+            "[nc-http] #%llu slot=%d %s pp=%d (%.1f tok/s) tg=%d (%.2f tok/s) finish=%s\n",
+            (unsigned long long)job->req_id, job->slot, job->stream ? "SSE" : "JSON",
+            pp_n, pp_tps, gen_cnt, tg_tps, finish_reason);
+        std::fflush(stderr);
+        nc_close_sock(cli);
+    };
+
+    for (;;) {
+        sockaddr_in cli_addr{};
+#ifdef _WIN32
+        int cli_len = sizeof(cli_addr);
+#else
+        socklen_t cli_len = sizeof(cli_addr);
+#endif
+        nc_sock_t cli = ::accept(srv, reinterpret_cast<sockaddr*>(&cli_addr), &cli_len);
+        if (cli == NC_INVALID_SOCK) continue;
+        std::thread(handle_client, cli).detach();
+    }
+
+    sched.stop.store(true, std::memory_order_release);
+    sched.cv.notify_all();
+    if (gpu_thread.joinable()) gpu_thread.join();
+    nc_close_sock(srv);
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    return 0;
+}
+
 inline int run_openai_http_server(NcEngine& eng,
                                   const TekkenTokenizer& tok,
                                   const NcEngineOpts& opts,
@@ -694,10 +1713,10 @@ inline int run_openai_http_server(NcEngine& eng,
     const bool bind_loopback = is_loopback_host(scfg.host);
     std::fprintf(stderr,
         "[nc-http] OpenAI-compatible HTTP+SSE server listening on http://%s:%d/v1\n"
-        "[nc-http] model=%s gpus=%d peer=%d mtp=%d (depth=%d) max_ctx=%d vram_experts=%d/%d\n"
+        "[nc-http] model=%s gpus=%d peer=%d mtp=%d (depth=%d) max_ctx=%d slots=%d vram_experts=%d/%d\n"
         "[nc-http] Strata Web UI: add OpenAI-compatible connection with base URL http://%s:%d/v1\n",
         scfg.host.c_str(), scfg.port, model_id.c_str(), pl.num_gpus, opts.peer_device,
-        (int)pl.mtp_loaded, opts.mtp_depth, opts.max_ctx, pl.total_vram_experts, pl.total_moe_experts,
+        (int)pl.mtp_loaded, opts.mtp_depth, opts.max_ctx, eng.num_slots(), pl.total_vram_experts, pl.total_moe_experts,
         scfg.host.c_str(), scfg.port);
     if (!bind_loopback) {
         std::fprintf(stderr,
@@ -706,6 +1725,10 @@ inline int run_openai_http_server(NcEngine& eng,
             scfg.host.c_str());
     }
     std::fflush(stderr);
+
+    if (eng.num_slots() > 1) {
+        return run_openai_http_server_batched(eng, tok, opts, scfg, std::move(sample_fn), srv, model_id, bind_loopback);
+    }
 
     uint64_t req_counter = 0;
 

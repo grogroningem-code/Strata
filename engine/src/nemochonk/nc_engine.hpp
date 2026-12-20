@@ -28,6 +28,7 @@ struct NcEngineOpts {
     int peer_direct_signal = -1;        // -1 = read STRATA_PEER_DIRECT_SIGNAL env (default 0), 0 = off, 1 = hardware mapped-flag handoff
     int split_block = -1;               // -1 = auto balanced split across gpu_ids
     int max_ctx = 8192;                 // max KV context length
+    int max_slots = 1;                  // --parallel / --slots: parallel conversation slots (1..8, default 1)
     int max_chunk = 0;                  // max prefill chunk size (0 = auto: 256..4096 based on VRAM headroom)
     double vram_reserve_gib = 0.375;    // safety VRAM headroom per GPU (384 MiB)
     double vram_experts_cap_gib = -1.0; // <0 = use all remaining VRAM after dense+KV+scratch
@@ -95,6 +96,8 @@ struct NcPlacementSummary {
     bool peer_direct_signal = false;
     bool mtp_loaded = false;
     bool eprof_loaded = false;
+    int max_slots = 1;
+    double slot_kv_state_mib = 0.0;     // per-slot KV + indexer + GDP + MTP state footprint
 };
 
 
@@ -270,6 +273,27 @@ inline int nc_max_verify_drafts(int requested, int max_chunk) {
     return std::max(0, std::min(requested, max_chunk - 1));
 }
 
+// One slot's contribution to a batched forward pass (decode token, MTP verify window, or interleaved prefill chunk).
+struct NcBatchItem {
+    int slot = 0;
+    const int* token_ids = nullptr;       // [count] or nullptr when emb_bf16 is provided
+    const uint16_t* emb_bf16 = nullptr;   // [count * config().dim] or nullptr when token_ids is provided
+    int count = 0;                        // >= 1
+    bool need_full_logits = false;        // if true, populate out_last_logits for the last token of this item
+    std::vector<float>* out_last_logits = nullptr;
+    int* out_greedy_id = nullptr;         // if non-null, GPU argmax token ID for the last token of this item
+};
+
+// One slot's inputs/outputs for a batched MTP / prompt-lookup speculative step.
+struct NcMtpBatchSlot {
+    int slot = 0;
+    int last_token = 0;
+    int depth = 3;
+    const NcSamplingParams* sp = nullptr; // nullptr = exact greedy verification; non-null = speculative sampling
+    std::mt19937_64* rng = nullptr;       // required when sp != nullptr
+    std::vector<int> out_tokens;          // accepted draft tokens + bonus/corrected token
+};
+
 class NcEngine {
 public:
     NcEngine();
@@ -332,6 +356,39 @@ public:
     bool step_mtp_sample(int last_token, int depth, const NcSamplingParams& sp, std::mt19937_64& rng,
                          std::vector<int>& out_tokens, std::string& err);
 
+    // ---- Parallel batch-slot API (--parallel / --slots N) ----
+    int num_slots() const { return opts_.max_slots; }
+    int slot_pos(int slot) const;
+    const std::vector<int>& slot_tokens(int slot) const;
+    std::vector<std::vector<int>> slot_checkpoint_tokens(int slot) const;
+    void reset_slot(int slot);
+    bool save_prefix_checkpoint_slot(int slot);
+    int reuse_prefix_slot(int slot, const int* token_ids, int prompt_len, std::string& err);
+    bool rewind_slot(int slot, int target_pos, std::string& err);
+
+    bool forward_tokens_slot(int slot, const int* token_ids, int T,
+                             bool need_full_logits,
+                             std::vector<float>* out_last_logits,
+                             int* out_greedy_id,
+                             std::string& err);
+
+    bool forward_and_sample_slot(int slot, const int* token_ids, int T,
+                                 float temp, float top_p, float min_p, int top_k,
+                                 uint64_t rng_seed, int* out_id, std::string& err);
+
+    bool forward_embeddings_bf16_slot(int slot, const uint16_t* emb_bf16, int T,
+                                      bool need_full_logits,
+                                      std::vector<float>* out_last_logits,
+                                      int* out_greedy_id,
+                                      std::string& err);
+
+    // Run ONE forward pass over all active slots in `items` (dense weights, LM head, and shared routed
+    // experts are read once per step; DSA attention, indexer top-k, and GDP recurrence run per slot).
+    bool forward_batch(const std::vector<NcBatchItem>& items, std::string& err);
+
+    // Batched speculative decode (MTP and/or per-slot SuffixDrafter) across active slots in one verify pass.
+    bool step_mtp_batch(std::vector<NcMtpBatchSlot>& batch, std::string& err);
+
     const NcConfig& config() const { return cfg_; }
     const NcPlacementSummary& placement() const { return placement_; }
     const NcStats& stats() const { return stats_; }
@@ -343,10 +400,13 @@ public:
 private:
     bool step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
                        std::vector<int>& out_tokens, std::string& err);
-    bool forward_input_impl(const int* token_ids, const uint16_t* emb_bf16, int T,
+    bool forward_input_impl(int slot, const int* token_ids, const uint16_t* emb_bf16, int T,
                             bool need_full_logits,
                             std::vector<float>* out_last_logits,
                             int* out_greedy_id,
+                            std::string& err);
+    bool forward_batch_impl(const std::vector<NcBatchItem>& items,
+                            bool suppress_mtp_catchup,
                             std::string& err);
 
     struct Impl;

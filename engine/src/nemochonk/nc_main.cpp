@@ -4,6 +4,7 @@
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
 #include "nc_sampling.hpp"
+#include "nc_slot_router.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -119,6 +120,8 @@ void print_usage() {
         "                         primary when both cards are alike (default 0: the order given is used)\n"
         "  --split B              Block split index for 2-GPU pipeline (default: auto=21)\n"
         "  --ctx N                Max KV context length (default: 8192)\n"
+        "  --parallel N           Max parallel chat slots 1..8 (alias --slots, default: 1; concurrent\n"
+        "                         batching requires --port; --serve runs one request at a time)\n"
         "  --chunk N              Prefill chunk size (default: 0 = auto 256..4096)\n"
         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
         "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.375)\n"
@@ -153,7 +156,8 @@ void print_usage() {
         "  --pp CSV               Prefill lengths for --bench (default: 512,2048)\n"
         "  --tg N                 Decode tokens for --bench (default: 128)\n"
         "  --repeats N            Benchmark repeats (default: 1)\n"
-        "  --serve                Run Strata engine line protocol (stdin/stdout)\n"
+        "  --serve                Run Strata engine line protocol (stdin/stdout; runs one request at a\n"
+        "                         time even with --parallel > 1; concurrent batching needs --port)\n"
         "  --port N               Run OpenAI-compatible HTTP+SSE server on port N (Strata Web UI & bench)\n"
         "  --host ADDR            Bind address for --port server (default: 127.0.0.1)\n"
         "  --served-model-name S  Model ID advertised by /v1/models (default: basename of --model)\n"
@@ -215,11 +219,15 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     for (double g : pl.expert_vram_gib) total_expert_vram_gib += g;
     const int expert_cache_mib = (int)std::llround(total_expert_vram_gib * 1024.0);
     std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d "
-                "vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=%d\n",
+                "vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=%d slots=%d\n",
                 pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, eng.max_chunk(),
                 total_gpu_experts, pl.total_moe_experts,
                 total_gpu_experts, pl.total_moe_experts, expert_cache_mib,
-                (int)pl.mtp_loaded, (int)eng.has_mmproj());
+                (int)pl.mtp_loaded, (int)eng.has_mmproj(), eng.num_slots());
+    if (eng.num_slots() > 1) {
+        std::fprintf(stderr,
+                     "[nc] Note: --serve runs requests one at a time (per-slot caches only); concurrent batching requires --port\n");
+    }
     std::printf("READY %d stop\n", eng.max_ctx());
     std::fflush(stdout);
 
@@ -277,6 +285,12 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
         }
         sq.cv.notify_all();
     });
+
+    NcSlotRouter router(eng.num_slots());
+    auto serve_now_ms = []() -> int64_t {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
 
     for (;;) {
         ServeCmd cmd;
@@ -381,6 +395,45 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             size_t effective_prompt_tokens = ids.size();
             double pp_ms = 0.0;
 
+            int slot = 0;
+            NcRouteDecision route_dec;
+            bool slot_claimed = false;
+            if (eng.num_slots() > 1) {
+                const int64_t now_ms = serve_now_ms();
+                int route_len = (int)ids.size();
+                if (!image_paths.empty()) {
+                    int first_img = -1;
+                    for (size_t i = 0; i < ids.size(); ++i) {
+                        if (ids[i] == TekkenTokenizer::ID_IMG) { first_img = (int)i; break; }
+                    }
+                    if (first_img < 0) {
+                        first_img = std::min<int>(1, (int)ids.size());
+                        for (int i = (int)ids.size() - 1; i >= 0; --i) {
+                            if (ids[(size_t)i] == TekkenTokenizer::ID_INST) { first_img = i + 1; break; }
+                        }
+                    }
+                    route_len = (first_img > 0) ? std::min<int>(first_img + 1, (int)ids.size()) : 0;
+                }
+                route_dec = router.select_slot(ids.data(), route_len, now_ms);
+                slot = (route_dec.slot_id >= 0) ? route_dec.slot_id : 0;
+                router.mark_busy(slot, now_ms);
+                slot_claimed = true;
+            }
+            struct ServeSlotGuard {
+                NcEngine& eng;
+                NcSlotRouter& router;
+                int slot;
+                bool active;
+                ~ServeSlotGuard() {
+                    if (active) {
+                        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+                        router.mark_idle(slot, eng.slot_pos(slot), eng.slot_tokens(slot), now_ms);
+                        router.set_checkpoints(slot, eng.slot_checkpoint_tokens(slot));
+                    }
+                }
+            } slot_guard{eng, router, slot, slot_claimed};
+
             if (!image_paths.empty()) {
                 if (!eng.has_mmproj()) {
                     std::printf("ERR no_mmproj\n");
@@ -449,19 +502,23 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 const int first_img_pos = replace_placeholders ? img_pos[0] : fallback_pos;
                 if (first_img_pos > 0) {
                     const int reuse_lim = std::min<int>(first_img_pos + 1, (int)ids.size());
-                    reused = eng.reuse_prefix(ids.data(), reuse_lim, err);
+                    reused = eng.reuse_prefix_slot(slot, ids.data(), reuse_lim, err);
                     if (reused < 0) {
                         std::printf("ERR %s\n", err.c_str());
                         std::fflush(stdout);
                         continue;
                     }
                     if (reused > first_img_pos) {
-                        eng.reset_state();
+                        eng.reset_slot(slot);
                         reused = 0;
                     }
                 } else {
-                    eng.reset_state();
+                    eng.reset_slot(slot);
                     reused = 0;
+                }
+                if (eng.num_slots() > 1) {
+                    std::fprintf(stderr, "[nc-serve] slot=%d reused=%d/%zu reason=%s\n",
+                                 slot, reused, effective_prompt_tokens, nc_route_reason_name(route_dec.reason));
                 }
                 if (reused > 0) {
                     std::printf("RESUME %d\n", reused);
@@ -522,11 +579,11 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         const bool want_logits = is_last && (max_new > 0) && (temp > 0.0f);
                         int* greedy_ptr = (is_last && max_new > 0) ? &next_id : nullptr;
                         bool fwd_ok = op.is_image
-                            ? eng.forward_embeddings_bf16(op.emb_ptr + (size_t)op_off * (size_t)cfg.dim,
-                                                          chunk, want_logits,
-                                                          want_logits ? &logits : nullptr, greedy_ptr, err)
-                            : eng.forward_tokens(op.ids_ptr + op_off, chunk, want_logits,
-                                                 want_logits ? &logits : nullptr, greedy_ptr, err);
+                            ? eng.forward_embeddings_bf16_slot(slot, op.emb_ptr + (size_t)op_off * (size_t)cfg.dim,
+                                                               chunk, want_logits,
+                                                               want_logits ? &logits : nullptr, greedy_ptr, err)
+                            : eng.forward_tokens_slot(slot, op.ids_ptr + op_off, chunk, want_logits,
+                                                      want_logits ? &logits : nullptr, greedy_ptr, err);
                         if (!fwd_ok) {
                             std::printf("ERR %s\n", err.c_str());
                             std::fflush(stdout);
@@ -547,11 +604,15 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 pp_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t0).count();
             } else {
-                reused = eng.reuse_prefix(ids.data(), (int)ids.size(), err);
+                reused = eng.reuse_prefix_slot(slot, ids.data(), (int)ids.size(), err);
                 if (reused < 0) {
                     std::printf("ERR %s\n", err.c_str());
                     std::fflush(stdout);
                     continue;
+                }
+                if (eng.num_slots() > 1) {
+                    std::fprintf(stderr, "[nc-serve] slot=%d reused=%d/%zu reason=%s\n",
+                                 slot, reused, ids.size(), nc_route_reason_name(route_dec.reason));
                 }
                 if (reused > 0) {
                     std::printf("RESUME %d\n", reused);
@@ -578,16 +639,16 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     const bool is_last = (off + chunk == delta);
                     const bool want_logits = is_last && (max_new > 0) && (temp > 0.0f);
                     int* greedy_ptr = (is_last && max_new > 0) ? &next_id : nullptr;
-                    if (!eng.forward_tokens(ids.data() + reused + off, chunk, want_logits,
-                                            want_logits ? &logits : nullptr, greedy_ptr, err)) {
+                    if (!eng.forward_tokens_slot(slot, ids.data() + reused + off, chunk, want_logits,
+                                                 want_logits ? &logits : nullptr, greedy_ptr, err)) {
                         std::printf("ERR %s\n", err.c_str());
                         std::fflush(stdout);
                         prefill_err = true;
                         break;
                     }
                     off += chunk;
-                    if (split_pos > 0 && reused + off == split_pos && eng.cur_pos() >= 16) {
-                        eng.save_prefix_checkpoint();
+                    if (split_pos > 0 && reused + off == split_pos && eng.slot_pos(slot) >= 16) {
+                        eng.save_prefix_checkpoint_slot(slot);
                     }
                     const double cur_pp_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t0).count();
@@ -601,8 +662,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     std::chrono::steady_clock::now() - t0).count();
             }
 
-            if (!stopped_prefill && image_paths.empty() && eng.cur_pos() >= 16) {
-                eng.save_prefix_checkpoint();
+            if (!stopped_prefill && image_paths.empty() && eng.slot_pos(slot) >= 16) {
+                eng.save_prefix_checkpoint_slot(slot);
             }
             if (stopped_prefill) {
                 const auto& pst = eng.stats();
@@ -644,7 +705,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     finish = "stop";
                     break;
                 }
-                if (gen_cnt >= max_new || eng.cur_pos() >= opts.max_ctx) {
+                if (gen_cnt >= max_new || eng.slot_pos(slot) >= opts.max_ctx) {
                     finish = "length";
                     break;
                 }
@@ -654,9 +715,21 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 }
                 if ((pl.mtp_loaded || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
                     std::vector<int> step_toks;
-                    const bool step_ok = temp <= 0.0f
-                        ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
-                        : eng.step_mtp_sample(next_id, opts.mtp_depth, sp, rng, step_toks, err);
+                    bool step_ok = false;
+                    if (slot == 0) {
+                        step_ok = temp <= 0.0f
+                            ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
+                            : eng.step_mtp_sample(next_id, opts.mtp_depth, sp, rng, step_toks, err);
+                    } else {
+                        std::vector<NcMtpBatchSlot> mb(1);
+                        mb[0].slot = slot;
+                        mb[0].last_token = next_id;
+                        mb[0].depth = opts.mtp_depth;
+                        mb[0].sp = (temp > 0.0f) ? &sp : nullptr;
+                        mb[0].rng = (temp > 0.0f) ? &rng : nullptr;
+                        step_ok = eng.step_mtp_batch(mb, err);
+                        if (step_ok) step_toks = std::move(mb[0].out_tokens);
+                    }
                     if (!step_ok) {
                         std::printf("ERR %s\n", err.c_str());
                         std::fflush(stdout);
@@ -695,7 +768,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     }
                     if (stop_loop) break;
                 } else {
-                    if (!eng.forward_and_sample(&next_id, 1, temp, top_p, min_p, top_k, rng(), &next_id, err)) {
+                    if (!eng.forward_and_sample_slot(slot, &next_id, 1, temp, top_p, min_p, top_k, rng(), &next_id, err)) {
                         std::printf("ERR %s\n", err.c_str());
                         std::fflush(stdout);
                         decode_err = true;
@@ -707,8 +780,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
             const double tg_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - tg0).count();
-            if (gen_cnt > 0 && image_paths.empty() && eng.cur_pos() >= 16) {
-                eng.save_prefix_checkpoint();
+            if (gen_cnt > 0 && image_paths.empty() && eng.slot_pos(slot) >= 16) {
+                eng.save_prefix_checkpoint_slot(slot);
             }
             const auto& st = eng.stats();
             std::printf("DONE %d %zu %.2f %.2f %s %llu %llu %d %llu %llu\n",
@@ -774,6 +847,14 @@ int main(int argc, char** argv) {
         else if (a == "--peer-auto") peer_auto = std::atoi(nx().c_str()) != 0;
         else if (a == "--split") opts.split_block = std::atoi(nx().c_str());
         else if (a == "--ctx") opts.max_ctx = std::atoi(nx().c_str());
+        else if (a == "--parallel" || a == "--slots") {
+            int n = 0;
+            if (!parse_i32_safe(nx(), n) || n < 1 || n > 8) {
+                std::fprintf(stderr, "ERROR: %s must be an integer between 1 and 8\n", a.c_str());
+                return 2;
+            }
+            opts.max_slots = n;
+        }
         else if (a == "--chunk") opts.max_chunk = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--vram-experts-gb") opts.vram_experts_cap_gib = std::atof(nx().c_str());
         else if (a == "--vram-reserve-gb") opts.vram_reserve_gib = std::atof(nx().c_str());
