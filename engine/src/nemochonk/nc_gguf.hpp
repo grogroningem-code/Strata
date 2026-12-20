@@ -43,6 +43,7 @@ enum class NcQuantType : uint8_t {
     Q4_1      = 25,  // 32 elems, 20 B
     Q5_0      = 26,  // 32 elems, 22 B
     Q5_1      = 27,  // 32 elems, 24 B
+    TQ2_T     = 28,  // GGUF type 144: 128 elems, 34 B (trellis)
     UNKNOWN   = 255
 };
 
@@ -62,6 +63,7 @@ inline bool nc_qtype_from_gguf(uint32_t gid, NcQuantType& out) noexcept {
         case 14: out = NcQuantType::Q6_K;      return true;
         case 30: out = NcQuantType::BF16;      return true;
         case 39: out = NcQuantType::MXFP4_BLK; return true;
+        case 144: out = NcQuantType::TQ2_T;    return true;
         default: out = NcQuantType::UNKNOWN;   return false;
     }
 }
@@ -87,6 +89,7 @@ inline const char* nc_qtype_name(NcQuantType qt) noexcept {
         case NcQuantType::S4_K:      return "S4_K";
         case NcQuantType::S3_K:      return "S3_K";
         case NcQuantType::S2_K:      return "S2_K";
+        case NcQuantType::TQ2_T:     return "TQ2_T";
         default:                     return "UNKNOWN";
     }
 }
@@ -104,6 +107,7 @@ inline int nc_qtype_block_elems(NcQuantType qt) noexcept {
         case NcQuantType::Q8_0:
         case NcQuantType::MXFP4_OCP:
         case NcQuantType::MXFP4_BLK: return 32;
+        case NcQuantType::TQ2_T:     return 128;
         case NcQuantType::Q2_K:
         case NcQuantType::Q3_K:
         case NcQuantType::Q4_K:
@@ -138,6 +142,7 @@ inline size_t nc_qtype_block_bytes(NcQuantType qt) noexcept {
         case NcQuantType::S4_K:      return 134;
         case NcQuantType::S3_K:      return 102;
         case NcQuantType::S2_K:      return 70;
+        case NcQuantType::TQ2_T:     return 34;   // 2B fp16 scale + 32B trellis states
         default:                     return 0;
     }
 }
@@ -161,6 +166,10 @@ inline bool nc_qtype_is_kquant(NcQuantType qt) noexcept {
 
 inline bool nc_qtype_is_sk(NcQuantType qt) noexcept {
     return qt == NcQuantType::S4_K || qt == NcQuantType::S3_K || qt == NcQuantType::S2_K;
+}
+
+inline bool nc_qtype_is_tq(NcQuantType qt) noexcept {
+    return qt == NcQuantType::TQ2_T;
 }
 
 // ---- Scalar IEEE FP16 / BF16 / UE8M0 / K-quant reference dequant helpers (CPU embedding lookup + small weights + tests) ----
@@ -383,6 +392,9 @@ inline void dequant_q5_1_block(const uint8_t* p, float* out) noexcept {
         out[i] = d * (float)x + m;
     }
 }
+// TQ2_T (GGUF type 144), 34 B / 128 elements: defined in nc_cpu_mxfp4.cpp (uses host tq_lut_f16 from ggml-common-tq.h).
+void dequant_tq2_t_block(const uint8_t* b, float* out) noexcept;
+
 inline bool dequant_row_f32(NcQuantType qt, const uint8_t* src, float* dst, int64_t K) noexcept {
     switch (qt) {
         case NcQuantType::F32:
@@ -426,6 +438,10 @@ inline bool dequant_row_f32(NcQuantType qt, const uint8_t* src, float* dst, int6
             return true;
         case NcQuantType::MXFP4_BLK:
             for (int64_t b = 0; b < K / 32; ++b) dequant_mxfp4_blk(src + b * 17, dst + b * 32);
+            return true;
+        case NcQuantType::TQ2_T:
+            if (K < 0 || (K % 128) != 0) return false;
+            for (int64_t b = 0; b < K / 128; ++b) dequant_tq2_t_block(src + b * 34, dst + b * 128);
             return true;
         default:
             return false;
@@ -635,6 +651,7 @@ public:
         auto it = meta_.find(key);
         return it == meta_.end() ? nullptr : &it->second;
     }
+    const std::unordered_map<std::string, GgufMetaVal>& meta() const { return meta_; }
     const std::unordered_map<std::string, GgufTensorInfo>& tensors() const { return tensors_; }
     const std::vector<std::string>& shard_paths() const { return shard_paths_; }
 
@@ -862,10 +879,15 @@ private:
                 err = "truncated GGUF KV entry in " + path;
                 return false;
             }
-            // Keep tokenizer tokens & types in full; skip huge tokenizer.ggml.merges array (532K strings) since Tekken uses vocab rank order!
+            // Keep tokenizer tokens/types and known prism.hadamard.* array keys in full; skip huge tokenizer.ggml.merges array (532K strings) since Tekken uses vocab rank order!
             static const char* const kTokKey = "tokenizer.ggml.tokens";
             static const char* const kTypKey = "tokenizer.ggml.token_type";
-            const bool keep_large = (std::strcmp(key.c_str(), kTokKey) == 0 || std::strcmp(key.c_str(), kTypKey) == 0);
+            const bool keep_large = (std::strcmp(key.c_str(), kTokKey) == 0 ||
+                                     std::strcmp(key.c_str(), kTypKey) == 0 ||
+                                     key == "prism.hadamard.sign_values" ||
+                                     key == "prism.hadamard.sign_widths" ||
+                                     key == "prism.hadamard.weight_names" ||
+                                     key == "prism.hadamard.inverse_weight_names");
             GgufMetaVal val;
             if (!read_meta_val(ifs, vt, val, keep_large, 0)) {
                 err = "failed parsing GGUF KV value for key " + key + " in " + path;

@@ -4,6 +4,7 @@
 #include "nc_gguf.hpp"
 
 #include <cctype>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -12,6 +13,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace strata::nemochonk {
@@ -587,6 +589,314 @@ inline bool parse_nc_config_from_gguf(const NcGgufDir& gguf, NcConfig& cfg, std:
     cfg.has_mtp = cfg.gguf_mtp_block >= 0 ||
         gguf.has("mtp.0.attn_norm.weight") || gguf.has("mtp_layers.0.attention_norm.weight");
     return true;
+}
+
+// ---- Prism Hadamard Rotation Metadata (Agention APR / Gyro GGUFs) ----
+// When active, routed expert weights W' were folded as W' = W * diag(s) * H_128^T per 128-wide block
+// along the input dimension. Runtime computes y = H_128 * (s * x) / sqrt(128) on activations before
+// quantization / matmul, where H_128 is the Sylvester-Walsh-Hadamard matrix.
+struct NcHadamardSpec {
+    bool active = false;
+    int block_size = 0;                       // 128 when active
+    bool explicit_signs = false;              // true: sign_mode=="explicit"; false: "identity"
+    std::unordered_map<int, std::vector<float>> signs_by_width; // width -> +1.0f / -1.0f
+    // Per block_idx (0..num_blocks-1): bit 0 = ffn_up_exps (w1), bit 1 = ffn_down_exps (w2)
+    std::vector<uint8_t> block_roles;
+    uint8_t mtp_roles = 0;                    // bit 0 = w1, bit 1 = w2 for embedded MTP block
+
+    bool has_w1(int blk) const noexcept {
+        return active && blk >= 0 && (size_t)blk < block_roles.size() && (block_roles[(size_t)blk] & 1u) != 0;
+    }
+    bool has_w2(int blk) const noexcept {
+        return active && blk >= 0 && (size_t)blk < block_roles.size() && (block_roles[(size_t)blk] & 2u) != 0;
+    }
+    bool mtp_has_w1() const noexcept { return active && (mtp_roles & 1u) != 0; }
+    bool mtp_has_w2() const noexcept { return active && (mtp_roles & 2u) != 0; }
+
+    const float* signs_for(int width) const noexcept {
+        if (!active || !explicit_signs) return nullptr;
+        auto it = signs_by_width.find(width);
+        return (it != signs_by_width.end()) ? it->second.data() : nullptr;
+    }
+};
+
+inline bool parse_nc_hadamard_from_meta(const std::unordered_map<std::string, GgufMetaVal>& meta,
+                                        const NcConfig& cfg,
+                                        NcHadamardSpec& out,
+                                        std::string& err) {
+    out = NcHadamardSpec{};
+    bool any_had_key = false;
+    auto is_known_had_key = [](const std::string& k) noexcept -> bool {
+        return k == "prism.hadamard.version" ||
+               k == "prism.hadamard.block_size" ||
+               k == "prism.hadamard.transform" ||
+               k == "prism.hadamard.axis" ||
+               k == "prism.hadamard.sign_mode" ||
+               k == "prism.hadamard.sign_widths" ||
+               k == "prism.hadamard.sign_values" ||
+               k == "prism.hadamard.weight_names" ||
+               k == "prism.hadamard.inverse_weight_names";
+    };
+    for (const auto& kv : meta) {
+        if (kv.first.rfind("prism.hadamard.", 0) == 0) {
+            any_had_key = true;
+            if (!is_known_had_key(kv.first)) {
+                err = "unsupported prism.hadamard metadata key '" + kv.first + "'";
+                return false;
+            }
+        }
+    }
+    if (!any_had_key) return true;
+
+    auto find_key = [&](const char* k) -> const GgufMetaVal* {
+        auto it = meta.find(k);
+        return (it != meta.end()) ? &it->second : nullptr;
+    };
+    auto is_int_type = [](uint32_t t) noexcept -> bool {
+        return t == 0 || t == 1 || t == 2 || t == 3 || t == 4 || t == 5 || t == 10 || t == 11;
+    };
+    // Narrowing-safe integer types (excludes uint64=10 so UINT64_MAX cannot wrap to -1 in int64_t)
+    auto is_narrow_safe_int_type = [](uint32_t t) noexcept -> bool {
+        return t == 0 || t == 1 || t == 2 || t == 3 || t == 4 || t == 5 || t == 11;
+    };
+
+    const GgufMetaVal* ver = find_key("prism.hadamard.version");
+    if (!ver || !is_int_type(ver->type)) {
+        err = "prism.hadamard.version is missing or not an integer";
+        return false;
+    }
+    if (ver->as_i64(-1) != 1) {
+        err = "unsupported prism.hadamard.version: " + std::to_string(ver->as_i64(-1)) + " (only 1 is supported)";
+        return false;
+    }
+
+    const GgufMetaVal* bsz = find_key("prism.hadamard.block_size");
+    if (!bsz || !is_int_type(bsz->type)) {
+        err = "prism.hadamard.block_size is missing or not an integer";
+        return false;
+    }
+    if (bsz->as_i64(0) != 128) {
+        err = "unsupported prism.hadamard.block_size: " + std::to_string(bsz->as_i64(0)) + " (only 128 is supported)";
+        return false;
+    }
+
+    const GgufMetaVal* xform = find_key("prism.hadamard.transform");
+    if (!xform || xform->type != 8) {
+        err = "prism.hadamard.transform is missing or not a string";
+        return false;
+    }
+    if (xform->str != "normalized-sylvester-walsh-hadamard") {
+        err = "unsupported prism.hadamard.transform: '" + xform->str + "'";
+        return false;
+    }
+
+    const GgufMetaVal* axis = find_key("prism.hadamard.axis");
+    if (!axis || axis->type != 8) {
+        err = "prism.hadamard.axis is missing or not a string";
+        return false;
+    }
+    if (axis->str != "input-last-dimension") {
+        err = "unsupported prism.hadamard.axis: '" + axis->str + "'";
+        return false;
+    }
+
+    const GgufMetaVal* smode = find_key("prism.hadamard.sign_mode");
+    if (!smode || smode->type != 8) {
+        err = "prism.hadamard.sign_mode is missing or not a string";
+        return false;
+    }
+    if (smode->str != "explicit" && smode->str != "identity") {
+        err = "unsupported prism.hadamard.sign_mode: '" + smode->str + "' (expected 'explicit' or 'identity')";
+        return false;
+    }
+    const bool is_explicit = (smode->str == "explicit");
+
+    if (const GgufMetaVal* inv = find_key("prism.hadamard.inverse_weight_names")) {
+        if (inv->type != 9 || inv->elem_type != 8 || !inv->arr_str.empty()) {
+            err = "unsupported prism.hadamard.inverse_weight_names (rotated embeddings are not supported)";
+            return false;
+        }
+    }
+
+    const GgufMetaVal* wnames = find_key("prism.hadamard.weight_names");
+    if (!wnames || wnames->type != 9 || wnames->elem_type != 8 || wnames->arr_str.empty()) {
+        err = "prism.hadamard.weight_names is missing, not a string array, or empty";
+        return false;
+    }
+
+    out.block_roles.assign((size_t)cfg.num_blocks(), 0);
+    out.mtp_roles = 0;
+    bool need_w1 = false, need_w2 = false;
+
+    for (const std::string& name : wnames->arr_str) {
+        if (name.rfind("blk.", 0) != 0) {
+            err = "unsupported prism.hadamard.weight_names entry '" + name +
+                  "' (only blk.<N>.ffn_{up,down}_exps.weight are supported)";
+            return false;
+        }
+        const size_t dot = name.find('.', 4);
+        if (dot == std::string::npos || dot == 4) {
+            err = "malformed prism.hadamard.weight_names entry '" + name + "'";
+            return false;
+        }
+        const std::string num_s = name.substr(4, dot - 4);
+        if (num_s.size() > 1 && num_s[0] == '0') {
+            err = "malformed block index in prism.hadamard.weight_names entry '" + name + "'";
+            return false;
+        }
+        int64_t blk_i64 = 0;
+        for (char c : num_s) {
+            if (c < '0' || c > '9') {
+                err = "malformed block index in prism.hadamard.weight_names entry '" + name + "'";
+                return false;
+            }
+            blk_i64 = blk_i64 * 10 + (c - '0');
+            if (blk_i64 > 1000000) {
+                err = "out-of-range block index in prism.hadamard.weight_names entry '" + name + "'";
+                return false;
+            }
+        }
+        const int blk = (int)blk_i64;
+        const std::string suffix = name.substr(dot + 1);
+        uint8_t bit = 0;
+        if (suffix == "ffn_up_exps.weight" || suffix == "ffn_up_exps") {
+            bit = 1u;
+            need_w1 = true;
+        } else if (suffix == "ffn_down_exps.weight" || suffix == "ffn_down_exps") {
+            bit = 2u;
+            need_w2 = true;
+        } else {
+            err = "unsupported prism.hadamard.weight_names entry '" + name +
+                  "' (only blk.<N>.ffn_{up,down}_exps.weight are supported)";
+            return false;
+        }
+
+        if (blk >= 0 && blk < cfg.num_blocks() && cfg.blocks[(size_t)blk].ffn == FfnKind::MOE) {
+            if ((out.block_roles[(size_t)blk] & bit) != 0) {
+                err = "duplicate prism.hadamard.weight_names entry '" + name + "'";
+                return false;
+            }
+            out.block_roles[(size_t)blk] |= bit;
+        } else if (cfg.gguf_mtp_block >= 0 && blk == cfg.gguf_mtp_block && cfg.mtp_is_moe) {
+            if ((out.mtp_roles & bit) != 0) {
+                err = "duplicate prism.hadamard.weight_names entry '" + name + "'";
+                return false;
+            }
+            out.mtp_roles |= bit;
+        } else {
+            err = "prism.hadamard.weight_names entry '" + name + "' does not match any MoE block";
+            return false;
+        }
+    }
+
+    if (need_w1 && (cfg.expert_latent_dim <= 0 || (cfg.expert_latent_dim % 128) != 0)) {
+        err = "prism.hadamard block_size 128 does not divide expert_latent_dim " + std::to_string(cfg.expert_latent_dim);
+        return false;
+    }
+    if (need_w2 && (cfg.expert_hidden_dim <= 0 || (cfg.expert_hidden_dim % 128) != 0)) {
+        err = "prism.hadamard block_size 128 does not divide expert_hidden_dim " + std::to_string(cfg.expert_hidden_dim);
+        return false;
+    }
+
+    if (is_explicit) {
+        const GgufMetaVal* sw = find_key("prism.hadamard.sign_widths");
+        const GgufMetaVal* sv = find_key("prism.hadamard.sign_values");
+        if (!sw || sw->type != 9 || !is_narrow_safe_int_type(sw->elem_type) || sw->arr_i64.empty()) {
+            err = "prism.hadamard.sign_widths is missing, invalid, or empty for sign_mode='explicit'";
+            return false;
+        }
+        if (!sv || sv->type != 9) {
+            err = "prism.hadamard.sign_values is missing or not an array for sign_mode='explicit'";
+            return false;
+        }
+        std::vector<float> all_signs;
+        if (is_narrow_safe_int_type(sv->elem_type)) {
+            all_signs.reserve(sv->arr_i64.size());
+            for (int64_t v : sv->arr_i64) {
+                if (v != 1 && v != -1) {
+                    err = "prism.hadamard.sign_values contains invalid value " + std::to_string(v) + " (expected +1 or -1)";
+                    return false;
+                }
+                all_signs.push_back((float)v);
+            }
+        } else if (sv->elem_type == 6 || sv->elem_type == 12) {
+            all_signs.reserve(sv->arr_f64.size());
+            for (double v : sv->arr_f64) {
+                if (v != 1.0 && v != -1.0) {
+                    err = "prism.hadamard.sign_values contains invalid float value (expected +1 or -1)";
+                    return false;
+                }
+                all_signs.push_back((float)v);
+            }
+        } else {
+            err = "prism.hadamard.sign_values has unsupported element type " + std::to_string(sv->elem_type);
+            return false;
+        }
+
+        uint64_t total_w = 0;
+        for (int64_t w : sw->arr_i64) {
+            if (w <= 0 || (w % 128) != 0 || w > (int64_t)INT_MAX) {
+                err = "invalid width " + std::to_string(w) + " in prism.hadamard.sign_widths";
+                return false;
+            }
+            if (out.signs_by_width.find((int)w) != out.signs_by_width.end()) {
+                err = "duplicate width " + std::to_string(w) + " in prism.hadamard.sign_widths";
+                return false;
+            }
+            if (total_w > UINT64_MAX - (uint64_t)w) {
+                err = "prism.hadamard.sign_widths sum overflow";
+                return false;
+            }
+            total_w += (uint64_t)w;
+            out.signs_by_width[(int)w] = {};
+        }
+        if (total_w != (uint64_t)all_signs.size()) {
+            err = "prism.hadamard.sign_widths sum (" + std::to_string(total_w) +
+                  ") != sign_values length (" + std::to_string(all_signs.size()) + ")";
+            return false;
+        }
+        size_t off = 0;
+        for (int64_t w : sw->arr_i64) {
+            out.signs_by_width[(int)w].assign(all_signs.begin() + (ptrdiff_t)off,
+                                              all_signs.begin() + (ptrdiff_t)(off + (size_t)w));
+            off += (size_t)w;
+        }
+        if (need_w1 && out.signs_by_width.find(cfg.expert_latent_dim) == out.signs_by_width.end()) {
+            err = "prism.hadamard has no sign vector for expert_latent_dim=" + std::to_string(cfg.expert_latent_dim);
+            return false;
+        }
+        if (need_w2 && out.signs_by_width.find(cfg.expert_hidden_dim) == out.signs_by_width.end()) {
+            err = "prism.hadamard has no sign vector for expert_hidden_dim=" + std::to_string(cfg.expert_hidden_dim);
+            return false;
+        }
+    } else {
+        if (const GgufMetaVal* sw = find_key("prism.hadamard.sign_widths")) {
+            if (sw->type != 9 || !is_narrow_safe_int_type(sw->elem_type) || !sw->arr_i64.empty()) {
+                err = "prism.hadamard.sign_widths must be absent or an empty integer array when sign_mode='identity'";
+                return false;
+            }
+        }
+        if (const GgufMetaVal* sv = find_key("prism.hadamard.sign_values")) {
+            const bool empty_int = is_narrow_safe_int_type(sv->elem_type) && sv->arr_i64.empty();
+            const bool empty_flt = (sv->elem_type == 6 || sv->elem_type == 12) && sv->arr_f64.empty();
+            if (sv->type != 9 || !(empty_int || empty_flt)) {
+                err = "prism.hadamard.sign_values must be absent or an empty numeric array when sign_mode='identity'";
+                return false;
+            }
+        }
+    }
+
+    out.active = true;
+    out.block_size = 128;
+    out.explicit_signs = is_explicit;
+    return true;
+}
+
+inline bool parse_nc_hadamard_from_gguf(const NcGgufDir& gguf,
+                                        const NcConfig& cfg,
+                                        NcHadamardSpec& out,
+                                        std::string& err) {
+    return parse_nc_hadamard_from_meta(gguf.meta(), cfg, out, err);
 }
 
 }  // namespace strata::nemochonk

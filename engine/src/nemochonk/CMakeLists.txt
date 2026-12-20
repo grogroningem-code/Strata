@@ -99,6 +99,7 @@ set(_nc_core_srcs
   nc_cpu_mxfp4.cpp
   nc_kernels.cu
   nc_kquant_kernels.cu
+  nc_tq_kernels.cu
   nc_engine.cu
 )
 if(_nc_is_x86)
@@ -124,7 +125,7 @@ target_include_directories(nemochonk_core PUBLIC
 )
 if(NEMOCHONK_HIP)
   set(_nc_hip_compat "${_engine_root}/include/strata/hip_compat")
-  set_source_files_properties(nc_kernels.cu nc_kquant_kernels.cu nc_engine.cu nc_main.cpp nc_unit_test.cpp PROPERTIES LANGUAGE HIP)
+  set_source_files_properties(nc_kernels.cu nc_kquant_kernels.cu nc_tq_kernels.cu nc_engine.cu nc_main.cpp nc_unit_test.cpp PROPERTIES LANGUAGE HIP)
   target_include_directories(nemochonk_core BEFORE PUBLIC "${_nc_hip_compat}")
   target_compile_definitions(nemochonk_core PUBLIC STRATA_USE_HIP=1)
   # The shim renames the CUDA runtime to HIP; force-include it into every host and device source, as the main engine does.

@@ -466,6 +466,72 @@ void nc_q8_0_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* con
 #endif
 }
 
+void nc_tq2_t_row_multi_tok_avx2_impl(const int16_t* table, const uint8_t* row,
+                                      const NcCpuActQ8_1* const* act_ptrs,
+                                      int cnt, int K, float* out_m) noexcept {
+    if (!table || !row || !act_ptrs || !out_m || cnt <= 0 || cnt > 8 || K <= 0 || (K & 127) != 0) return;
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    const int nb = K >> 7;
+    auto ld_row = [&](uint32_t s) noexcept -> long long {
+        long long w;
+        std::memcpy(&w, table + 4u * s, sizeof(w));
+        return w;
+    };
+    auto rows4 = [&](uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3) noexcept -> __m256i {
+        return _mm256_set_epi64x(ld_row(s3), ld_row(s2), ld_row(s1), ld_row(s0));
+    };
+    auto tq_st = [](const uint8_t* qs, int t) noexcept -> uint32_t {
+        return (((uint32_t)qs[(t + 31) & 31] << 8) | (uint32_t)qs[t]) & 0x7FFFu;
+    };
+
+    __m128 acc[8];
+    for (int m = 0; m < cnt; ++m) acc[m] = _mm_setzero_ps();
+
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* blk = row + (size_t)i * 34u;
+        const uint8_t* qs = blk + 2;
+        __m256i wv[8];
+#if defined(__GNUC__)
+#pragma GCC unroll 8
+#endif
+        for (int g = 0; g < 8; ++g) {
+            wv[g] = rows4(tq_st(qs, 4 * g + 0), tq_st(qs, 4 * g + 1),
+                          tq_st(qs, 4 * g + 2), tq_st(qs, 4 * g + 3));
+        }
+        const __m128 dx = _mm_set1_ps(fp16_u16_to_f32_avx2(rd_u16_avx2(blk)));
+        for (int m = 0; m < cnt; ++m) {
+            const NcCpuActQ8_1* a = act_ptrs[m] + 4 * i;
+            const __m256i q0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a[0].qs)));
+            const __m256i q1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a[0].qs + 16)));
+            const __m256i q2 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a[1].qs)));
+            const __m256i q3 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a[1].qs + 16)));
+            const __m256i q4 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a[2].qs)));
+            const __m256i q5 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a[2].qs + 16)));
+            const __m256i q6 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a[3].qs)));
+            const __m256i q7 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a[3].qs + 16)));
+
+            const __m256i p0 = _mm256_add_epi32(_mm256_madd_epi16(wv[0], q0), _mm256_madd_epi16(wv[1], q1));
+            const __m256i p1 = _mm256_add_epi32(_mm256_madd_epi16(wv[2], q2), _mm256_madd_epi16(wv[3], q3));
+            const __m256i p2 = _mm256_add_epi32(_mm256_madd_epi16(wv[4], q4), _mm256_madd_epi16(wv[5], q5));
+            const __m256i p3 = _mm256_add_epi32(_mm256_madd_epi16(wv[6], q6), _mm256_madd_epi16(wv[7], q7));
+
+            const __m256i h = _mm256_hadd_epi32(_mm256_hadd_epi32(p0, p1), _mm256_hadd_epi32(p2, p3));
+            const __m128i s = _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
+            const __m128 da = _mm_set_ps(a[3].d, a[2].d, a[1].d, a[0].d);
+            acc[m] = _mm_fmadd_ps(_mm_cvtepi32_ps(s), _mm_mul_ps(dx, da), acc[m]);
+        }
+    }
+    for (int m = 0; m < cnt; ++m) {
+        alignas(16) float v[4];
+        _mm_store_ps(v, acc[m]);
+        out_m[m] = ((v[0] + v[1]) + (v[2] + v[3])) * (1.0f / 8192.0f);
+    }
+#else
+    (void)table;
+    nc_tq2_t_row_multi_tok_scalar(row, act_ptrs, cnt, K, out_m);
+#endif
+}
+
 void nc_f32_to_bf16_avx2_impl(const float* src, uint16_t* dst, size_t n) noexcept {
     size_t i = 0;
     const __m256i v_abs_mask = _mm256_set1_epi32(0x7FFFFFFF);

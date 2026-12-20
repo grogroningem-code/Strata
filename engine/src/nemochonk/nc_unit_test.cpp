@@ -4,11 +4,15 @@
 #include "nc_engine.hpp"
 #include "nc_elastic.hpp"
 #include "nc_kernels.cuh"
+#include "nc_tq_kernels.cuh"
 #include "nc_mmproj.hpp"
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
 
 #include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <climits>
 #include <cmath>
 #include <limits>
 #include <cstdio>
@@ -2954,8 +2958,966 @@ static bool test_decode_serve_path() {
     return ok;
 }
 
-int main() {
+// ============================================================================
+// TQ2_T (GGUF type 144) + Prism Hadamard-128 Unit Tests (Synthetic & Real Gyro)
+// ============================================================================
+static void dense_hadamard_128_ref(const float* in, float* out, int n, const float* signs) {
+    const double inv_sqrt128 = 1.0 / std::sqrt(128.0);
+    for (int base = 0; base < n; base += 128) {
+        double tmp[128];
+        for (int c = 0; c < 128; ++c) {
+            tmp[c] = (double)in[base + c] * (signs ? (double)signs[base + c] : 1.0);
+        }
+        for (int r = 0; r < 128; ++r) {
+            double acc = 0.0;
+            for (int c = 0; c < 128; ++c) {
+                uint32_t p = (uint32_t)(r & c);
+                p ^= p >> 4;
+                p ^= p >> 2;
+                p ^= p >> 1;
+                acc += (p & 1u) ? -tmp[c] : tmp[c];
+            }
+            out[base + r] = (float)(acc * inv_sqrt128);
+        }
+    }
+}
+
+static float clamped_relu2_ref(float x, float clamp_scale) {
+    if (x <= 0.0f) return 0.0f;
+    float c = clamp_scale * std::tanh(x / clamp_scale);
+    c = bf16_to_f32(f32_to_bf16(c));
+    return (c > 0.0f) ? bf16_to_f32(f32_to_bf16(c * c)) : 0.0f;
+}
+
+static void tq2_t_expert_scalar_ref(const uint8_t* w1_raw, const uint8_t* w2_raw,
+                                    const float* x_all, const float* weights,
+                                    int T, int L, int I, float clamp_scale,
+                                    bool had_w1, const float* s1,
+                                    bool had_w2, const float* s2,
+                                    std::vector<float>& out_ref) {
+    const size_t rb1 = nc_qtype_row_bytes(NcQuantType::TQ2_T, L);
+    const size_t rb2 = nc_qtype_row_bytes(NcQuantType::TQ2_T, I);
+    std::vector<float> w1_f32((size_t)I * L);
+    std::vector<float> w2_f32((size_t)L * I);
+    for (int r = 0; r < I; ++r) {
+        nc_dq::dequant_row_f32(NcQuantType::TQ2_T, w1_raw + (size_t)r * rb1, w1_f32.data() + (size_t)r * L, L);
+    }
+    for (int r = 0; r < L; ++r) {
+        nc_dq::dequant_row_f32(NcQuantType::TQ2_T, w2_raw + (size_t)r * rb2, w2_f32.data() + (size_t)r * I, I);
+    }
+
+    out_ref.assign((size_t)T * L, 0.0f);
+    std::vector<float> x_rot(L), h(I), h_rot(I);
+    for (int t = 0; t < T; ++t) {
+        const float* xt = x_all + (size_t)t * L;
+        if (had_w1) dense_hadamard_128_ref(xt, x_rot.data(), L, s1);
+        else std::memcpy(x_rot.data(), xt, (size_t)L * sizeof(float));
+
+        for (int r = 0; r < I; ++r) {
+            const float* wr = w1_f32.data() + (size_t)r * L;
+            double acc = 0.0;
+            for (int c = 0; c < L; ++c) acc += (double)wr[c] * (double)x_rot[c];
+            h[r] = clamped_relu2_ref((float)acc, clamp_scale);
+        }
+
+        if (had_w2) dense_hadamard_128_ref(h.data(), h_rot.data(), I, s2);
+        else std::memcpy(h_rot.data(), h.data(), (size_t)I * sizeof(float));
+
+        for (int r = 0; r < L; ++r) {
+            const float* wr = w2_f32.data() + (size_t)r * I;
+            double acc = 0.0;
+            for (int c = 0; c < I; ++c) acc += (double)wr[c] * (double)h_rot[c];
+            out_ref[(size_t)t * L + r] = (float)(acc * (double)weights[t]);
+        }
+    }
+}
+
+struct ParityStats {
+    double cos_sim      = 0.0;
+    double rel_l2       = 0.0;
+    double max_rel_peak = 0.0; // max_i |got_i - ref_i| / (max_j |ref_j| + 1e-12)
+};
+
+static ParityStats compute_parity_stats(const float* got, const float* ref, size_t n) {
+    double dot = 0.0, ng = 0.0, nr = 0.0, diff2 = 0.0, max_abs = 0.0, max_ref = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double g = got[i], r = ref[i];
+        dot += g * r;
+        ng += g * g;
+        nr += r * r;
+        const double d = std::abs(g - r);
+        diff2 += d * d;
+        max_abs = std::max(max_abs, d);
+        max_ref = std::max(max_ref, std::abs(r));
+    }
+    ParityStats ps;
+    ps.cos_sim      = dot / (std::sqrt(ng * nr) + 1e-12);
+    ps.rel_l2       = std::sqrt(diff2) / (std::sqrt(nr) + 1e-12);
+    ps.max_rel_peak = max_abs / (max_ref + 1e-12);
+    return ps;
+}
+
+static uint16_t f32_to_fp16_simple(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    uint32_t sign = (u >> 16) & 0x8000u;
+    int exp = (int)((u >> 23) & 0xFFu) - 127 + 15;
+    uint32_t man = (u >> 13) & 0x03FFu;
+    if (exp <= 0) return (uint16_t)sign;
+    if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | man);
+}
+
+static void fill_valid_tq2_t(uint8_t* dst, int rows, int K, std::mt19937& rng) {
+    const int nblk = K / 128;
+    std::uniform_real_distribution<float> sd(0.015f, 0.045f);
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < nblk; ++b) {
+            uint8_t* blk = dst + ((size_t)r * nblk + b) * 34u;
+            uint16_t dh = f32_to_fp16_simple(sd(rng));
+            std::memcpy(blk, &dh, 2);
+            for (int i = 0; i < 32; ++i) blk[2 + i] = (uint8_t)(rng() & 0xFFu);
+        }
+    }
+}
+
+static bool test_tq2_t_gguf_and_hadamard_meta() {
+    bool ok = true;
+    NcQuantType qt = NcQuantType::UNKNOWN;
+    ok &= nc_qtype_from_gguf(144, qt) && qt == NcQuantType::TQ2_T;
+    ok &= (std::strcmp(nc_qtype_name(NcQuantType::TQ2_T), "TQ2_T") == 0);
+    ok &= (nc_qtype_block_elems(NcQuantType::TQ2_T) == 128);
+    ok &= (nc_qtype_block_bytes(NcQuantType::TQ2_T) == 34);
+    ok &= (nc_qtype_row_bytes(NcQuantType::TQ2_T, 768) == 204);
+    ok &= (nc_qtype_row_bytes(NcQuantType::TQ2_T, 4096) == 1088);
+    ok &= !nc_qtype_is_kquant(NcQuantType::TQ2_T);
+    ok &= nc_qtype_is_tq(NcQuantType::TQ2_T);
+    // dequant_row_f32 must reject non-multiple-of-128 widths for TQ2_T
+    {
+        uint8_t dummy[34] = {};
+        float dout[128] = {};
+        ok &= !nc_dq::dequant_row_f32(NcQuantType::TQ2_T, dummy, dout, 100);
+        ok &= !nc_dq::dequant_row_f32(NcQuantType::TQ2_T, dummy, dout, -128);
+    }
+
+    // Build a minimal valid NcConfig with MoE blocks 3, 4, 5 (and dense block 0)
+    NcConfig cfg;
+    cfg.expert_latent_dim = 768;
+    cfg.expert_hidden_dim = 4096;
+    cfg.gguf_mtp_block = -1;
+    cfg.blocks.resize(6);
+    for (int b = 0; b < 6; ++b) {
+        cfg.blocks[(size_t)b].block_idx = b;
+        cfg.blocks[(size_t)b].ffn = (b >= 3) ? FfnKind::MOE : FfnKind::DENSE;
+    }
+
+    // Write a minimal GGUF v3 file with 4864-element prism.hadamard.sign_values (> 4096!) and verify NcGgufDir retains it
+    const auto nonce = (unsigned long long)std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto tmp_path = (std::filesystem::temp_directory_path() /
+                           ("nc_test_tq2t_hadamard_" + std::to_string(nonce) + ".gguf")).string();
+    std::mt19937 rng(4242);
+    std::vector<int8_t> signs_all(768 + 4096);
+    for (auto& s : signs_all) s = (rng() & 1u) ? (int8_t)1 : (int8_t)-1;
+    {
+        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+        auto wr_u32 = [&](uint32_t v) { ofs.write(reinterpret_cast<const char*>(&v), 4); };
+        auto wr_u64 = [&](uint64_t v) { ofs.write(reinterpret_cast<const char*>(&v), 8); };
+        auto wr_str = [&](const std::string& s) { wr_u64(s.size()); ofs.write(s.data(), (std::streamsize)s.size()); };
+        ofs.write("GGUF", 4);
+        wr_u32(3); // version 3
+        wr_u64(0); // 0 tensors
+        wr_u64(8); // 8 kv entries
+        // 1. version = 1 (u32)
+        wr_str("prism.hadamard.version"); wr_u32(4); wr_u32(1);
+        // 2. block_size = 128 (u32)
+        wr_str("prism.hadamard.block_size"); wr_u32(4); wr_u32(128);
+        // 3. transform
+        wr_str("prism.hadamard.transform"); wr_u32(8); wr_str("normalized-sylvester-walsh-hadamard");
+        // 4. axis
+        wr_str("prism.hadamard.axis"); wr_u32(8); wr_str("input-last-dimension");
+        // 5. sign_mode
+        wr_str("prism.hadamard.sign_mode"); wr_u32(8); wr_str("explicit");
+        // 6. sign_widths = [768, 4096] (array of i32)
+        wr_str("prism.hadamard.sign_widths"); wr_u32(9); wr_u32(5); wr_u64(2);
+        int32_t sw[2] = {768, 4096};
+        ofs.write(reinterpret_cast<const char*>(sw), sizeof(sw));
+        // 7. sign_values = 4864 x int8
+        wr_str("prism.hadamard.sign_values"); wr_u32(9); wr_u32(1); wr_u64(signs_all.size());
+        ofs.write(reinterpret_cast<const char*>(signs_all.data()), (std::streamsize)signs_all.size());
+        // 8. weight_names: blk.3 up+down, blk.4 down only (blk.5 unlisted -> unrotated!)
+        const std::vector<std::string> wn = {
+            "blk.3.ffn_up_exps.weight",
+            "blk.3.ffn_down_exps.weight",
+            "blk.4.ffn_down_exps.weight"
+        };
+        wr_str("prism.hadamard.weight_names"); wr_u32(9); wr_u32(8); wr_u64(wn.size());
+        for (const auto& s : wn) wr_str(s);
+        // Pad to GGUF default 32-byte data alignment
+        const size_t pos = (size_t)ofs.tellp();
+        const size_t pad = (32u - (pos & 31u)) & 31u;
+        for (size_t i = 0; i < pad; ++i) ofs.put('\0');
+    }
+
+    NcGgufDir dir;
+    std::string err;
+    ok &= dir.open(tmp_path, err);
+    if (ok) {
+        const auto* sv = dir.get_meta("prism.hadamard.sign_values");
+        ok &= (sv != nullptr && sv->arr_i64.size() == 4864);
+        NcHadamardSpec hs;
+        ok &= parse_nc_hadamard_from_gguf(dir, cfg, hs, err);
+        ok &= hs.active && hs.block_size == 128 && hs.explicit_signs;
+        ok &= hs.has_w1(3) && hs.has_w2(3);
+        ok &= !hs.has_w1(4) && hs.has_w2(4);
+        ok &= !hs.has_w1(5) && !hs.has_w2(5);
+        const float* s768 = hs.signs_for(768);
+        const float* s4096 = hs.signs_for(4096);
+        ok &= (s768 != nullptr && s4096 != nullptr);
+        if (s768 && s4096) {
+            for (int i = 0; i < 768; ++i) ok &= (s768[i] == (float)signs_all[(size_t)i]);
+            for (int i = 0; i < 4096; ++i) ok &= (s4096[i] == (float)signs_all[(size_t)(768 + i)]);
+        }
+
+        // Negative validation tests: every malformed/unknown value must fail with a clear error message
+        auto expect_fail = [&](std::unordered_map<std::string, GgufMetaVal> m) -> bool {
+            NcHadamardSpec bad_hs;
+            std::string berr;
+            bool r = parse_nc_hadamard_from_meta(m, cfg, bad_hs, berr);
+            return !r && !berr.empty();
+        };
+        const auto base_meta = dir.meta();
+        { auto m = base_meta; m["prism.hadamard.version"].u64 = 2; ok &= expect_fail(m); }
+        { auto m = base_meta; m["prism.hadamard.block_size"].u64 = 64; ok &= expect_fail(m); }
+        { auto m = base_meta; m["prism.hadamard.transform"].str = "walsh-unknown"; ok &= expect_fail(m); }
+        { auto m = base_meta; m["prism.hadamard.axis"].str = "output-dimension"; ok &= expect_fail(m); }
+        { auto m = base_meta; m["prism.hadamard.sign_mode"].str = "random"; ok &= expect_fail(m); }
+        { auto m = base_meta; m["prism.hadamard.weight_names"].arr_str.push_back("blk.0.ffn_up.weight"); ok &= expect_fail(m); }
+        { auto m = base_meta; m["prism.hadamard.weight_names"].arr_str.push_back("blk.3.ffn_gate_exps.weight"); ok &= expect_fail(m); }
+        { auto m = base_meta; m["prism.hadamard.weight_names"].arr_str.push_back("blk.3.ffn_up_exps.weight"); ok &= expect_fail(m); }
+        { auto m = base_meta; m["prism.hadamard.sign_values"].arr_i64[10] = 0; ok &= expect_fail(m); }
+        { auto m = base_meta; m["prism.hadamard.sign_values"].arr_i64.pop_back(); ok &= expect_fail(m); }
+        { auto m = base_meta; m["prism.hadamard.sign_widths"].arr_i64 = {768}; m["prism.hadamard.sign_values"].arr_i64.resize(768); ok &= expect_fail(m); }
+        {
+            auto m = base_meta;
+            GgufMetaVal inv; inv.type = 9; inv.elem_type = 8; inv.arr_str = {"token_embd.weight"};
+            m["prism.hadamard.inverse_weight_names"] = inv;
+            ok &= expect_fail(m);
+        }
+        // Unknown extra prism.hadamard.* key must fail loudly
+        {
+            auto m = base_meta;
+            GgufMetaVal extra; extra.type = 8; extra.str = "perm";
+            m["prism.hadamard.permutation"] = extra;
+            ok &= expect_fail(m);
+        }
+        // uint64 (elem_type=10) sign_values wrapping UINT64_MAX -> -1 must fail
+        {
+            auto m = base_meta;
+            m["prism.hadamard.sign_values"].elem_type = 10;
+            ok &= expect_fail(m);
+        }
+        // identity mode with wrong-typed / non-empty sign_widths or sign_values must fail
+        {
+            auto m = base_meta;
+            m["prism.hadamard.sign_mode"].str = "identity";
+            m.erase("prism.hadamard.sign_values");
+            GgufMetaVal bad_sw; bad_sw.type = 8; bad_sw.str = "768";
+            m["prism.hadamard.sign_widths"] = bad_sw;
+            ok &= expect_fail(m);
+        }
+        {
+            auto m = base_meta;
+            m["prism.hadamard.sign_mode"].str = "identity";
+            m.erase("prism.hadamard.sign_widths");
+            GgufMetaVal bad_sv; bad_sv.type = 9; bad_sv.elem_type = 8; bad_sv.arr_str = {"bad"};
+            m["prism.hadamard.sign_values"] = bad_sv;
+            ok &= expect_fail(m);
+        }
+        // Valid identity mode
+        {
+            auto m = base_meta;
+            m["prism.hadamard.sign_mode"].str = "identity";
+            m.erase("prism.hadamard.sign_widths");
+            m.erase("prism.hadamard.sign_values");
+            NcHadamardSpec id_hs;
+            std::string ierr;
+            ok &= parse_nc_hadamard_from_meta(m, cfg, id_hs, ierr);
+            ok &= id_hs.active && !id_hs.explicit_signs && id_hs.signs_for(768) == nullptr;
+        }
+    }
+    dir.close();
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
+
+    std::printf("[%s] TQ2_T GGUF type 144 + prism.hadamard.* (4864 signs + 16 negative checks): %s\n",
+                ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : err.c_str());
+    return ok;
+}
+
+static bool run_tq2_t_expert_parity_case(const char* label,
+                                         const uint8_t* w1_raw, const uint8_t* w2_raw,
+                                         int L, int I, int T,
+                                         bool had_w1, const float* h_s1,
+                                         bool had_w2, const float* h_s2,
+                                         uint32_t seed,
+                                         bool check_unrot_divergence) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+    std::vector<uint16_t> h_lat_bf16((size_t)T * L);
+    std::vector<float> h_lat_f32((size_t)T * L);
+    for (int i = 0; i < T * L; ++i) {
+        h_lat_bf16[i] = f32_to_bf16(nd(rng));
+        h_lat_f32[i]  = bf16_to_f32(h_lat_bf16[i]);
+    }
+    std::vector<int32_t> tok_ids(T);
+    std::vector<float> weights(T);
+    for (int t = 0; t < T; ++t) {
+        tok_ids[t] = t;
+        weights[t] = 0.65f + 0.12f * t;
+    }
+
+    // 1. Scalar FP32 reference (dequantize type 144, exact dense Hadamard, ClampedReLU2(16))
+    std::vector<float> ref_out;
+    tq2_t_expert_scalar_ref(w1_raw, w2_raw, h_lat_f32.data(), weights.data(),
+                            T, L, I, 16.0f, had_w1, h_s1, had_w2, h_s2, ref_out);
+
+    // 2. CPU AVX2 cold-expert path (CpuMxfp4Pool::run_groups; chunk into <= 8 tokens per CpuExpertGroup)
+    std::vector<CpuExpertGroup> cpu_grps;
+    for (int off = 0; off < T; off += 8) {
+        CpuExpertGroup cg;
+        cg.fmt = ExpertFmt::TQ2_T;
+        cg.w1_qtype = NcQuantType::TQ2_T;
+        cg.w2_qtype = NcQuantType::TQ2_T;
+        cg.w1_packed = w1_raw;
+        cg.w2_packed = w2_raw;
+        cg.count = std::min(8, T - off);
+        cg.had_w1 = had_w1;
+        cg.had_w2 = had_w2;
+        cg.had_w1_signs = h_s1;
+        cg.had_w2_signs = h_s2;
+        for (int j = 0; j < cg.count; ++j) {
+            cg.token_idx[j] = tok_ids[off + j];
+            cg.weight[j]    = weights[off + j];
+        }
+        cpu_grps.push_back(cg);
+    }
+    std::vector<float> cpu_out((size_t)T * L, 0.0f);
+    CpuMxfp4Pool pool(4);
+    pool.run_groups(cpu_grps.data(), (int)cpu_grps.size(), h_lat_f32.data(), cpu_out.data(), T, L, I, 16.0f);
+
+    // 3. CUDA GPU paths: Batched (T=1 decode and T tasks) + Grouped (T tokens)
+    const size_t w1b = (size_t)I * nc_qtype_row_bytes(NcQuantType::TQ2_T, L);
+    const size_t w2b = (size_t)L * nc_qtype_row_bytes(NcQuantType::TQ2_T, I);
+    uint8_t *dw1 = nullptr, *dw2 = nullptr, *d_lat_q8 = nullptr, *d_glat_q8 = nullptr, *d_inter_q8 = nullptr;
+    __nv_bfloat16* d_lat = nullptr;
+    float *d_acc = nullptr, *d_wt = nullptr, *d_s1 = nullptr, *d_s2 = nullptr;
+    int32_t* d_tok = nullptr;
+    GpuExpertGroup* d_grp = nullptr;
+    const uint8_t **d_p1 = nullptr, **d_p2 = nullptr;
+
+    cudaError_t ce = cudaSuccess;
+    auto ck = [&](cudaError_t e) -> bool { if (e != cudaSuccess) { ce = e; return false; } return true; };
+    bool gpu_ok = true;
+    gpu_ok = gpu_ok && ck(cudaMalloc(&dw1, w1b)) && ck(cudaMalloc(&dw2, w2b));
+    gpu_ok = gpu_ok && ck(cudaMemcpy(dw1, w1_raw, w1b, cudaMemcpyHostToDevice))
+                    && ck(cudaMemcpy(dw2, w2_raw, w2b, cudaMemcpyHostToDevice));
+    gpu_ok = gpu_ok && ck(cudaMalloc(&d_lat, (size_t)T * L * 2))
+                    && ck(cudaMemcpy(d_lat, h_lat_bf16.data(), (size_t)T * L * 2, cudaMemcpyHostToDevice));
+    gpu_ok = gpu_ok && ck(cudaMalloc(&d_acc, (size_t)T * L * 4));
+    gpu_ok = gpu_ok && ck(cudaMalloc(&d_lat_q8, (size_t)T * nc_act_img_col_bytes(L)));
+    gpu_ok = gpu_ok && ck(cudaMalloc(&d_glat_q8, (size_t)T * nc_act_img_col_bytes(L)));
+    gpu_ok = gpu_ok && ck(cudaMalloc(&d_inter_q8, (size_t)T * nc_act_img_col_bytes(I)));
+    gpu_ok = gpu_ok && ck(cudaMalloc(&d_tok, (size_t)T * 4)) && ck(cudaMalloc(&d_wt, (size_t)T * 4));
+    gpu_ok = gpu_ok && ck(cudaMalloc(&d_grp, sizeof(GpuExpertGroup)));
+    gpu_ok = gpu_ok && ck(cudaMalloc(&d_p1, (size_t)T * sizeof(void*))) && ck(cudaMalloc(&d_p2, (size_t)T * sizeof(void*)));
+    if (gpu_ok && h_s1) gpu_ok = ck(cudaMalloc(&d_s1, (size_t)L * 4)) && ck(cudaMemcpy(d_s1, h_s1, (size_t)L * 4, cudaMemcpyHostToDevice));
+    if (gpu_ok && h_s2) gpu_ok = ck(cudaMalloc(&d_s2, (size_t)I * 4)) && ck(cudaMemcpy(d_s2, h_s2, (size_t)I * 4, cudaMemcpyHostToDevice));
+    gpu_ok = gpu_ok && ck(cudaMemcpy(d_tok, tok_ids.data(), (size_t)T * 4, cudaMemcpyHostToDevice))
+                    && ck(cudaMemcpy(d_wt, weights.data(), (size_t)T * 4, cudaMemcpyHostToDevice));
+
+    std::vector<float> gpu_grp((size_t)T * L, 0.0f);
+    std::vector<float> gpu_bat((size_t)T * L, 0.0f);
+    std::vector<float> gpu_bat1((size_t)L, 0.0f);
+    bool rot_check_ok = true;
+
+    if (gpu_ok) {
+        // 3a. CUDA Grouped (T tokens)
+        GpuExpertGroup hgrp{dw1, nullptr, dw2, nullptr, 0, T};
+        gpu_ok = ck(cudaMemset(d_acc, 0, (size_t)T * L * 4))
+              && ck(cudaMemcpy(d_grp, &hgrp, sizeof(hgrp), cudaMemcpyHostToDevice));
+        if (gpu_ok) {
+            nc_tq_experts_gpu_grouped(d_lat, T, d_grp, 1, T, d_tok, d_wt,
+                                      d_lat_q8, d_glat_q8, d_inter_q8, d_acc,
+                                      L, I, 16.0f, had_w1, d_s1, had_w2, d_s2, nullptr);
+            gpu_ok = ck(cudaDeviceSynchronize())
+                  && ck(cudaMemcpy(gpu_grp.data(), d_acc, (size_t)T * L * 4, cudaMemcpyDeviceToHost));
+        }
+
+        // 3b. CUDA Batched (T tasks)
+        std::vector<const uint8_t*> p1v(T, dw1), p2v(T, dw2);
+        gpu_ok = gpu_ok && ck(cudaMemset(d_acc, 0, (size_t)T * L * 4))
+                        && ck(cudaMemcpy(d_p1, p1v.data(), (size_t)T * sizeof(void*), cudaMemcpyHostToDevice))
+                        && ck(cudaMemcpy(d_p2, p2v.data(), (size_t)T * sizeof(void*), cudaMemcpyHostToDevice));
+        if (gpu_ok) {
+            nc_tq_experts_gpu_batched(d_lat, T, d_p1, d_p2, d_tok, d_wt,
+                                      d_lat_q8, d_inter_q8, d_acc,
+                                      T, L, I, 16.0f, had_w1, d_s1, had_w2, d_s2, nullptr);
+            gpu_ok = ck(cudaDeviceSynchronize())
+                  && ck(cudaMemcpy(gpu_bat.data(), d_acc, (size_t)T * L * 4, cudaMemcpyDeviceToHost));
+        }
+
+        // 3c. Explicit single-token decode batched launch (n_tasks = 1, tok 0)
+        gpu_ok = gpu_ok && ck(cudaMemset(d_acc, 0, (size_t)L * 4));
+        if (gpu_ok) {
+            nc_tq_experts_gpu_batched(d_lat, 1, d_p1, d_p2, d_tok, d_wt,
+                                      d_lat_q8, d_inter_q8, d_acc,
+                                      1, L, I, 16.0f, had_w1, d_s1, had_w2, d_s2, nullptr);
+            gpu_ok = ck(cudaDeviceSynchronize())
+                  && ck(cudaMemcpy(gpu_bat1.data(), d_acc, (size_t)L * 4, cudaMemcpyDeviceToHost));
+        }
+
+        // Optional rotation sensitivity check: running without rotation on rotated weights must diverge sharply
+        if (gpu_ok && check_unrot_divergence && (had_w1 || had_w2)) {
+            gpu_ok = ck(cudaMemset(d_acc, 0, (size_t)T * L * 4));
+            if (gpu_ok) {
+                nc_tq_experts_gpu_batched(d_lat, T, d_p1, d_p2, d_tok, d_wt,
+                                          d_lat_q8, d_inter_q8, d_acc,
+                                          T, L, I, 16.0f, false, nullptr, false, nullptr, nullptr);
+                std::vector<float> gpu_unrot((size_t)T * L);
+                gpu_ok = ck(cudaDeviceSynchronize())
+                      && ck(cudaMemcpy(gpu_unrot.data(), d_acc, (size_t)T * L * 4, cudaMemcpyDeviceToHost));
+                if (gpu_ok) {
+                    ParityStats unrot_ps = compute_parity_stats(gpu_unrot.data(), ref_out.data(), ref_out.size());
+                    rot_check_ok = (unrot_ps.cos_sim < 0.5);
+                }
+            }
+        }
+    }
+
+    if (gpu_ok) ck(cudaGetLastError());
+    if (dw1) cudaFree(dw1); if (dw2) cudaFree(dw2); if (d_lat) cudaFree(d_lat); if (d_acc) cudaFree(d_acc);
+    if (d_lat_q8) cudaFree(d_lat_q8); if (d_glat_q8) cudaFree(d_glat_q8); if (d_inter_q8) cudaFree(d_inter_q8);
+    if (d_tok) cudaFree(d_tok); if (d_wt) cudaFree(d_wt); if (d_grp) cudaFree(d_grp);
+    if (d_p1) cudaFree(d_p1); if (d_p2) cudaFree(d_p2);
+    if (d_s1) cudaFree(d_s1);
+    if (d_s2) cudaFree(d_s2);
+
+    ParityStats ps_cpu  = compute_parity_stats(cpu_out.data(), ref_out.data(), ref_out.size());
+    ParityStats ps_bat  = compute_parity_stats(gpu_bat.data(), ref_out.data(), ref_out.size());
+    ParityStats ps_grp  = compute_parity_stats(gpu_grp.data(), ref_out.data(), ref_out.size());
+    ParityStats ps_bg   = compute_parity_stats(gpu_bat.data(), gpu_grp.data(), ref_out.size());
+    ParityStats ps_b1   = compute_parity_stats(gpu_bat1.data(), gpu_bat.data(), (size_t)L);
+
+    // Thresholds aligned with existing quant suites (test_kquant_cuda_and_cpu_parity: cos > 0.999;
+    // GPU uses tq_lut_i8 0.85% RMS int8 codebook rounding, CPU uses exact 2^13 int16 state table).
+    const bool pass = gpu_ok && (ce == cudaSuccess) && rot_check_ok &&
+                      (ps_cpu.cos_sim > 0.9995 && ps_cpu.rel_l2 < 0.03 && ps_cpu.max_rel_peak < 0.05) &&
+                      (ps_bat.cos_sim > 0.999  && ps_bat.rel_l2 < 0.05 && ps_bat.max_rel_peak < 0.08) &&
+                      (ps_grp.cos_sim > 0.999  && ps_grp.rel_l2 < 0.05 && ps_grp.max_rel_peak < 0.08) &&
+                      (ps_bg.cos_sim  > 0.999999 && ps_bg.max_rel_peak < 1e-5) &&
+                      (ps_b1.cos_sim  > 0.999999 && ps_b1.max_rel_peak < 1e-5);
+    std::printf("[%s] %s | CPU(AVX2) cos=%.7f rel_l2=%.5f max_rel_peak=%.5f | CUDA_bat cos=%.7f rel_l2=%.5f max_rel_peak=%.5f | CUDA_grp cos=%.7f rel_l2=%.5f max_rel_peak=%.5f | bat_vs_grp=%.7f t1=%.7f\n",
+                pass ? "PASS/CHECK" : "FAIL", label,
+                ps_cpu.cos_sim, ps_cpu.rel_l2, ps_cpu.max_rel_peak,
+                ps_bat.cos_sim, ps_bat.rel_l2, ps_bat.max_rel_peak,
+                ps_grp.cos_sim, ps_grp.rel_l2, ps_grp.max_rel_peak,
+                ps_bg.cos_sim, ps_b1.cos_sim);
+    return pass;
+}
+
+static bool test_tq2_t_synthetic_parity() {
+    bool ok = true;
+    // 1. CPU AVX2 vs CPU scalar row-dot bit-exactness (K=768 and K=4096, cnt=5)
+    {
+        std::mt19937 rng(9911);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        double max_diff = 0.0;
+        for (int K : {768, 4096}) {
+            const int cnt = 5;
+            std::vector<uint8_t> row(nc_qtype_row_bytes(NcQuantType::TQ2_T, K));
+            fill_valid_tq2_t(row.data(), 1, K, rng);
+            std::vector<NcCpuActQ8_1> acts((size_t)cnt * (K / 32));
+            const NcCpuActQ8_1* ptrs[5];
+            std::vector<float> xf(K);
+            for (int m = 0; m < cnt; ++m) {
+                for (int i = 0; i < K; ++i) xf[i] = nd(rng);
+                nc_quant_f32_to_q8_1_cpu(xf.data(), acts.data() + (size_t)m * (K / 32), K);
+                ptrs[m] = acts.data() + (size_t)m * (K / 32);
+            }
+            float out_sc[5] = {}, out_avx[5] = {};
+            nc_tq2_t_row_multi_tok_scalar(row.data(), ptrs, cnt, K, out_sc);
+            nc_tq2_t_row_multi_tok_cpu(row.data(), ptrs, cnt, K, out_avx);
+            for (int m = 0; m < cnt; ++m) max_diff = std::max(max_diff, (double)std::abs(out_sc[m] - out_avx[m]));
+        }
+        bool pass = (max_diff < 1e-5);
+        std::printf("[%s] TQ2_T CPU %s vs scalar row-dot (K=768/4096, cnt=5): max_abs=%.2e\n",
+                    pass ? "PASS/CHECK" : "FAIL", active_mxfp4_cpu_isa(), max_diff);
+        ok &= pass;
+    }
+
+    // 2. Full Nano-shape (L=768, I=4096, T=5) synthetic expert parity: rotated, unrotated, partial/identity
+    const int L = 768, I = 4096, T = 5;
+    std::mt19937 rng(20261220);
+    std::vector<uint8_t> w1((size_t)I * nc_qtype_row_bytes(NcQuantType::TQ2_T, L));
+    std::vector<uint8_t> w2((size_t)L * nc_qtype_row_bytes(NcQuantType::TQ2_T, I));
+    fill_valid_tq2_t(w1.data(), I, L, rng);
+    fill_valid_tq2_t(w2.data(), L, I, rng);
+    std::vector<float> s1(L), s2(I);
+    for (auto& v : s1) v = (rng() & 1u) ? 1.0f : -1.0f;
+    for (auto& v : s2) v = (rng() & 1u) ? 1.0f : -1.0f;
+
+    ok &= run_tq2_t_expert_parity_case("TQ2_T Synth (768->4096->768, had w1+w2 explicit)",
+                                       w1.data(), w2.data(), L, I, T, true, s1.data(), true, s2.data(), 1001, true);
+    ok &= run_tq2_t_expert_parity_case("TQ2_T Synth (768->4096->768, unrotated)",
+                                       w1.data(), w2.data(), L, I, T, false, nullptr, false, nullptr, 1002, false);
+    ok &= run_tq2_t_expert_parity_case("TQ2_T Synth (768->4096->768, had w2 identity)",
+                                       w1.data(), w2.data(), L, I, T, false, nullptr, true, nullptr, 1003, true);
+    ok &= run_tq2_t_expert_parity_case("TQ2_T Synth (768->4096->768, had w1 identity)",
+                                       w1.data(), w2.data(), L, I, T, true, nullptr, false, nullptr, 1004, true);
+
+    // 3. Non-direct-gather (L=1280 > 1024), partial k_tile (I=1152 % 1024 != 0), multi-iter grouped (T=10 > 8)
+    {
+        const int L2 = 1280, I2 = 1152, T2 = 10;
+        std::vector<uint8_t> w1b((size_t)I2 * nc_qtype_row_bytes(NcQuantType::TQ2_T, L2));
+        std::vector<uint8_t> w2b((size_t)L2 * nc_qtype_row_bytes(NcQuantType::TQ2_T, I2));
+        fill_valid_tq2_t(w1b.data(), I2, L2, rng);
+        fill_valid_tq2_t(w2b.data(), L2, I2, rng);
+        std::vector<float> s1b(L2), s2b(I2);
+        for (auto& v : s1b) v = (rng() & 1u) ? 1.0f : -1.0f;
+        for (auto& v : s2b) v = (rng() & 1u) ? 1.0f : -1.0f;
+        ok &= run_tq2_t_expert_parity_case("TQ2_T Synth (1280->1152->1280, T=10 gather+partial_ktile)",
+                                           w1b.data(), w2b.data(), L2, I2, T2, true, s1b.data(), true, s2b.data(), 1005, true);
+    }
+
+    // 4. Heterogeneous CpuMxfp4Pool::run_groups (distinct had_w1_signs -> !tq_had_w1_uniform_, identity w1, unrotated TQ2_T, + Q4_K)
+    {
+        const int Lm = 768, Im = 1024, Tm = 4;
+        std::vector<uint8_t> tw1((size_t)Im * nc_qtype_row_bytes(NcQuantType::TQ2_T, Lm));
+        std::vector<uint8_t> tw2((size_t)Lm * nc_qtype_row_bytes(NcQuantType::TQ2_T, Im));
+        std::vector<uint8_t> qw1((size_t)Im * nc_qtype_row_bytes(NcQuantType::Q4_K, Lm));
+        std::vector<uint8_t> qw2((size_t)Lm * nc_qtype_row_bytes(NcQuantType::Q4_K, Im));
+        fill_valid_tq2_t(tw1.data(), Im, Lm, rng);
+        fill_valid_tq2_t(tw2.data(), Lm, Im, rng);
+        fill_valid_kquant(NcQuantType::Q4_K, qw1.data(), Im, Lm, rng);
+        fill_valid_kquant(NcQuantType::Q4_K, qw2.data(), Lm, Im, rng);
+        std::vector<float> s1a(Lm), s1b(Lm), s2a(Im);
+        for (auto& v : s1a) v = (rng() & 1u) ? 1.0f : -1.0f;
+        for (auto& v : s1b) v = (rng() & 1u) ? 1.0f : -1.0f;
+        for (auto& v : s2a) v = (rng() & 1u) ? 1.0f : -1.0f;
+
+        std::normal_distribution<float> nd(0.0f, 0.5f);
+        std::vector<float> x_all((size_t)Tm * Lm);
+        for (auto& v : x_all) v = bf16_to_f32(f32_to_bf16(nd(rng)));
+
+        CpuExpertGroup grps[5];
+        auto init_tq = [&](CpuExpertGroup& g, int tok, float wt, bool hw1, const float* p1, bool hw2, const float* p2) {
+            g.fmt = ExpertFmt::TQ2_T; g.w1_qtype = NcQuantType::TQ2_T; g.w2_qtype = NcQuantType::TQ2_T;
+            g.w1_packed = tw1.data(); g.w2_packed = tw2.data();
+            g.count = 1; g.token_idx[0] = tok; g.weight[0] = wt;
+            g.had_w1 = hw1; g.had_w1_signs = p1; g.had_w2 = hw2; g.had_w2_signs = p2;
+        };
+        init_tq(grps[0], 0, 0.7f, true,  s1a.data(), true,  s2a.data());
+        init_tq(grps[1], 1, 0.8f, true,  s1b.data(), false, nullptr);     // different sign ptr -> !tq_had_w1_uniform_
+        grps[1].count = 2; grps[1].token_idx[1] = 2; grps[1].weight[1] = 0.45f; // multi-token cached_tq_grp across row tiles
+        init_tq(grps[2], 2, 0.9f, true,  nullptr,    true,  nullptr);     // identity w1 + identity w2
+        init_tq(grps[3], 3, 0.6f, false, nullptr,    false, nullptr);     // unrotated TQ2_T
+        grps[4].fmt = ExpertFmt::KQUANT; grps[4].w1_qtype = NcQuantType::Q4_K; grps[4].w2_qtype = NcQuantType::Q4_K;
+        grps[4].w1_packed = qw1.data(); grps[4].w2_packed = qw2.data();
+        grps[4].count = 1; grps[4].token_idx[0] = 0; grps[4].weight[0] = 0.5f;
+
+        std::vector<float> mix_out((size_t)Tm * Lm, 0.0f);
+        std::vector<float> sep_out((size_t)Tm * Lm, 0.0f);
+        CpuMxfp4Pool pool(4);
+        pool.run_groups(grps, 5, x_all.data(), mix_out.data(), Tm, Lm, Im, 16.0f);
+        for (int gi = 0; gi < 5; ++gi) {
+            pool.run_groups(&grps[gi], 1, x_all.data(), sep_out.data(), Tm, Lm, Im, 16.0f);
+        }
+        ParityStats ps = compute_parity_stats(mix_out.data(), sep_out.data(), mix_out.size());
+        bool pass = (ps.cos_sim > 0.999999 && ps.max_rel_peak < 1e-5);
+        std::printf("[%s] TQ2_T CPU heterogeneous run_groups (distinct signs + identity + unrot + Q4_K): cos=%.7f max_rel_peak=%.2e\n",
+                    pass ? "PASS/CHECK" : "FAIL", ps.cos_sim, ps.max_rel_peak);
+        ok &= pass;
+    }
+
+    // 5. Subnormal (1e-38f) and non-finite (NaN / +Inf / -Inf) guard in nc_tq_quant_bf16_to_act_img
+    {
+        const int K = 128;
+        const size_t cb = nc_act_img_col_bytes(K);
+        const size_t dsz = nc_act_img_dsz(K);
+        // Row 0: subnormal 1e-38f; Row 1: single NaN at lane 7; Row 2: single +Inf at lane 3; Row 3: single -Inf at lane 19
+        const int M = 4;
+        std::vector<uint16_t> hx((size_t)M * K, f32_to_bf16(0.5f));
+        for (int i = 0; i < K; ++i) hx[i] = f32_to_bf16(1e-38f);
+        hx[1 * K + 7]  = 0x7FC0u; // quiet NaN
+        hx[2 * K + 3]  = 0x7F80u; // +Inf
+        hx[3 * K + 19] = 0xFF80u; // -Inf
+
+        __nv_bfloat16* d_x = nullptr;
+        uint8_t* d_img = nullptr;
+        bool q_ok = (cudaMalloc(&d_x, hx.size() * 2) == cudaSuccess)
+                 && (cudaMalloc(&d_img, (size_t)M * cb) == cudaSuccess)
+                 && (cudaMemcpy(d_x, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess);
+        int bad = 0;
+        for (int rot = 0; q_ok && rot < 2; ++rot) {
+            nc_tq_quant_bf16_to_act_img(d_x, d_img, M, K, rot != 0, nullptr, nullptr);
+            if (cudaDeviceSynchronize() != cudaSuccess) { q_ok = false; break; }
+            std::vector<uint8_t> h_img((size_t)M * cb);
+            if (cudaMemcpy(h_img.data(), d_img, h_img.size(), cudaMemcpyDeviceToHost) != cudaSuccess) { q_ok = false; break; }
+            // Check every block that saw subnormal or non-finite values flushed cleanly to q=0, d=0, s=0
+            for (int r = 0; r < M; ++r) {
+                const uint8_t* row = h_img.data() + (size_t)r * cb;
+                const int8_t* q = reinterpret_cast<const int8_t*>(row);
+                const float* d  = reinterpret_cast<const float*>(row + K);
+                const float* s  = reinterpret_cast<const float*>(row + K + dsz);
+                // When rot==1, FWHT mixes all 128 lanes so all 4 blocks must be zero; when rot==0, row 0 has all 4 blocks zero and rows 1..3 have block 0 zero
+                const int n_chk_blks = (rot == 1 || r == 0) ? 4 : 1;
+                for (int b = 0; b < n_chk_blks; ++b) {
+                    if (d[b] != 0.0f || s[b] != 0.0f) bad++;
+                    for (int l = 0; l < 32; ++l) if (q[b * 32 + l] != 0) bad++;
+                }
+                // Verify neighboring finite blocks remain finite and non-zero when rot==0 on rows 1..3
+                if (rot == 0 && r >= 1) {
+                    for (int b = 1; b < 4; ++b) {
+                        if (!std::isfinite(d[b]) || !(d[b] > 0.0f) || !std::isfinite(s[b])) bad++;
+                        bool any_nz = false;
+                        for (int l = 0; l < 32; ++l) if (q[b * 32 + l] != 0) any_nz = true;
+                        if (!any_nz) bad++;
+                    }
+                }
+            }
+        }
+        if (d_x) cudaFree(d_x);
+        if (d_img) cudaFree(d_img);
+        const bool pass = q_ok && (bad == 0);
+        std::printf("[%s] TQ2_T ActImg subnormal/NaN/Inf flush (unrot + had128): bad=%d\n",
+                    pass ? "PASS/CHECK" : "FAIL", bad);
+        ok &= pass;
+    }
+
+    // 6. End-to-end NcEngine::load validation on tiny synthetic 1-block GGUFs:
+    //    (a) unrotated TQ2_T loads OK, (b) rotated explicit TQ2_T loads OK, (c) rotated identity TQ2_T loads OK,
+    //    (d) non-128 TQ2_T dim rejected, (e) mixed (TQ2_T, Q4_K) rejected, (f) rotated Q4_K rejected, (g) external --mtp-gguf with prism.hadamard rejected
+    {
+        auto write_mini_gguf = [&](const std::string& path, uint32_t up_gt, uint32_t dn_gt,
+                                   int had_mode /*0=none, 1=explicit, 2=identity*/, bool as_mtp_only,
+                                   int L_m = 256, int I_m = 256) -> bool {
+            const int H = 128, V = 32, HD = 32, E_m = 2, R_m = 3;
+            struct TSpec { std::string name; std::vector<uint64_t> dims; uint32_t gt; size_t nbytes; };
+            std::vector<TSpec> ts;
+            auto add_t = [&](const std::string& n, std::vector<uint64_t> d, uint32_t gt) {
+                NcQuantType qt = NcQuantType::UNKNOWN;
+                nc_qtype_from_gguf(gt, qt);
+                uint64_t rows = 1;
+                for (size_t k = 1; k < d.size(); ++k) rows *= d[k];
+                size_t nb = (size_t)rows * nc_qtype_row_bytes(qt, (int64_t)d[0]);
+                ts.push_back({n, std::move(d), gt, nb});
+            };
+            if (as_mtp_only) {
+                add_t("mtp_layers.0.nextn.eh_proj.weight", {2 * (uint64_t)H, (uint64_t)H}, 0);
+            } else {
+                add_t("token_embd.weight", {(uint64_t)H, (uint64_t)V}, 0);
+                add_t("hc_head_read.weight", {(uint64_t)R_m}, 0);
+                add_t("output_norm.weight", {(uint64_t)H}, 0);
+                add_t("output.weight", {(uint64_t)H, (uint64_t)V}, 0);
+                add_t("blk.0.attn_norm.weight", {(uint64_t)H}, 0);
+                add_t("blk.0.hc_attn_read.weight", {(uint64_t)R_m}, 0);
+                add_t("blk.0.hc_attn_write.weight", {(uint64_t)R_m}, 0);
+                add_t("blk.0.hc_attn_mix.weight", {(uint64_t)R_m, (uint64_t)R_m}, 0);
+                add_t("blk.0.attn_q.weight", {(uint64_t)H, (uint64_t)HD}, 0);
+                add_t("blk.0.attn_k.weight", {(uint64_t)H, (uint64_t)HD}, 0);
+                add_t("blk.0.attn_v.weight", {(uint64_t)H, (uint64_t)HD}, 0);
+                add_t("blk.0.attn_output.weight", {(uint64_t)HD, (uint64_t)H}, 0);
+                add_t("blk.0.indexer.q_norm.weight", {(uint64_t)H}, 0);
+                add_t("blk.0.indexer.q_norm.bias", {(uint64_t)H}, 0);
+                add_t("blk.0.indexer.attn_q_b.weight", {(uint64_t)H, (uint64_t)HD}, 0);
+                add_t("blk.0.indexer.attn_k.weight", {(uint64_t)H, (uint64_t)HD}, 0);
+                add_t("blk.0.indexer.proj.weight", {(uint64_t)H, 1}, 0);
+                add_t("blk.0.indexer.k_norm.weight", {(uint64_t)HD}, 0);
+                add_t("blk.0.indexer.k_norm.bias", {(uint64_t)HD}, 0);
+                add_t("blk.0.ffn_norm.weight", {(uint64_t)H}, 0);
+                add_t("blk.0.hc_ffn_read.weight", {(uint64_t)R_m}, 0);
+                add_t("blk.0.hc_ffn_write.weight", {(uint64_t)R_m}, 0);
+                add_t("blk.0.hc_ffn_mix.weight", {(uint64_t)R_m, (uint64_t)R_m}, 0);
+                add_t("blk.0.hc_moe_read.weight", {(uint64_t)R_m}, 0);
+                add_t("blk.0.ffn_gate_inp.weight", {(uint64_t)H, (uint64_t)E_m}, 0);
+                add_t("blk.0.exp_probs_b.bias", {(uint64_t)E_m}, 0);
+                add_t("blk.0.ffn_latent_down.weight", {(uint64_t)H, (uint64_t)L_m}, 0);
+                add_t("blk.0.ffn_routed_norm.weight", {(uint64_t)L_m}, 0);
+                add_t("blk.0.ffn_latent_up.weight", {(uint64_t)L_m, (uint64_t)H}, 0);
+                add_t("blk.0.ffn_up_shexp.weight", {(uint64_t)H, (uint64_t)I_m}, 0);
+                add_t("blk.0.ffn_down_shexp.weight", {(uint64_t)I_m, (uint64_t)H}, 0);
+                add_t("blk.0.ffn_up_exps.weight", {(uint64_t)L_m, (uint64_t)I_m, (uint64_t)E_m}, up_gt);
+                add_t("blk.0.ffn_down_exps.weight", {(uint64_t)I_m, (uint64_t)L_m, (uint64_t)E_m}, dn_gt);
+            }
+
+            std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+            if (!ofs) return false;
+            auto wr_u32 = [&](uint32_t v) { ofs.write(reinterpret_cast<const char*>(&v), 4); };
+            auto wr_u64 = [&](uint64_t v) { ofs.write(reinterpret_cast<const char*>(&v), 8); };
+            auto wr_i32 = [&](int32_t v)  { ofs.write(reinterpret_cast<const char*>(&v), 4); };
+            auto wr_str = [&](const std::string& s) { wr_u64(s.size()); ofs.write(s.data(), (std::streamsize)s.size()); };
+            const uint64_t had_kvs = (had_mode == 1) ? 8ULL : ((had_mode == 2) ? 6ULL : 0ULL);
+            const uint64_t n_kv = as_mtp_only ? (had_mode != 0 ? 2ULL : 1ULL) : (17ULL + had_kvs);
+            ofs.write("GGUF", 4);
+            wr_u32(3);
+            wr_u64(ts.size());
+            wr_u64(n_kv);
+
+            if (as_mtp_only) {
+                wr_str("general.architecture"); wr_u32(8); wr_str("nemochonk");
+                if (had_mode != 0) { wr_str("prism.hadamard.version"); wr_u32(4); wr_u32(1); }
+            } else {
+                wr_str("general.architecture"); wr_u32(8); wr_str("nemochonk");
+                wr_str("nemochonk.block_count"); wr_u32(4); wr_u32(1);
+                wr_str("nemochonk.embedding_length"); wr_u32(4); wr_u32(H);
+                wr_str("nemochonk.vocab_size"); wr_u32(4); wr_u32(V);
+                wr_str("nemochonk.feed_forward_length"); wr_u32(9); wr_u32(5); wr_u64(1); wr_i32(0);
+                wr_str("nemochonk.attention.head_count"); wr_u32(4); wr_u32(1);
+                wr_str("nemochonk.attention.head_count_kv"); wr_u32(9); wr_u32(5); wr_u64(1); wr_i32(1);
+                wr_str("nemochonk.attention.key_length"); wr_u32(4); wr_u32(HD);
+                wr_str("nemochonk.attention.value_length"); wr_u32(4); wr_u32(HD);
+                wr_str("nemochonk.attention.indexer.head_count"); wr_u32(4); wr_u32(1);
+                wr_str("nemochonk.attention.indexer.key_length"); wr_u32(4); wr_u32(HD);
+                wr_str("nemochonk.attention.indexer.top_k"); wr_u32(4); wr_u32(16);
+                wr_str("nemochonk.hyper_connection.count"); wr_u32(4); wr_u32(R_m);
+                wr_str("nemochonk.expert_count"); wr_u32(4); wr_u32(E_m);
+                wr_str("nemochonk.expert_used_count"); wr_u32(4); wr_u32(1);
+                wr_str("nemochonk.expert_feed_forward_length"); wr_u32(9); wr_u32(5); wr_u64(1); wr_i32(I_m);
+                wr_str("nemochonk.moe_latent_size"); wr_u32(4); wr_u32(L_m);
+                if (had_mode != 0) {
+                    wr_str("prism.hadamard.version"); wr_u32(4); wr_u32(1);
+                    wr_str("prism.hadamard.block_size"); wr_u32(4); wr_u32(128);
+                    wr_str("prism.hadamard.transform"); wr_u32(8); wr_str("normalized-sylvester-walsh-hadamard");
+                    wr_str("prism.hadamard.axis"); wr_u32(8); wr_str("input-last-dimension");
+                    wr_str("prism.hadamard.sign_mode"); wr_u32(8); wr_str(had_mode == 1 ? "explicit" : "identity");
+                    if (had_mode == 1) {
+                        wr_str("prism.hadamard.sign_widths"); wr_u32(9); wr_u32(5); wr_u64(1); wr_i32(L_m);
+                        std::vector<int8_t> sv_l((size_t)L_m, 1);
+                        wr_str("prism.hadamard.sign_values"); wr_u32(9); wr_u32(1); wr_u64(sv_l.size());
+                        ofs.write(reinterpret_cast<const char*>(sv_l.data()), (std::streamsize)sv_l.size());
+                    }
+                    wr_str("prism.hadamard.weight_names"); wr_u32(9); wr_u32(8); wr_u64(2);
+                    wr_str("blk.0.ffn_up_exps.weight");
+                    wr_str("blk.0.ffn_down_exps.weight");
+                }
+            }
+
+            uint64_t rel = 0;
+            for (const auto& t : ts) {
+                wr_str(t.name);
+                wr_u32((uint32_t)t.dims.size());
+                for (uint64_t d : t.dims) wr_u64(d);
+                wr_u32(t.gt);
+                wr_u64(rel);
+                rel = (rel + t.nbytes + 31u) & ~uint64_t(31);
+            }
+            const size_t pos = (size_t)ofs.tellp();
+            const size_t pad = (32u - (pos & 31u)) & 31u;
+            for (size_t i = 0; i < pad; ++i) ofs.put('\0');
+            std::vector<char> zeros((size_t)rel, 0);
+            if (!zeros.empty()) ofs.write(zeros.data(), (std::streamsize)zeros.size());
+            return (bool)ofs;
+        };
+
+        const auto nonce = (unsigned long long)std::chrono::steady_clock::now().time_since_epoch().count();
+        const auto tmp_dir = std::filesystem::temp_directory_path();
+        const std::string p_unrot = (tmp_dir / ("nc_mini_tq_unrot_" + std::to_string(nonce) + ".gguf")).string();
+        const std::string p_rot   = (tmp_dir / ("nc_mini_tq_rot_"   + std::to_string(nonce) + ".gguf")).string();
+        const std::string p_id    = (tmp_dir / ("nc_mini_tq_id_"    + std::to_string(nonce) + ".gguf")).string();
+        const std::string p_badl  = (tmp_dir / ("nc_mini_tq_badl_"  + std::to_string(nonce) + ".gguf")).string();
+        const std::string p_mix   = (tmp_dir / ("nc_mini_tq_mix_"   + std::to_string(nonce) + ".gguf")).string();
+        const std::string p_kqhad = (tmp_dir / ("nc_mini_kq_had_"   + std::to_string(nonce) + ".gguf")).string();
+        const std::string p_mtp   = (tmp_dir / ("nc_mini_mtp_had_"  + std::to_string(nonce) + ".gguf")).string();
+
+        bool ld_ok = write_mini_gguf(p_unrot, 144, 144, 0, false)
+                  && write_mini_gguf(p_rot,   144, 144, 1, false)
+                  && write_mini_gguf(p_id,    144, 144, 2, false)
+                  && write_mini_gguf(p_badl,  144, 144, 0, false, 64, 256)
+                  && write_mini_gguf(p_mix,   144, 12,  0, false)
+                  && write_mini_gguf(p_kqhad, 12,  12,  1, false)
+                  && write_mini_gguf(p_mtp,   144, 144, 1, true);
+
+        auto try_load = [&](const std::string& mp, const std::string& mtp_p, std::string& lerr) -> bool {
+            NcEngine eng;
+            NcEngineOpts opts;
+            opts.model_dir = mp;
+            opts.mtp_dir = mtp_p;
+            opts.load_mtp = !mtp_p.empty();
+            opts.max_ctx = 64;
+            opts.max_chunk = 8;
+            opts.quiet = true;
+            opts.expert_profile = "off";
+            opts.cpu_threads = 2;
+            const bool r = eng.load(opts, lerr);
+            eng.unload();
+            return r;
+        };
+
+        std::string e1, e2, e3, e4, e5, e6, e7;
+        auto chk_case = [&](const char* lbl, bool cond, const std::string& ce) {
+            if (!cond) {
+                std::fprintf(stderr, "  [NcEngine::load FAIL] %s: %s\n", lbl, ce.c_str());
+                ld_ok = false;
+            }
+        };
+        if (ld_ok) {
+            chk_case("unrot",   try_load(p_unrot, "", e1), e1);
+            chk_case("rot",     try_load(p_rot,   "", e2), e2);
+            chk_case("id",      try_load(p_id,    "", e3), e3);
+            chk_case("badl",    !try_load(p_badl,  "", e4) && !e4.empty(), e4);
+            chk_case("mix",     !try_load(p_mix,   "", e5) && !e5.empty(), e5);
+            chk_case("kqhad",   !try_load(p_kqhad, "", e6) && !e6.empty(), e6);
+            chk_case("mtp_had", !try_load(p_unrot, p_mtp, e7) && !e7.empty(), e7);
+        }
+        std::error_code ec;
+        std::filesystem::remove(p_unrot, ec);
+        std::filesystem::remove(p_rot,   ec);
+        std::filesystem::remove(p_id,    ec);
+        std::filesystem::remove(p_badl,  ec);
+        std::filesystem::remove(p_mix,   ec);
+        std::filesystem::remove(p_kqhad, ec);
+        std::filesystem::remove(p_mtp,   ec);
+        std::printf("[%s] TQ2_T NcEngine::load end-to-end (unrot + explicit + identity + 4 rejections): %s\n",
+                    ld_ok ? "PASS/CHECK" : "FAIL", ld_ok ? "OK" : "FAIL");
+        ok &= ld_ok;
+    }
+    return ok;
+}
+
+static bool parse_json_int_array(const std::string& json, const char* key, std::vector<int>& out) {
+    out.clear();
+    const std::string pat = std::string("\"") + key + "\"";
+    size_t pos = json.find(pat);
+    if (pos == std::string::npos) return false;
+    pos += pat.size();
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n' || json[pos] == '\r')) ++pos;
+    if (pos >= json.size() || json[pos] != ':') return false;
+    ++pos;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n' || json[pos] == '\r')) ++pos;
+    if (pos >= json.size() || json[pos] != '[') return false;
+    ++pos;
+    while (pos < json.size()) {
+        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n' || json[pos] == '\r' || json[pos] == ',')) ++pos;
+        if (pos >= json.size()) return false;
+        if (json[pos] == ']') return true;
+        errno = 0;
+        char* endp = nullptr;
+        long val = std::strtol(json.c_str() + pos, &endp, 10);
+        if (endp == json.c_str() + pos || errno == ERANGE || val < (long)INT_MIN || val > (long)INT_MAX) return false;
+        out.push_back((int)val);
+        pos = (size_t)(endp - json.c_str());
+    }
+    return false;
+}
+
+static bool test_tq2_t_real_gyro_expert(const std::string& bin_path, const std::string& meta_path_in) {
+    if (bin_path.empty()) {
+        std::printf("[SKIP] TQ2_T real Gyro expert parity (pass --gyro-expert <gyro-expert-b3-e0.bin> [--gyro-meta <gyro-hadamard-meta.json>])\n");
+        return true;
+    }
+    const int L = 768, I = 4096, T = 5;
+    const size_t w1b = (size_t)I * nc_qtype_row_bytes(NcQuantType::TQ2_T, L); // 835,584 B
+    const size_t w2b = (size_t)L * nc_qtype_row_bytes(NcQuantType::TQ2_T, I); // 835,584 B
+    const size_t expect_bytes = w1b + w2b;
+
+    std::ifstream bfs(bin_path, std::ios::binary | std::ios::ate);
+    if (!bfs) {
+        std::printf("[FAIL] TQ2_T real Gyro expert: cannot open %s\n", bin_path.c_str());
+        return false;
+    }
+    const std::streamoff fsz = bfs.tellg();
+    if (fsz != (std::streamoff)expect_bytes) {
+        std::printf("[FAIL] TQ2_T real Gyro expert: expected %zu bytes in %s, got %lld\n",
+                    expect_bytes, bin_path.c_str(), (long long)fsz);
+        return false;
+    }
+    std::vector<uint8_t> raw(expect_bytes);
+    bfs.seekg(0);
+    bfs.read(reinterpret_cast<char*>(raw.data()), (std::streamsize)expect_bytes);
+    if (!bfs) {
+        std::printf("[FAIL] TQ2_T real Gyro expert: short read on %s\n", bin_path.c_str());
+        return false;
+    }
+
+    std::string meta_path = meta_path_in;
+    if (meta_path.empty()) {
+        std::filesystem::path p(bin_path);
+        meta_path = (p.parent_path() / "gyro-hadamard-meta.json").string();
+    }
+    std::ifstream mfs(meta_path);
+    if (!mfs) {
+        std::printf("[FAIL] TQ2_T real Gyro expert: cannot open Hadamard metadata %s\n", meta_path.c_str());
+        return false;
+    }
+    std::string json((std::istreambuf_iterator<char>(mfs)), std::istreambuf_iterator<char>());
+    std::vector<int> sw, sv;
+    if (!parse_json_int_array(json, "prism.hadamard.sign_widths", sw) ||
+        !parse_json_int_array(json, "prism.hadamard.sign_values", sv)) {
+        std::printf("[FAIL] TQ2_T real Gyro expert: failed parsing sign_widths/sign_values from %s\n", meta_path.c_str());
+        return false;
+    }
+    std::vector<float> s768, s4096;
+    std::set<int> seen_w;
+    size_t off = 0;
+    for (int w : sw) {
+        if (w <= 0 || !seen_w.insert(w).second || off + (size_t)w > sv.size()) {
+            std::printf("[FAIL] TQ2_T real Gyro expert: invalid/duplicate sign_widths or length mismatch in %s\n", meta_path.c_str());
+            return false;
+        }
+        for (int i = 0; i < w; ++i) {
+            if (sv[off + (size_t)i] != 1 && sv[off + (size_t)i] != -1) {
+                std::printf("[FAIL] TQ2_T real Gyro expert: non-+-1 sign value in %s\n", meta_path.c_str());
+                return false;
+            }
+        }
+        if (w == L) {
+            s768.resize((size_t)L);
+            for (int i = 0; i < L; ++i) s768[(size_t)i] = (float)sv[off + (size_t)i];
+        } else if (w == I) {
+            s4096.resize((size_t)I);
+            for (int i = 0; i < I; ++i) s4096[(size_t)i] = (float)sv[off + (size_t)i];
+        }
+        off += (size_t)w;
+    }
+    if (off != sv.size() || s768.size() != (size_t)L || s4096.size() != (size_t)I) {
+        std::printf("[FAIL] TQ2_T real Gyro expert: sign_widths sum mismatch or missing 768/4096 signs in %s\n", meta_path.c_str());
+        return false;
+    }
+
+    return run_tq2_t_expert_parity_case("TQ2_T Real Gyro b3-e0 (768->4096->768, real signs)",
+                                        raw.data(), raw.data() + w1b, L, I, T,
+                                        true, s768.data(), true, s4096.data(), 20260300, true);
+}
+
+int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::string gyro_expert_path;
+    std::string gyro_meta_path;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--gyro-expert") == 0) {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Error: --gyro-expert requires a path argument\n");
+                return 1;
+            }
+            gyro_expert_path = argv[++i];
+        } else if (std::strcmp(argv[i], "--gyro-meta") == 0) {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Error: --gyro-meta requires a path argument\n");
+                return 1;
+            }
+            gyro_meta_path = argv[++i];
+        } else if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
+            std::printf("Usage: %s [--gyro-expert <gyro-expert-b3-e0.bin>] [--gyro-meta <gyro-hadamard-meta.json>]\n", argv[0]);
+            return 0;
+        } else {
+            std::fprintf(stderr, "Error: unknown argument '%s'\n", argv[i]);
+            return 1;
+        }
+    }
+    if (!gyro_meta_path.empty() && gyro_expert_path.empty()) {
+        std::fprintf(stderr, "Error: --gyro-meta requires --gyro-expert\n");
+        return 1;
+    }
     bool ok = true;
     ok &= test_auto_cpu_threads();
     ok &= test_f32_to_bf16_cpu();
@@ -2998,6 +3960,9 @@ int main() {
     ok &= test_rollback_copy();
     ok &= test_prefix_split_pos();
     ok &= test_decode_serve_path();
+    ok &= test_tq2_t_gguf_and_hadamard_meta();
+    ok &= test_tq2_t_synthetic_parity();
+    ok &= test_tq2_t_real_gyro_expert(gyro_expert_path, gyro_meta_path);
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

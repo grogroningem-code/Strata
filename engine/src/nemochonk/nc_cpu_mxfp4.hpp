@@ -19,6 +19,7 @@ enum class ExpertFmt : uint8_t {
     S3_K  = 2, // Strata S3_K (102 B / 256w, fwht64)
     S2_K  = 3, // Strata S2_K (70  B / 256w, fwht64)
     KQUANT = 4, // Native GGUF K-quant / Q8_0 (see w1_qtype / w2_qtype)
+    TQ2_T  = 5, // GGUF type 144 trellis (34 B / 128w, optional Prism Hadamard-128)
 };
 
 // 40-byte CPU activation Q8_1 block (32 signed int8 quants + float scale d + exact float sum s = d * sum(qs))
@@ -40,6 +41,10 @@ struct CpuExpertGroup {
     int count = 0;                       // 1..8 tokens hitting this expert
     int token_idx[8] = {};
     float weight[8]  = {};
+    bool had_w1 = false;                 // TQ2_T: apply Prism Hadamard-128 to w1 input
+    bool had_w2 = false;                 // TQ2_T: apply Prism Hadamard-128 to w2 input
+    const float* had_w1_signs = nullptr; // optional +1/-1 signs [latent_dim] (null = identity when had_w1)
+    const float* had_w2_signs = nullptr; // optional +1/-1 signs [inter_dim]  (null = identity when had_w2)
 };
 
 // Backwards-compatible single-token task helper (used by unit tests)
@@ -70,6 +75,14 @@ void nc_f32_to_bf16_cpu(const float* src, uint16_t* dst, size_t n) noexcept;
 float nc_kquant_dot_q8_1_cpu(NcQuantType qt, const uint8_t* row, const NcCpuActQ8_1* act, int K) noexcept;
 void nc_kquant_row_multi_tok_cpu(NcQuantType qt, const uint8_t* row,
                                  const NcCpuActQ8_1* const* act_ptrs, int cnt, int K, float* out_m) noexcept;
+
+// TQ2_T (GGUF type 144) + Prism Hadamard-128 CPU primitives (AVX2+FMA with exact scalar fallback)
+void nc_hadamard_rotate_128_cpu(float* x, int n, const float* signs) noexcept;
+const int16_t* nc_tq_state_table() noexcept;
+void nc_tq2_t_row_multi_tok_scalar(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                   int cnt, int K, float* out_m) noexcept;
+void nc_tq2_t_row_multi_tok_cpu(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                int cnt, int K, float* out_m) noexcept;
 
 class CpuMxfp4Pool {
 public:
@@ -124,11 +137,17 @@ private:
     // Pre-transformed activation caches
     bool has_sk_groups_ = false;
     bool has_kq_groups_ = false;
+    bool has_tq_groups_ = false;
+    bool has_tq_had_w1_ = false;
+    bool tq_had_w1_uniform_ = true;
+    const float* tq_had_w1_signs_ = nullptr;
     int  cur_total_group_toks_ = 0;
     std::vector<strata::quant::sk::BlockQ8_1_G64> sk_x_q8_;
     std::vector<NcCpuActQ8_1> kq_x_q8_;
+    std::vector<NcCpuActQ8_1> tq_x_had_q8_;
     std::vector<NcCpuActQ8_1> kq_inter_q8_;
     std::vector<int> grp_inter_off_;
+    std::vector<int> tok_to_grp_;
     std::vector<float> inter_buf_;
     std::vector<float> tls_out_;
     std::atomic<int> phase_{0};
@@ -176,6 +195,9 @@ void nc_q3k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
                                     int cnt, int K, float* out_m) noexcept;
 void nc_q8_0_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                      int cnt, int K, float* out_m) noexcept;
+void nc_tq2_t_row_multi_tok_avx2_impl(const int16_t* table, const uint8_t* row,
+                                      const NcCpuActQ8_1* const* act_ptrs,
+                                      int cnt, int K, float* out_m) noexcept;
 void nc_f32_to_bf16_avx2_impl(const float* src, uint16_t* dst, size_t n) noexcept;
 #endif
 
