@@ -2,6 +2,7 @@
 // Supports Mistral 5 NemoChonk-Nano-95B AND NemoChonk-Flash-422B (BF16 + FP8-E4M3 block-32 dense,
 // MXFP4 + Strata S4_K/S3_K/S2_K routed experts, GDP, DSA MQA, Wide Residual, MTP).
 #include "nc_engine.hpp"
+#include "nc_kvarn.cuh"
 #include "nc_tq_kernels.cuh"
 #include "nc_elastic.hpp"
 #define NC_MMPROJ_STB_IMPL
@@ -247,6 +248,7 @@ struct DsaCache {
     NcVmmRange k_vmm;
     NcVmmRange v_vmm;
     NcVmmRange idx_vmm;
+    NcKvarnState kvarn;
 };
 
 struct MtpWeights {
@@ -375,6 +377,8 @@ struct GpuCtx {
     int32_t*       d_idx_topk = nullptr;
     float*         d_attn_split_o = nullptr;
     float*         d_attn_split_ml = nullptr;
+    float*         d_kvarn_k_rot = nullptr;
+    float*         d_kvarn_v_rot = nullptr;
 
     __nv_bfloat16* d_dense_inter = nullptr;
     __nv_bfloat16* d_shared_inter = nullptr;
@@ -829,9 +833,10 @@ struct NcEngine::Impl {
     static bool map_dsa_to_tokens(GpuCtx& g, DsaCache& dc, const NcConfig& cfg, int tokens,
                                   NcStats* stats, std::string& err) {
         const uint64_t gran = dc.k_vmm.granularity();
-        const size_t kv_row_b = nc_kv_row_bytes(cfg.head_dim, dc.kv_type);
-        const int64_t ck = kv_chunks_for_bytes(tokens, kv_row_b, gran);
-        const int64_t cv = kv_chunks_for_bytes(tokens, kv_row_b, gran);
+        const size_t k_row_b = nc_kv_k_row_bytes(cfg.head_dim, dc.kv_type);
+        const size_t v_row_b = nc_kv_v_row_bytes(cfg.head_dim, dc.kv_type);
+        const int64_t ck = kv_chunks_for_bytes(tokens, k_row_b, gran);
+        const int64_t cv = kv_chunks_for_bytes(tokens, v_row_b, gran);
         const int64_t ci = kv_chunks_for_bytes(tokens, (size_t)cfg.dsa_head_dim * sizeof(__nv_bfloat16), gran);
         auto take_fn = [&]() -> uint64_t {
             uint64_t h = nc_vmm_chunk_new(g.dev_id, gran);
@@ -848,21 +853,45 @@ struct NcEngine::Impl {
         return true;
     }
 
+    bool alloc_kvarn_aux(GpuCtx& g, DsaCache& dc, const NcConfig& cfg, const NcEngineOpts& opts, std::string& err) {
+        if (!nc_kv_is_kvarn(dc.kv_type)) return true;
+        const size_t slices   = (size_t)(cfg.head_dim / strata::kernels::KVARN_RECORD_DIM);
+        const size_t n_groups = (size_t)strata::kernels::kv_kvarn_num_groups(opts.max_ctx);
+        const size_t stage_el = (size_t)strata::kernels::KVARN_STAGE_GROUPS *
+                                (size_t)strata::kernels::KVARN_GROUP * (size_t)cfg.head_dim;
+        auto& kv = dc.kvarn;
+        kv.k_codes  = static_cast<uint8_t*>(dc.k_cache);
+        kv.v_codes  = static_cast<uint8_t*>(dc.v_cache);
+        kv.k_bits   = nc_kv_kvarn_k_bits(dc.kv_type);
+        kv.v_bits   = nc_kv_kvarn_v_bits(dc.kv_type);
+        kv.head_dim = cfg.head_dim;
+        kv.max_ctx  = opts.max_ctx;
+        if (!(kv.tok_meta = g.dev_alloc<uint16_t>((size_t)opts.max_ctx * slices * 4u, err))) return false;
+        if (!(kv.grp_meta = g.dev_alloc<uint16_t>(n_groups * slices * 3u * (size_t)strata::kernels::KVARN_RECORD_DIM, err))) return false;
+        if (!(kv.k_stage  = g.dev_alloc<uint16_t>(stage_el, err))) return false;
+        if (!(kv.v_stage  = g.dev_alloc<uint16_t>(stage_el, err))) return false;
+        if (!(kv.meta     = g.dev_alloc<int32_t>(strata::kernels::KVARN_META_INTS, err))) return false;
+        if (!(kv.desc     = g.dev_alloc<strata::kernels::KvarnAttnPool>(1, err))) return false;
+        nc_kvarn_init_state(kv, g.stream);
+        return true;
+    }
+
     bool alloc_dsa_cache(GpuCtx& g, DsaCache& dc, const NcConfig& cfg, const NcEngineOpts& opts, std::string& err) {
         dc.kv_type = opts.kv_type;
-        const size_t kv_row_b = nc_kv_row_bytes(cfg.head_dim, dc.kv_type);
+        const size_t k_row_b = nc_kv_k_row_bytes(cfg.head_dim, dc.kv_type);
+        const size_t v_row_b = nc_kv_v_row_bytes(cfg.head_dim, dc.kv_type);
         if (!opts.elastic) {
-            if (!(dc.k_cache     = g.dev_alloc<uint8_t>((size_t)opts.max_ctx * kv_row_b, err))) return false;
-            if (!(dc.v_cache     = g.dev_alloc<uint8_t>((size_t)opts.max_ctx * kv_row_b, err))) return false;
+            if (!(dc.k_cache     = g.dev_alloc<uint8_t>((size_t)opts.max_ctx * k_row_b, err))) return false;
+            if (!(dc.v_cache     = g.dev_alloc<uint8_t>((size_t)opts.max_ctx * v_row_b, err))) return false;
             if (!(dc.idx_k_cache = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg.dsa_head_dim, err))) return false;
-            return true;
+            return alloc_kvarn_aux(g, dc, cfg, opts, err);
         }
         if (nc_vmm_granularity(g.dev_id) == 0) {
             err = "CUDA VMM (--elastic) is not supported on GPU " + std::to_string(g.dev_id);
             return false;
         }
-        if (!dc.k_vmm.reserve(g.dev_id, (uint64_t)opts.max_ctx * kv_row_b) ||
-            !dc.v_vmm.reserve(g.dev_id, (uint64_t)opts.max_ctx * kv_row_b) ||
+        if (!dc.k_vmm.reserve(g.dev_id, (uint64_t)opts.max_ctx * k_row_b) ||
+            !dc.v_vmm.reserve(g.dev_id, (uint64_t)opts.max_ctx * v_row_b) ||
             !dc.idx_vmm.reserve(g.dev_id, (uint64_t)opts.max_ctx * cfg.dsa_head_dim * 2)) {
             err = "CUDA VMM reserve failed for DSA KV cache on GPU " + std::to_string(g.dev_id);
             return false;
@@ -872,6 +901,7 @@ struct NcEngine::Impl {
         dc.idx_k_cache = reinterpret_cast<__nv_bfloat16*>(dc.idx_vmm.base());
         const int init_tok = std::min(opts.max_ctx, std::max(256, opts.kv_init_tokens));
         if (!map_dsa_to_tokens(g, dc, cfg, init_tok, nullptr, err)) return false;
+        if (!alloc_kvarn_aux(g, dc, cfg, opts, err)) return false;
         g.elastic_dsas.push_back(&dc);
         g.kv_mapped_tokens = std::max(g.kv_mapped_tokens, init_tok);
         return true;
@@ -924,7 +954,8 @@ struct NcEngine::Impl {
             std::vector<uint64_t> freed;
             for (DsaCache* dc : g.elastic_dsas) {
                 const uint64_t gran = dc->k_vmm.granularity();
-                const size_t kv_row_b = nc_kv_row_bytes(cfg.head_dim, dc->kv_type);
+                const size_t k_row_b = nc_kv_k_row_bytes(cfg.head_dim, dc->kv_type);
+                const size_t v_row_b = nc_kv_v_row_bytes(cfg.head_dim, dc->kv_type);
                 auto shrink_one = [&](NcVmmRange& r, size_t row_bytes) {
                     const int64_t keep = kv_chunks_for_bytes(init_tok, row_bytes, gran);
                     for (int64_t c = r.chunks() - 1; c >= keep; --c) {
@@ -932,8 +963,8 @@ struct NcEngine::Impl {
                         if (h != 0) freed.push_back(h);
                     }
                 };
-                shrink_one(dc->k_vmm, kv_row_b);
-                shrink_one(dc->v_vmm, kv_row_b);
+                shrink_one(dc->k_vmm, k_row_b);
+                shrink_one(dc->v_vmm, v_row_b);
                 shrink_one(dc->idx_vmm, (size_t)cfg.dsa_head_dim * sizeof(__nv_bfloat16));
             }
             g.kv_mapped_tokens = init_tok;
@@ -2173,7 +2204,11 @@ struct NcEngine::Impl {
             nc_linear(g.cublas, x_in, d.idx_wk, g.d_idx_k, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
         }
 
-        nc_kv_cache_append(p_k, p_v, c.k_cache, c.v_cache, pos_start, T, cfg.head_dim, g.stream, c.kv_type);
+        if (nc_kv_is_kvarn(c.kv_type)) {
+            nc_kvarn_append(p_k, p_v, c.kvarn, g.d_kvarn_k_rot, g.d_kvarn_v_rot, pos_start, T, g.stream);
+        } else {
+            nc_kv_cache_append(p_k, p_v, c.k_cache, c.v_cache, pos_start, T, cfg.head_dim, g.stream, c.kv_type);
+        }
         nc_layernorm_bf16(p_ik, d.idx_k_norm_w, d.idx_k_norm_b, g.d_idx_kn, T, idx_k_dim, cfg.dsa_norm_eps, g.stream);
         nc_idx_k_cache_append(g.d_idx_kn, c.idx_k_cache, pos_start, T, idx_k_dim, g.stream);
 
@@ -2200,12 +2235,20 @@ struct NcEngine::Impl {
         }
 
         const int mqa_max_kv = sparse_ptr ? cfg.dsa_topk : (pos_start + T);
-        const bool mqa_uses_merge = (cfg.head_dim != 256 || (cfg.n_heads & 15) != 0) || (T == 1 && mqa_max_kv >= 512);
+        const bool mqa_uses_merge = nc_kv_is_kvarn(c.kv_type)
+            ? (T == 1)
+            : ((cfg.head_dim != 256 || (cfg.n_heads & 15) != 0) || (T == 1 && mqa_max_kv >= 512));
         uint8_t* wo_q8 = (T == 1 && mqa_uses_merge && nc_qtype_is_kquant(d.wo.qtype)) ? g.d_act_q8 : nullptr;
-        nc_mqa_attention(p_q, c.k_cache, c.v_cache, sparse_ptr, cfg.dsa_topk,
-                         g.d_dsa_o, g.d_attn_split_o, g.d_attn_split_ml,
-                         pos_start, T, cfg.n_heads, cfg.head_dim, g.stream, wo_q8, c.kv_type,
-                         nc_tc_ok(g.sm_version));
+        if (nc_kv_is_kvarn(c.kv_type)) {
+            nc_mqa_attention_kvarn(p_q, c.kvarn, sparse_ptr, cfg.dsa_topk,
+                                   g.d_dsa_o, g.d_attn_split_o, g.d_attn_split_ml,
+                                   pos_start, T, cfg.n_heads, g.stream, wo_q8);
+        } else {
+            nc_mqa_attention(p_q, c.k_cache, c.v_cache, sparse_ptr, cfg.dsa_topk,
+                             g.d_dsa_o, g.d_attn_split_o, g.d_attn_split_ml,
+                             pos_start, T, cfg.n_heads, cfg.head_dim, g.stream, wo_q8, c.kv_type,
+                             nc_tc_ok(g.sm_version));
+        }
         nc_linear(g.cublas, g.d_dsa_o, d.wo, x_out, T, g.d_fp8_deq, g.stream, wo_q8, g.d_act_q8, g.fp8_deq_elems);
     }
 
@@ -3333,7 +3376,13 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!parse_nc_config(opts.model_dir + "/params.json", cfg_, err)) return false;
         if (!impl_->st.open(opts.model_dir, err)) return false;
     }
-    if (opts.kv_type != NcKvType::BF16 && (cfg_.head_dim % 32) != 0) {
+    if (nc_kv_is_kvarn(opts.kv_type)) {
+        if (cfg_.head_dim != 256 || cfg_.n_kv_heads != 1) {
+            err = "KVarN KV cache (--kv kvarn5/kvarn65/kvarn56) requires head_dim == 256 and n_kv_heads == 1 (got head_dim " +
+                  std::to_string(cfg_.head_dim) + ", n_kv_heads " + std::to_string(cfg_.n_kv_heads) + ")";
+            return false;
+        }
+    } else if (opts.kv_type != NcKvType::BF16 && (cfg_.head_dim % 32) != 0) {
         err = "Quantized KV cache (--kv q8_0/q4_0) requires head_dim % 32 == 0 (got " + std::to_string(cfg_.head_dim) + ")";
         return false;
     }
@@ -3575,9 +3624,22 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         } else {
             for (const auto& kv : impl_->st.tensors) model_bytes += kv.second.nbytes;
         }
-        const size_t kv_row_b = nc_kv_row_bytes(cfg_.head_dim, opts.kv_type);
-        const size_t kv_est = (size_t)opts.max_ctx * (size_t)cfg_.num_dsa_layers *
-                              (2u * kv_row_b + (size_t)cfg_.dsa_head_dim * 2u);
+        const size_t k_row_b   = nc_kv_k_row_bytes(cfg_.head_dim, opts.kv_type);
+        const size_t v_row_b   = nc_kv_v_row_bytes(cfg_.head_dim, opts.kv_type);
+        const size_t n_dsa_est = (size_t)cfg_.num_dsa_layers + ((opts.load_mtp && cfg_.has_mtp) ? 1u : 0u);
+        size_t kv_est = (size_t)opts.max_ctx * n_dsa_est *
+                        (k_row_b + v_row_b + (size_t)cfg_.dsa_head_dim * 2u);
+        if (nc_kv_is_kvarn(opts.kv_type)) {
+            const size_t slices   = (size_t)(cfg_.head_dim / strata::kernels::KVARN_RECORD_DIM);
+            const size_t n_groups = (size_t)strata::kernels::kv_kvarn_num_groups(opts.max_ctx);
+            const size_t tok_m_b  = (size_t)opts.max_ctx * slices * 4u * sizeof(uint16_t);
+            const size_t grp_m_b  = n_groups * slices * 3u * (size_t)strata::kernels::KVARN_RECORD_DIM * sizeof(uint16_t);
+            const size_t stage_b  = 2u * (size_t)strata::kernels::KVARN_STAGE_GROUPS *
+                                    (size_t)strata::kernels::KVARN_GROUP * (size_t)cfg_.head_dim * sizeof(uint16_t);
+            // Reserve worst-case auto-chunk (4096) FP32 FWHT rotation scratch per GPU.
+            const size_t rot_b    = (size_t)n_gpus * 2u * 4096u * (size_t)cfg_.head_dim * sizeof(float);
+            kv_est += n_dsa_est * (tok_m_b + grp_m_b + stage_b) + rot_b;
+        }
         const size_t need_b = model_bytes + kv_est;
         const size_t headroom = (sum_free_b > need_b) ? (sum_free_b - need_b) : 0;
         const bool allow_1024 = (opts.peer_device >= 0 || n_gpus > 1 || sum_free_b >= (20ULL << 30));
@@ -3643,9 +3705,13 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(g.d_idx_scores       = g.dev_alloc<float>(idx_tile_rows * (size_t)opts.max_ctx, err))) return false;
         if (!(g.d_idx_topk_scratch = g.dev_alloc<uint32_t>((size_t)2052 + (size_t)opts.max_ctx, err))) return false;
         if (!(g.d_idx_topk         = g.dev_alloc<int32_t>((size_t)Tmax * cfg_.dsa_topk, err))) return false;
-        const size_t max_split_slots = std::max<size_t>((size_t)Tmax, 64u);
+        const size_t max_split_slots = nc_mqa_min_split_slots(Tmax);
         if (!(g.d_attn_split_o  = g.dev_alloc<float>(max_split_slots * cfg_.n_heads * cfg_.head_dim, err))) return false;
         if (!(g.d_attn_split_ml = g.dev_alloc<float>(max_split_slots * cfg_.n_heads * 2, err))) return false;
+        if (nc_kv_is_kvarn(opts.kv_type)) {
+            if (!(g.d_kvarn_k_rot = g.dev_alloc<float>((size_t)Tmax * cfg_.head_dim, err))) return false;
+            if (!(g.d_kvarn_v_rot = g.dev_alloc<float>((size_t)Tmax * cfg_.head_dim, err))) return false;
+        }
 
         if (!(g.d_dense_inter   = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.hidden_dim, err))) return false;
         if (!(g.d_shared_inter  = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * I, err))) return false;
@@ -4391,9 +4457,21 @@ void NcEngine::reset_state() {
             cudaMemsetAsync(gs.k_conv, 0, (size_t)cfg_.gdp_k_dim() * 3 * 2, g.stream);
             cudaMemsetAsync(gs.v_conv, 0, (size_t)cfg_.gdp_v_dim() * 3 * 2, g.stream);
             cudaMemsetAsync(gs.ssm, 0, (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim * sizeof(float), g.stream);
+        } else if (bw.spec.mixer == MixerKind::DSA_MQA) {
+            auto& dc = impl_->dsa_caches[(size_t)bw.spec.dsa_idx];
+            if (nc_kv_is_kvarn(dc.kv_type)) {
+                nc_kvarn_rewind(dc.kvarn, 0, g.stream);
+            }
         }
     }
-    if (impl_->mtp.loaded) impl_->mtp.pos = 0;
+    if (impl_->mtp.loaded) {
+        impl_->mtp.pos = 0;
+        if (nc_kv_is_kvarn(impl_->mtp.cache.kv_type)) {
+            auto& gl = impl_->gpus.back();
+            cudaSetDevice(gl.dev_id);
+            nc_kvarn_rewind(impl_->mtp.cache.kvarn, 0, gl.stream);
+        }
+    }
     impl_->shrink_kv_to_init(cfg_, opts_, stats_);
     for (auto& g : impl_->gpus) {
         cudaSetDevice(g.dev_id);
@@ -4518,19 +4596,31 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
 
     for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
         const auto& bw = impl_->blocks[(size_t)b];
-        if (bw.spec.mixer != MixerKind::GDP) continue;
         auto& g = impl_->gpus[(size_t)bw.gpu_slot];
-        if (!cuda_chk(cudaSetDevice(g.dev_id))) return -1;
-        auto& gs = impl_->gdp_states[(size_t)bw.spec.gdp_idx];
-        const auto& snap = best->gdp[(size_t)bw.spec.gdp_idx];
-        if (!cuda_chk(cudaMemcpyAsync(gs.q_conv, snap.q_conv.data(), q_bytes, cudaMemcpyHostToDevice, g.stream))) return -1;
-        if (!cuda_chk(cudaMemcpyAsync(gs.k_conv, snap.k_conv.data(), k_bytes, cudaMemcpyHostToDevice, g.stream))) return -1;
-        if (!cuda_chk(cudaMemcpyAsync(gs.v_conv, snap.v_conv.data(), v_bytes, cudaMemcpyHostToDevice, g.stream))) return -1;
-        if (!cuda_chk(cudaMemcpyAsync(gs.ssm,    snap.ssm.data(),    s_bytes, cudaMemcpyHostToDevice, g.stream))) return -1;
+        if (bw.spec.mixer == MixerKind::GDP) {
+            if (!cuda_chk(cudaSetDevice(g.dev_id))) return -1;
+            auto& gs = impl_->gdp_states[(size_t)bw.spec.gdp_idx];
+            const auto& snap = best->gdp[(size_t)bw.spec.gdp_idx];
+            if (!cuda_chk(cudaMemcpyAsync(gs.q_conv, snap.q_conv.data(), q_bytes, cudaMemcpyHostToDevice, g.stream))) return -1;
+            if (!cuda_chk(cudaMemcpyAsync(gs.k_conv, snap.k_conv.data(), k_bytes, cudaMemcpyHostToDevice, g.stream))) return -1;
+            if (!cuda_chk(cudaMemcpyAsync(gs.v_conv, snap.v_conv.data(), v_bytes, cudaMemcpyHostToDevice, g.stream))) return -1;
+            if (!cuda_chk(cudaMemcpyAsync(gs.ssm,    snap.ssm.data(),    s_bytes, cudaMemcpyHostToDevice, g.stream))) return -1;
+        } else if (bw.spec.mixer == MixerKind::DSA_MQA) {
+            auto& dc = impl_->dsa_caches[(size_t)bw.spec.dsa_idx];
+            if (nc_kv_is_kvarn(dc.kv_type)) {
+                if (!cuda_chk(cudaSetDevice(g.dev_id))) return -1;
+                nc_kvarn_rewind(dc.kvarn, best->pos, g.stream);
+                if (!cuda_chk(cudaGetLastError())) return -1;
+            }
+        }
     }
 
     auto& gl = impl_->gpus.back();
     if (!cuda_chk(cudaSetDevice(gl.dev_id))) return -1;
+    if (impl_->mtp.loaded && nc_kv_is_kvarn(impl_->mtp.cache.kv_type)) {
+        nc_kvarn_rewind(impl_->mtp.cache.kvarn, best->mtp_pos, gl.stream);
+        if (!cuda_chk(cudaGetLastError())) return -1;
+    }
     if (!cuda_chk(cudaMemcpyAsync(gl.d_saved_last_h, best->saved_last_h.data(),
                                   (size_t)cfg_.dim * 2, cudaMemcpyHostToDevice, gl.stream))) return -1;
 
@@ -5141,6 +5231,17 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         }
         cur_pos_ = saved_pos + accepted + 1;
         active_tokens_.resize((size_t)cur_pos_);
+        if (nc_kv_is_kvarn(opts_.kv_type)) {
+            for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
+                const auto& bw = impl_->blocks[(size_t)b];
+                if (bw.spec.mixer != MixerKind::DSA_MQA) continue;
+                auto& g = impl_->gpus[(size_t)bw.gpu_slot];
+                auto& dc = impl_->dsa_caches[(size_t)bw.spec.dsa_idx];
+                NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+                nc_kvarn_rewind(dc.kvarn, cur_pos_, g.stream);
+                NC_CUDA_CHECK(cudaGetLastError());
+            }
+        }
         NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
         if (impl_->mtp.loaded) {
             if (used_lookup) {
@@ -5154,7 +5255,12 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                                          opts_.shortcut_overlap, opts_.promote_thresh, stats_);
                 }
             } else {
+                const int prev_mtp_pos = m.pos;
                 m.pos = saved_mtp_pos + accepted + 1;
+                if (nc_kv_is_kvarn(m.cache.kv_type) && m.pos < prev_mtp_pos) {
+                    nc_kvarn_rewind(m.cache.kvarn, m.pos, gl.stream);
+                    NC_CUDA_CHECK(cudaGetLastError());
+                }
             }
         }
         cudaMemcpyAsync(gl.d_saved_last_h, gl.d_final_h + (size_t)accepted * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, gl.stream);

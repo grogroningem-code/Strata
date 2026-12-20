@@ -219,26 +219,77 @@ void nc_gdp_o_norm_gated(const __nv_bfloat16* x, const __nv_bfloat16* z,
 
 // ---- DSA Lightning Indexer + Sparse/Full MQA Attention (NoPE, n_kv=1, d=256) ----
 enum class NcKvType : uint8_t {
-    BF16 = 0,
-    Q8_0 = 1,
-    Q4_0 = 2,
+    BF16    = 0,
+    Q8_0    = 1,
+    Q4_0    = 2,
+    KVARN5  = 3,
+    KVARN65 = 4,
+    KVARN56 = 5,
 };
 
+inline bool nc_kv_is_kvarn(NcKvType kv_type) {
+    return kv_type == NcKvType::KVARN5 ||
+           kv_type == NcKvType::KVARN65 ||
+           kv_type == NcKvType::KVARN56;
+}
+
+inline int nc_kv_kvarn_k_bits(NcKvType kv_type) {
+    switch (kv_type) {
+        case NcKvType::KVARN65: return 6;
+        case NcKvType::KVARN5:
+        case NcKvType::KVARN56: return 5;
+        default:                return 0;
+    }
+}
+
+inline int nc_kv_kvarn_v_bits(NcKvType kv_type) {
+    switch (kv_type) {
+        case NcKvType::KVARN56: return 6;
+        case NcKvType::KVARN5:
+        case NcKvType::KVARN65: return 5;
+        default:                return 0;
+    }
+}
+
+// Note: for asymmetric KVarN (KVARN65 / KVARN56), returns the larger (6-bit) row size as a safe upper bound.
+// Callers allocating K and V separately should use nc_kv_k_row_bytes() / nc_kv_v_row_bytes().
 inline size_t nc_kv_row_bytes(int head_dim, NcKvType kv_type) {
     switch (kv_type) {
-        case NcKvType::Q8_0: return (size_t)(head_dim / 32) * 34u;
-        case NcKvType::Q4_0: return (size_t)(head_dim / 32) * 18u;
+        case NcKvType::Q8_0:    return (size_t)(head_dim / 32) * 34u;
+        case NcKvType::Q4_0:    return (size_t)(head_dim / 32) * 18u;
+        case NcKvType::KVARN5:  return (size_t)head_dim * 5u / 8u;
+        case NcKvType::KVARN65:
+        case NcKvType::KVARN56: return (size_t)head_dim * 6u / 8u;
         case NcKvType::BF16:
-        default:             return (size_t)head_dim * sizeof(uint16_t);
+        default:                return (size_t)head_dim * sizeof(uint16_t);
     }
+}
+
+// Minimum split-K scratch slots required by nc_mqa_attention / nc_mqa_attention_kvarn:
+// T <= 8 uses n_splits = 32 (up to 8 * 32 = 256 slots), T <= 16 uses n_splits = 4 (64 slots), T > 16 uses 1.
+inline size_t nc_mqa_min_split_slots(int Tmax) noexcept {
+    return std::max<size_t>((size_t)std::max(Tmax, 1), 256u);
+}
+
+inline size_t nc_kv_k_row_bytes(int head_dim, NcKvType kv_type) {
+    if (nc_kv_is_kvarn(kv_type)) return ((size_t)head_dim * (size_t)nc_kv_kvarn_k_bits(kv_type)) / 8u;
+    return nc_kv_row_bytes(head_dim, kv_type);
+}
+
+inline size_t nc_kv_v_row_bytes(int head_dim, NcKvType kv_type) {
+    if (nc_kv_is_kvarn(kv_type)) return ((size_t)head_dim * (size_t)nc_kv_kvarn_v_bits(kv_type)) / 8u;
+    return nc_kv_row_bytes(head_dim, kv_type);
 }
 
 inline const char* nc_kv_type_name(NcKvType kv_type) {
     switch (kv_type) {
-        case NcKvType::Q8_0: return "q8_0";
-        case NcKvType::Q4_0: return "q4_0";
+        case NcKvType::Q8_0:    return "q8_0";
+        case NcKvType::Q4_0:    return "q4_0";
+        case NcKvType::KVARN5:  return "kvarn5";
+        case NcKvType::KVARN65: return "kvarn65";
+        case NcKvType::KVARN56: return "kvarn56";
         case NcKvType::BF16:
-        default:             return "bf16";
+        default:                return "bf16";
     }
 }
 
