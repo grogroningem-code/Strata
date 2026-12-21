@@ -296,7 +296,10 @@ inline const char* nc_kv_type_name(NcKvType kv_type) {
 void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
                         void* k_cache, void* v_cache,
                         int pos_start, int T, int head_dim, cudaStream_t stream,
-                        NcKvType kv_type = NcKvType::BF16);
+                        NcKvType kv_type = NcKvType::BF16,
+                        void* host_k_cache = nullptr,
+                        void* host_v_cache = nullptr,
+                        const int32_t* page_table = nullptr);
 
 void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, __nv_bfloat16* idx_k_cache,
                            int pos_start, int T, int idx_dim, cudaStream_t stream);
@@ -308,6 +311,12 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          cudaStream_t stream, uint32_t* topk_scratch = nullptr,
                          bool use_tc = false, bool scores_only = false);  // nc-fastmtp: scores_only leaves the selection to the caller
 
+// nc-dsa-topk-test: direct wrappers over the two top-k paths (flat score buffer, stride 1).
+void nc_dsa_topk_from_scores(const float* scores, int kv_len, int topk,
+                             int32_t* topk_out, uint32_t* topk_scratch, cudaStream_t stream);
+void nc_dsa_topk_radix_from_scores(const float* scores, int kv_len, int topk,
+                                   int32_t* topk_out, cudaStream_t stream);
+
 void nc_mqa_attention(const __nv_bfloat16* q,
                       const void* k_cache, const void* v_cache,
                       const int32_t* sparse_idx, int topk,
@@ -317,7 +326,9 @@ void nc_mqa_attention(const __nv_bfloat16* q,
                       cudaStream_t stream,
                       uint8_t* out_act_q8 = nullptr,
                       NcKvType kv_type = NcKvType::BF16,
-                      bool use_tc = false);
+                      bool use_tc = false,
+                      const int32_t* page_table = nullptr,
+                      bool host_direct = false);
 
 // ---- Latent Shortcut MoE Router & Native CUDA MXFP4 / K-Quant / Strata S_K Routed Experts ----
 void nc_moe_router_topk(const float* router_logits, const float* router_biases,

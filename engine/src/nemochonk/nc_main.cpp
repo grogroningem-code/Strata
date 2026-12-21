@@ -127,6 +127,10 @@ void print_usage() {
         "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.375)\n"
         "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
         "  --kv-init N            Initial mapped KV tokens when --elastic 1 (default: 4096)\n"
+        "  --kv-resident N        Keep N K/V rows per DSA layer per slot in VRAM, rest in pinned host RAM (0 = off)\n"
+        "  --kv-resident-lazy 0|1 Pin --kv-resident host RAM lazily per slot as context grows (default: 1 on Linux)\n"
+        "  --kv-resident-chunk N  Rows per lazily pinned --kv-resident host chunk (default: 4096)\n"
+        "  --kv-resident-stats    Print per-layer/slot --kv-resident hit/miss/copy stats to stderr after each request\n"
         "  --kv bf16|q8_0|q4_0|kvarn5|kvarn65|kvarn56  DSA K/V cache quantization format (default: bf16)\n"
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
         "  --expert-profile P     Hot-expert preload profile: auto | off | PATH (default: auto)\n"
@@ -784,6 +788,10 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 eng.save_prefix_checkpoint_slot(slot);
             }
             const auto& st = eng.stats();
+            if (opts.kv_resident_stats) {
+                nc_print_kv_resident_stats(eng.kv_resident_stats(slot), "[nc-serve]");
+            }
+            eng.reset_kv_resident_stats(slot);
             std::printf("DONE %d %zu %.2f %.2f %s %llu %llu %d %llu %llu\n",
                         gen_cnt, effective_prompt_tokens, pp_ms, tg_ms, finish,
                         (unsigned long long)st.mtp_accepted,
@@ -863,6 +871,13 @@ int main(int argc, char** argv) {
             opts.elastic = (v == "1" || v == "on" || v == "true");
         }
         else if (a == "--kv-init") opts.kv_init_tokens = std::max(256, std::atoi(nx().c_str()));
+        else if (a == "--kv-resident") opts.kv_resident = std::atoi(nx().c_str());
+        else if (a == "--kv-resident-lazy") {
+            const std::string v = nx();
+            opts.kv_resident_lazy = (v == "1" || v == "on" || v == "true");
+        }
+        else if (a == "--kv-resident-chunk") opts.kv_resident_chunk = std::atoi(nx().c_str());
+        else if (a == "--kv-resident-stats") opts.kv_resident_stats = true;
         else if (a == "--kv") {
             std::string v = nx();
             for (char& ch : v) ch = (char)std::tolower((unsigned char)ch);
@@ -1249,6 +1264,9 @@ int main(int argc, char** argv) {
     if (st.elastic_borrows > 0 || st.elastic_returns > 0) {
         std::fprintf(stderr, "[nc] Elastic VMM: borrowed=%llu chunks, returned=%llu chunks\n",
                      (unsigned long long)st.elastic_borrows, (unsigned long long)st.elastic_returns);
+    }
+    if (opts.kv_resident_stats) {
+        nc_print_kv_resident_stats(eng.kv_resident_stats(0), "[nc]");
     }
     return 0;
 }

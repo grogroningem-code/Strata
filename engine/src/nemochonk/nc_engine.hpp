@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <random>
 #include <string>
@@ -48,7 +49,11 @@ struct NcEngineOpts {
     int lookup_max_t = 5;               // --lookup-max-t N: max suffix-lookup draft tokens (1..5)
     bool elastic = false;               // --elastic: CUDA VMM dynamic KV <-> experts borrowing
     int kv_init_tokens = 4096;          // --kv-init: initial mapped KV tokens when elastic=true
-    NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0)
+    int kv_resident = 0;                // --kv-resident N: VRAM resident rows per DSA layer per slot (0 = off)
+    bool kv_resident_lazy = true;       // --kv-resident-lazy 0|1: reserve VA at load, pin host chunks per slot on demand (Linux)
+    int kv_resident_chunk = 4096;       // --kv-resident-chunk N: rows per lazily pinned host chunk (page-aligned)
+    bool kv_resident_stats = false;     // --kv-resident-stats: print per-layer/slot resident KV stats to stderr
+    NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0 | kvarn5 | kvarn65 | kvarn56)
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     bool quiet = false;
@@ -77,6 +82,73 @@ struct NcStats {
     }
 };
 
+struct NcKvResidentLayerStats {
+    int dsa_idx = -1;       // 0..num_dsa_layers-1, or -1 for MTP DSA layer
+    bool is_mtp = false;
+    uint64_t rows_selected = 0;
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t bytes_copied = 0;
+    uint64_t calls = 0;
+    uint32_t overflow_count = 0;
+};
+
+struct NcKvResidentStats {
+    int slot = 0;
+    int resident_rows = 0;
+    bool active = false;
+    bool lazy = false;
+    int chunk_rows = 0;
+    uint64_t rows_selected = 0;
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t bytes_copied = 0;
+    uint64_t calls = 0;
+    uint32_t overflow_count = 0;
+    uint64_t pinned_bytes = 0;          // currently pinned host bytes for this slot (all DSA + MTP layers)
+    uint64_t reserved_bytes = 0;        // reserved host bytes for this slot (all DSA + MTP layers)
+    uint64_t total_pinned_bytes = 0;    // currently pinned host bytes across all slots
+    uint64_t total_reserved_bytes = 0;  // reserved host bytes across all slots
+    std::vector<NcKvResidentLayerStats> layers;
+};
+
+inline void nc_print_kv_resident_stats(const NcKvResidentStats& ks, const char* prefix = "[nc]") {
+    if (!ks.active) return;
+    const double hit_pct = ks.rows_selected > 0
+        ? (100.0 * (double)ks.hits / (double)ks.rows_selected) : 0.0;
+    const double mib = (double)ks.bytes_copied / (1024.0 * 1024.0);
+    const double pin_mib = (double)ks.pinned_bytes / (1024.0 * 1024.0);
+    const double res_mib = (double)ks.reserved_bytes / (1024.0 * 1024.0);
+    const double tot_pin_mib = (double)ks.total_pinned_bytes / (1024.0 * 1024.0);
+    const double tot_res_mib = (double)ks.total_reserved_bytes / (1024.0 * 1024.0);
+    std::fprintf(stderr,
+                 "%s kv-resident slot=%d pool=%d | total: selected=%llu hits=%llu (%.1f%%) misses=%llu copied=%.2f MiB (%llu B) calls=%llu | host pinned=%.2f/%.2f MiB (all=%.2f/%.2f MiB)\n",
+                 prefix, ks.slot, ks.resident_rows,
+                 (unsigned long long)ks.rows_selected, (unsigned long long)ks.hits, hit_pct,
+                 (unsigned long long)ks.misses, mib, (unsigned long long)ks.bytes_copied,
+                 (unsigned long long)ks.calls, pin_mib, res_mib, tot_pin_mib, tot_res_mib);
+    for (const auto& l : ks.layers) {
+        const double l_pct = l.rows_selected > 0
+            ? (100.0 * (double)l.hits / (double)l.rows_selected) : 0.0;
+        if (l.is_mtp) {
+            std::fprintf(stderr,
+                         "%s   slot=%d layer=mtp  : selected=%llu hits=%llu (%.1f%%) misses=%llu copied=%.2f MiB (%llu B)\n",
+                         prefix, ks.slot,
+                         (unsigned long long)l.rows_selected, (unsigned long long)l.hits, l_pct,
+                         (unsigned long long)l.misses, (double)l.bytes_copied / (1024.0 * 1024.0),
+                         (unsigned long long)l.bytes_copied);
+        } else {
+            std::fprintf(stderr,
+                         "%s   slot=%d layer=dsa%02d: selected=%llu hits=%llu (%.1f%%) misses=%llu copied=%.2f MiB (%llu B)\n",
+                         prefix, ks.slot, l.dsa_idx,
+                         (unsigned long long)l.rows_selected, (unsigned long long)l.hits, l_pct,
+                         (unsigned long long)l.misses, (double)l.bytes_copied / (1024.0 * 1024.0),
+                         (unsigned long long)l.bytes_copied);
+        }
+    }
+    std::fflush(stderr);
+}
+
 struct NcPlacementSummary {
     int num_gpus = 1;
     std::vector<int> gpu_ids;
@@ -98,6 +170,11 @@ struct NcPlacementSummary {
     bool eprof_loaded = false;
     int max_slots = 1;
     double slot_kv_state_mib = 0.0;     // per-slot KV + indexer + GDP + MTP state footprint
+    int kv_resident_rows = 0;           // active VRAM resident rows per DSA layer (0 = off / fits in N)
+    bool kv_resident_lazy = false;      // true when lazy per-slot host pinning is active
+    int kv_resident_chunk = 0;          // active lazy host chunk size in rows (0 when eager)
+    double kv_host_ram_gib = 0.0;       // reserved (or eagerly pinned) host RAM GiB for --kv-resident (all slots)
+    double kv_host_pinned_gib = 0.0;    // host RAM GiB pinned at load (0.0 when lazy, == kv_host_ram_gib when eager)
 };
 
 
@@ -393,6 +470,13 @@ public:
     const NcPlacementSummary& placement() const { return placement_; }
     const NcStats& stats() const { return stats_; }
     void reset_stats() { stats_.reset(); }
+    NcKvResidentStats kv_resident_stats(int slot = 0) const;
+    void reset_kv_resident_stats(int slot = 0);
+    bool debug_poison_kv_vram_pool(int slot, uint8_t byte_val, std::string& err);
+    bool debug_count_resident_rows(int slot, int pos_begin, int pos_end, int* out_count, std::string& err) const;
+    uint64_t debug_kv_pinned_bytes(int slot) const;
+    int debug_slot_mtp_pos(int slot) const;  // -1 for a bad slot
+    void debug_set_kv_register_fail_pos(int slot, int fail_pos, int fail_layer = -1);
     int cur_pos() const { return cur_pos_; }
     int max_ctx() const { return opts_.max_ctx; }
     int max_chunk() const { return opts_.max_chunk; }

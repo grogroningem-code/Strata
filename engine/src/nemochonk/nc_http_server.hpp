@@ -720,6 +720,7 @@ inline int run_openai_http_server_batched(NcEngine& eng,
         int gen_tokens = 0;
         double hit_pct = 0.0;
         double mtp_pct = 0.0;
+        NcKvResidentStats kv_res_stats;
 
         // Scheduler-thread-only fields
         enum class Phase { Prefill, Decode } phase = Phase::Prefill;
@@ -769,11 +770,16 @@ inline int run_openai_http_server_batched(NcEngine& eng,
                 tg_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - job->t_tg0).count();
             }
+            const NcKvResidentStats kv_rs = eng.kv_resident_stats(s);
+            if (opts.kv_resident_stats && kv_rs.active) {
+                nc_print_kv_resident_stats(kv_rs, "[nc-http]");
+            }
             {
                 std::lock_guard<std::mutex> lk(job->mu);
                 job->tg_ms = tg_ms;
                 job->hit_pct = hit_pct;
                 job->mtp_pct = mtp_pct;
+                job->kv_res_stats = kv_rs;
                 job->failed = failed;
                 if (failed) job->err_msg = err_msg;
                 job->done = true;
@@ -856,6 +862,7 @@ inline int run_openai_http_server_batched(NcEngine& eng,
                              nc_route_reason_name(dec.reason));
                 std::fflush(stderr);
 
+                eng.reset_kv_resident_stats(s);
                 job->slot = s;
                 job->cache_n = cache_n;
                 job->delta_n = (int)job->prompt_ids.size() - cache_n;
@@ -1591,7 +1598,17 @@ inline int run_openai_http_server_batched(NcEngine& eng,
              << ",\"predicted_ms\":" << tg_ms
              << ",\"predicted_per_second\":" << tg_tps
              << ",\"vram_hit_pct\":" << job->hit_pct
-             << ",\"mtp_accept_pct\":" << job->mtp_pct << "}";
+             << ",\"mtp_accept_pct\":" << job->mtp_pct;
+        if (job->kv_res_stats.active) {
+            tail << ",\"kv_resident_selected\":" << job->kv_res_stats.rows_selected
+                 << ",\"kv_resident_hits\":" << job->kv_res_stats.hits
+                 << ",\"kv_resident_misses\":" << job->kv_res_stats.misses
+                 << ",\"kv_resident_bytes_copied\":" << job->kv_res_stats.bytes_copied
+                 << ",\"kv_resident_pinned_bytes\":" << job->kv_res_stats.pinned_bytes
+                 << ",\"kv_resident_total_pinned_bytes\":" << job->kv_res_stats.total_pinned_bytes
+                 << ",\"kv_resident_total_reserved_bytes\":" << job->kv_res_stats.total_reserved_bytes;
+        }
+        tail << "}";
 
         if (job->stream) {
             if (client_alive && ensure_sse_started()) {
@@ -1625,10 +1642,21 @@ inline int run_openai_http_server_batched(NcEngine& eng,
             send_json_response(cli, 200, "OK", body.str(), cors_hdrs);
         }
 
-        std::fprintf(stderr,
-            "[nc-http] #%llu slot=%d %s pp=%d (%.1f tok/s) tg=%d (%.2f tok/s) finish=%s\n",
-            (unsigned long long)job->req_id, job->slot, job->stream ? "SSE" : "JSON",
-            pp_n, pp_tps, gen_cnt, tg_tps, finish_reason);
+        if (job->kv_res_stats.active) {
+            const double kv_hp = job->kv_res_stats.rows_selected > 0
+                ? (100.0 * (double)job->kv_res_stats.hits / (double)job->kv_res_stats.rows_selected) : 0.0;
+            std::fprintf(stderr,
+                "[nc-http] #%llu slot=%d %s pp=%d (%.1f tok/s) tg=%d (%.2f tok/s) kv_res=%llu/%llu (%.1f%%, %.2f MiB) finish=%s\n",
+                (unsigned long long)job->req_id, job->slot, job->stream ? "SSE" : "JSON",
+                pp_n, pp_tps, gen_cnt, tg_tps,
+                (unsigned long long)job->kv_res_stats.hits, (unsigned long long)job->kv_res_stats.rows_selected,
+                kv_hp, (double)job->kv_res_stats.bytes_copied / (1024.0 * 1024.0), finish_reason);
+        } else {
+            std::fprintf(stderr,
+                "[nc-http] #%llu slot=%d %s pp=%d (%.1f tok/s) tg=%d (%.2f tok/s) finish=%s\n",
+                (unsigned long long)job->req_id, job->slot, job->stream ? "SSE" : "JSON",
+                pp_n, pp_tps, gen_cnt, tg_tps, finish_reason);
+        }
         std::fflush(stderr);
         nc_close_sock(cli);
     };
@@ -1929,6 +1957,7 @@ inline int run_openai_http_server(NcEngine& eng,
         }
         const int delta_n = (int)prompt_ids.size() - cache_n;
         eng.reset_stats();
+        eng.reset_kv_resident_stats(0);
         std::mt19937_64 rng(seed);
         std::vector<float> logits;
         int next_id = 0;
@@ -2241,6 +2270,10 @@ inline int run_openai_http_server(NcEngine& eng,
         const double pp_tps = (double)pp_n / std::max(pp_ms / 1000.0, 1e-9);
         const double tg_tps = (double)pred_n / std::max(tg_ms / 1000.0, 1e-9);
         const auto& st = eng.stats();
+        const NcKvResidentStats kv_rs = eng.kv_resident_stats(0);
+        if (opts.kv_resident_stats && kv_rs.active) {
+            nc_print_kv_resident_stats(kv_rs, "[nc-http]");
+        }
         const double hit_pct = st.total_expert_lookups > 0
             ? (100.0 * (double)(st.vram_expert_hits + st.peer_expert_hits) / (double)st.total_expert_lookups) : 0.0;
         const double mtp_pct = st.mtp_drafted > 0
@@ -2258,7 +2291,17 @@ inline int run_openai_http_server(NcEngine& eng,
              << ",\"predicted_ms\":" << tg_ms
              << ",\"predicted_per_second\":" << tg_tps
              << ",\"vram_hit_pct\":" << hit_pct
-             << ",\"mtp_accept_pct\":" << mtp_pct << "}";
+             << ",\"mtp_accept_pct\":" << mtp_pct;
+        if (kv_rs.active) {
+            tail << ",\"kv_resident_selected\":" << kv_rs.rows_selected
+                 << ",\"kv_resident_hits\":" << kv_rs.hits
+                 << ",\"kv_resident_misses\":" << kv_rs.misses
+                 << ",\"kv_resident_bytes_copied\":" << kv_rs.bytes_copied
+                 << ",\"kv_resident_pinned_bytes\":" << kv_rs.pinned_bytes
+                 << ",\"kv_resident_total_pinned_bytes\":" << kv_rs.total_pinned_bytes
+                 << ",\"kv_resident_total_reserved_bytes\":" << kv_rs.total_reserved_bytes;
+        }
+        tail << "}";
 
         if (stream) {
             if (client_alive) {
@@ -2297,10 +2340,21 @@ inline int run_openai_http_server(NcEngine& eng,
             send_json_response(cli, 200, "OK", body.str(), cors_hdrs);
         }
 
-        std::fprintf(stderr,
-            "[nc-http] #%llu %s pp=%d (%.1f tok/s) tg=%d (%.2f tok/s) hit=%.1f%% mtp=%.1f%% finish=%s\n",
-            (unsigned long long)req_counter, stream ? "SSE" : "JSON",
-            pp_n, pp_tps, gen_cnt, tg_tps, hit_pct, mtp_pct, finish_reason);
+        if (kv_rs.active) {
+            const double kv_hp = kv_rs.rows_selected > 0
+                ? (100.0 * (double)kv_rs.hits / (double)kv_rs.rows_selected) : 0.0;
+            std::fprintf(stderr,
+                "[nc-http] #%llu %s pp=%d (%.1f tok/s) tg=%d (%.2f tok/s) hit=%.1f%% mtp=%.1f%% kv_res=%llu/%llu (%.1f%%, %.2f MiB) finish=%s\n",
+                (unsigned long long)req_counter, stream ? "SSE" : "JSON",
+                pp_n, pp_tps, gen_cnt, tg_tps, hit_pct, mtp_pct,
+                (unsigned long long)kv_rs.hits, (unsigned long long)kv_rs.rows_selected,
+                kv_hp, (double)kv_rs.bytes_copied / (1024.0 * 1024.0), finish_reason);
+        } else {
+            std::fprintf(stderr,
+                "[nc-http] #%llu %s pp=%d (%.1f tok/s) tg=%d (%.2f tok/s) hit=%.1f%% mtp=%.1f%% finish=%s\n",
+                (unsigned long long)req_counter, stream ? "SSE" : "JSON",
+                pp_n, pp_tps, gen_cnt, tg_tps, hit_pct, mtp_pct, finish_reason);
+        }
         std::fflush(stderr);
         nc_close_sock(cli);
     }

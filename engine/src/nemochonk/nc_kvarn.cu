@@ -168,7 +168,8 @@ k_mqa_attn_kvarn_mqa16(const __nv_bfloat16* __restrict__ q,
                        __nv_bfloat16* __restrict__ direct_out,
                        float* __restrict__ partial_out,
                        float* __restrict__ partial_ml,
-                       int pos_start, int n_heads, int n_splits) {
+                       int pos_start, int n_heads, int n_splits,
+                       const int32_t* __restrict__ page_table) {
     const int n_hg = (n_heads + 15) >> 4;  // 1 for Nano-95B (16h), 2 for Flash-422B (32h)
     const int t    = (int)blockIdx.x / n_hg;
     const int hg   = (int)blockIdx.x % n_hg;
@@ -220,8 +221,9 @@ k_mqa_attn_kvarn_mqa16(const __nv_bfloat16* __restrict__ q,
             kv_pos = sp_row ? __ldg(sp_row + base + ld_tk) : (base + ld_tk);
         }
         if (kv_pos >= 0) {
+            const int phys_blk = page_table ? __ldg(page_table + kv_pos) : kv_pos;
             float dec[8];
-            strata::kernels::kv_kvarn_decode8(kp, is_v_loader != 0, 256, kv_pos, kv_pos, 0, ld_d0, dec);
+            strata::kernels::kv_kvarn_decode8(kp, is_v_loader != 0, 256, kv_pos, phys_blk, 0, ld_d0, dec);
             float4* dst = reinterpret_cast<float4*>((is_v_loader ? s_v[ld_tk] : s_k[ld_tk]) + ld_d0);
             dst[0] = make_float4(dec[0], dec[1], dec[2], dec[3]);
             dst[1] = make_float4(dec[4], dec[5], dec[6], dec[7]);
@@ -363,16 +365,26 @@ void nc_kvarn_init_state(const NcKvarnState& st, cudaStream_t stream) {
     kp.n_head_kv      = 1;
     kp.page_size      = 1;
     strata::kernels::kv_kvarn_write_desc(st.desc, kp, (void*)stream);
+    if (st.host_desc != nullptr && st.host_k_codes != nullptr) {
+        strata::kernels::KvarnAttnPool kp_host = kp;
+        kp_host.k_kvarn        = st.host_k_codes;
+        kp_host.v_kvarn        = st.host_v_codes;
+        kp_host.kvarn_tok_meta = st.host_tok_meta;
+        strata::kernels::kv_kvarn_write_desc(st.host_desc, kp_host, (void*)stream);
+    }
     strata::kernels::kv_kvarn_rewind(st.meta, 0, (void*)stream);
 }
 
 void nc_kvarn_rewind(const NcKvarnState& st, int upto_pos, cudaStream_t stream) {
     if (!st.active()) return;
     const strata::kernels::QsaShapes s = make_nc_qsa_shapes(st.head_dim);
-    strata::kernels::KvarnBlockPtrs no_host{};
+    strata::kernels::KvarnBlockPtrs host{};
+    host.k        = st.host_k_codes;
+    host.v        = st.host_v_codes;
+    host.tok_meta = st.host_tok_meta;
     strata::kernels::kv_kvarn_rewind_state(
-        st.desc, no_host, st.k_stage, st.v_stage, st.meta,
-        nullptr, (int64_t)upto_pos, s, (void*)stream);
+        st.desc, host, st.k_stage, st.v_stage, st.meta,
+        st.page_table, (int64_t)upto_pos, s, (void*)stream);
 }
 
 void nc_kvarn_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
@@ -387,11 +399,15 @@ void nc_kvarn_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
     vram.v        = st.v_codes;
     vram.tok_meta = st.tok_meta;
     const strata::kernels::QsaShapes s = make_nc_qsa_shapes(st.head_dim);
+    strata::kernels::KvarnBlockPtrs host{};
+    host.k        = st.host_k_codes;
+    host.v        = st.host_v_codes;
+    host.tok_meta = st.host_tok_meta;
     strata::kernels::kv_kvarn_append_batch(
         vram, st.grp_meta, st.k_stage, st.v_stage, st.meta,
-        nullptr, (int64_t)pos_start, (int64_t)T,
+        st.page_table, (int64_t)pos_start, (int64_t)T,
         k_rot_scratch, v_rot_scratch,
-        st.k_bits, st.v_bits, s, (void*)stream);
+        st.k_bits, st.v_bits, s, (void*)stream, host);
 }
 
 void nc_mqa_attention_kvarn(const __nv_bfloat16* q,
@@ -401,7 +417,8 @@ void nc_mqa_attention_kvarn(const __nv_bfloat16* q,
                             float* split_out_scratch, float* split_ml_scratch,
                             int pos_start, int T, int n_heads,
                             cudaStream_t stream,
-                            uint8_t* out_act_q8) {
+                            uint8_t* out_act_q8,
+                            bool use_host_direct) {
     if (T <= 0 || !st.active()) return;
     const int max_kv = sparse_idx ? topk : (pos_start + T);
     const int K_tot  = n_heads * st.head_dim;
@@ -412,10 +429,13 @@ void nc_mqa_attention_kvarn(const __nv_bfloat16* q,
 
     const int n_hg = (n_heads + 15) >> 4;
     dim3 grid((unsigned)(T * n_hg), (unsigned)n_splits);
+    const strata::kernels::KvarnAttnPool* active_desc =
+        (use_host_direct && st.host_desc != nullptr) ? st.host_desc : st.desc;
+    const int32_t* active_pt = use_host_direct ? nullptr : st.page_table;
     k_mqa_attn_kvarn_mqa16<<<grid, 512, 0, stream>>>(
-        q, st.desc, sparse_idx, topk,
+        q, active_desc, sparse_idx, topk,
         out, split_out_scratch, split_ml_scratch,
-        pos_start, n_heads, n_splits);
+        pos_start, n_heads, n_splits, active_pt);
 
     if (n_splits > 1) {
         const bool fuse_q8 = (out_act_q8 != nullptr && T == 1);

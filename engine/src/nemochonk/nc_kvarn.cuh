@@ -20,6 +20,12 @@ struct NcKvarnState {
     uint16_t* v_stage  = nullptr;   // [4 * 128 * 256] FP16 rotated
     int32_t*  meta     = nullptr;   // [4]: [0]=stage_group, [1..3]=valid group tag per tail slot (-1=invalid)
     strata::kernels::KvarnAttnPool* desc = nullptr;  // device copy of KvarnAttnPool descriptor
+    // Optional --kv-resident streaming fields (all nullptr when kv_resident == 0):
+    uint8_t*  host_k_codes  = nullptr;   // pinned device-mapped full [max_ctx * 2 * slice_bytes(k_bits)]
+    uint8_t*  host_v_codes  = nullptr;   // pinned device-mapped full [max_ctx * 2 * slice_bytes(v_bits)]
+    uint16_t* host_tok_meta = nullptr;   // pinned device-mapped full [max_ctx * 2 * 4]
+    const int32_t* page_table = nullptr; // [max_ctx] logical row -> VRAM slot
+    strata::kernels::KvarnAttnPool* host_desc = nullptr;  // device KvarnAttnPool pointing to host arrays for prefill
     int k_bits   = 0;
     int v_bits   = 0;
     int head_dim = 0;
@@ -27,6 +33,9 @@ struct NcKvarnState {
 
     bool active() const noexcept {
         return desc != nullptr && k_bits > 0 && v_bits > 0;
+    }
+    bool streamed() const noexcept {
+        return page_table != nullptr && host_k_codes != nullptr;
     }
 };
 
@@ -51,6 +60,7 @@ void nc_mqa_attention_kvarn(const __nv_bfloat16* q,
                             float* split_out_scratch, float* split_ml_scratch,
                             int pos_start, int T, int n_heads,
                             cudaStream_t stream,
-                            uint8_t* out_act_q8 = nullptr);
+                            uint8_t* out_act_q8 = nullptr,
+                            bool use_host_direct = false);
 
 }  // namespace strata::nemochonk
