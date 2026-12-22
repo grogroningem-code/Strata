@@ -8,9 +8,10 @@ Measured with no drafter:
 |---|---|---:|---:|
 | Gyro-M-Fast | 2x RTX 2080 Ti 22 GB, Linux | 1 | 87 |
 | Gyro-M-Fast | 2x RTX 2080 Ti 22 GB, Linux | 8 | 288 |
-| Gyro-S | RTX 4090 Laptop 16 GB, Windows, about 59% of the experts on the card | 1 | 31 to 35 |
+| Gyro-S | RTX 4090 Laptop 16 GB, Windows, about 59% of the experts on the card | 1 | 33 |
+| Gyro-S, `--cuda-graph 1` | the same laptop | 1 | 50 |
 
-The Gyro-S row comes from a build slightly older than this branch.
+On Windows, add `--cuda-graph 1` and keep `--parallel 1`; the [README](README.md) has the steps.
 
 There is no ready-made program to download; you build it yourself. The code is on the branch `nemochonk-gyro`. The `main` branch of this fork is an old copy of Strata and can't read these files.
 

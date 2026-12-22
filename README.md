@@ -25,6 +25,56 @@
 
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
+## NemoChonk Gyro on Windows: about 50 tokens/s on a 16 GB laptop card
+
+This fork adds agentionai's Gyro quants of NemoChonk Nano 95B-A7B to Strata. Everything below this section is the original Strata README, and its installer does not include the Gyro code.
+
+Measured on an RTX 4090 Laptop (16 GB) with 32 GB of DDR5-6800 and Windows 11, Gyro-S, one chat, short prompts, no drafter:
+
+| Setting | Tokens/s, average of 10 answers | Range |
+|---|---:|---:|
+| default | 32.9 | 30.4 to 35.4 |
+| `--cuda-graph 1` | 49.8 | 45.0 to 55.0 |
+
+**Why one flag does so much.** The engine starts about 950 small GPU jobs per token. Under Windows each start took about 28 microseconds in the profiler, against about 5 on a Linux machine. `--cuda-graph 1` records the jobs of a block once and replays them with a single call. On Linux (2x RTX 2080 Ti) the same flag gained nothing.
+
+1. Install Visual Studio with the C++ workload, the CUDA Toolkit, CMake 3.24 or newer, Ninja and Git.
+2. Open the "x64 Native Tools Command Prompt for VS" and build. `89` is for RTX 40 cards; use `86` for RTX 30 or `75` for RTX 20.
+
+   ```bat
+   git clone --depth 1 -b nemochonk-gyro https://github.com/grogroningem-code/Strata.git
+   cd Strata
+   cmake -S engine/src/nemochonk -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89
+   ninja -C build strata-nemochonk nc_unit_test
+   build\nc_unit_test.exe
+   ```
+
+3. Download `NemoChonk-Nano-95B-A7B-Gyro-S.gguf` from [agentionai on Hugging Face](https://huggingface.co/agentionai/NemoChonk-Nano-95B-A7B-Preview-Gyro-GGUF).
+4. Close programs that use the graphics card, then start the server:
+
+   ```bat
+   build\strata-nemochonk.exe --model NemoChonk-Nano-95B-A7B-Gyro-S.gguf --port 8080 --gpus 1 --parallel 1 --ctx 163840 --cuda-graph 1 --kv kvarn65 --kv-idx q8 --kv-resident 32768 --reasoning none --temp 1 --top-p 1 --min-p 0.005
+   ```
+
+   It answers on `http://127.0.0.1:8080/v1` like the OpenAI API.
+
+**Faster prompt reading.** When the model doesn't fit on the card, the engine reads prompts in pieces of 256 tokens, and I measured about 470 tokens/s that way. Larger pieces, with the missing experts sent to the card, were 2.1 to 3.5 times as fast. In the same prompt window, before you start the server:
+
+   ```bat
+   set STRATA_PCIE_COLD_PREFILL=1
+   ```
+
+and add `--chunk 2048` to the command. Two 16,000-token prompts then took 16 and 9 seconds (1,000 and 1,664 tokens/s; the first one after a start is slower). It costs about 2% of the experts on the card, which slows writing a little. `--chunk 4096` was no faster.
+
+If you get less:
+
+- Keep `--parallel 1`. With 2 or more, this version ignores `--cuda-graph`.
+- Look for `--cuda-graph: GDP decode / verify segments run as CUDA graphs` in the startup log. Without that line the flag is off.
+- Check `experts=... (304/512 slots/MoE = 59.4%)` in the log. The model doesn't fit on a 16 GB card, so the rest of the experts run on the processor, and each one missing from the card costs about 0.7 ms. More free card memory means fewer of them.
+- Ignore the first answer or two. The card is still collecting the experts your text needs, and I saw 20 to 27 tokens/s there.
+
+I haven't compared the answers of `--cuda-graph 1` bit for bit with the default. The speeds come from a build with one change that isn't on this branch yet; that change only runs when all experts fit on the card, so it was idle in this test. More settings and limits: [NEMOCHONK-GYRO.md](NEMOCHONK-GYRO.md).
+
 ## Models
 
 We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.
