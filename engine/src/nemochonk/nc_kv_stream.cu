@@ -610,4 +610,49 @@ NcKvStreamCounters nc_kv_stream_read_counters(const NcKvStreamMap& m) {
     return out;
 }
 
+bool nc_kv_stage_host_to_scratch(const NcPinnedHostBuf& buf,
+                                 const NcKvCopyRuns& runs,
+                                 uint8_t* const dst[3],
+                                 int n_rows,
+                                 cudaStream_t stream) {
+    if (n_rows <= 0 || buf.ptr == nullptr || buf.dev_ptr == nullptr || runs.n <= 0 || runs.n > 3) {
+        return false;
+    }
+    if (buf.lazy) {
+        if (buf.chunk_rows <= 0) return false;
+        const int64_t pinned_rows = std::min<int64_t>(
+            static_cast<int64_t>(buf.max_rows),
+            static_cast<int64_t>(buf.pinned_chunks) * static_cast<int64_t>(buf.chunk_rows));
+        if (static_cast<int64_t>(n_rows) > pinned_rows) return false;
+    }
+    for (int a = 0; a < runs.n; ++a) {
+        if (runs.src[a] == nullptr || dst[a] == nullptr || runs.len[a] <= 0) return false;
+        if (runs.src[a] < buf.dev_ptr) return false;
+        const int64_t row_b = static_cast<int64_t>(runs.len[a]);
+        const size_t base_off = static_cast<size_t>(runs.src[a] - buf.dev_ptr);
+        const size_t total_bytes = static_cast<size_t>(static_cast<int64_t>(n_rows) * row_b);
+        if (base_off > buf.bytes || total_bytes > buf.bytes - base_off) return false;
+        const uint8_t* host_base = buf.ptr + base_off;
+        if (buf.lazy) {
+            for (int r0 = 0; r0 < n_rows; r0 += buf.chunk_rows) {
+                const int rc = std::min(buf.chunk_rows, n_rows - r0);
+                const size_t off = static_cast<size_t>(static_cast<int64_t>(r0) * row_b);
+                const size_t nbytes = static_cast<size_t>(static_cast<int64_t>(rc) * row_b);
+                if (cudaMemcpyAsync(dst[a] + off, host_base + off, nbytes,
+                                    cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    return false;
+                }
+            }
+        } else {
+            if (cudaMemcpyAsync(dst[a], host_base, total_bytes,
+                                cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 }  // namespace strata::nemochonk

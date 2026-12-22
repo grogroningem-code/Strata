@@ -177,22 +177,399 @@ k_tq_gather_act_img(const uint8_t* __restrict__ src_img,
 }
 
 // ============================================================================
-// 2. Core Warp Row-Dot Primitive for TQ2_T (GGUF type 144, 34 B / 128 weights)
+// 2. Core Warp Row-Dot Primitive for TQ2_T / TQK6 / TQK7 (KB in {6, 7, 8}, 2 + 4*KB B / 128w)
 //    4 blocks per warp-iteration (8 lanes per 128-weight block, 16 weights/lane).
-//    Uses smem-staged tq_lut_i8[2048] (4 KiB) and 4x __dp4a per lane per block.
+//    KB==8 stays byte-identical to original TQ2_T. KB in {6,7} loads only in-bounds 2-byte-aligned
+//    uint16_t payload halfwords (12 for KB=6, 14 for KB=7) and shuffles 3 halfwords per lane.
 // ============================================================================
+template <int KB>
+__device__ __forceinline__ void tq_decode_4x4(const uint8_t* blk, int l, int prev_lane, bool active,
+                                              const uint16_t* __restrict__ s_lut, float& dw, int (&wq)[4]) {
+    if constexpr (KB == 8) {
+        uint32_t w01 = 0u, w23 = 0u;
+        dw = 0.0f;
+        if (active) {
+            const uint16_t dh = __ldg(reinterpret_cast<const uint16_t*>(blk));
+            dw = __half2float(__ushort_as_half(dh)) * TQ_LUT_I8_SCALE;
+            const uint16_t* qs16 = reinterpret_cast<const uint16_t*>(blk + 2);
+            w01 = (uint32_t)__ldg(qs16 + 2 * l + 0);
+            w23 = (uint32_t)__ldg(qs16 + 2 * l + 1);
+        }
+        const uint32_t prev = __shfl_sync(0xFFFFFFFFu, w23 >> 8, prev_lane);
+        if (!active) return;
+
+        uint32_t st[4];
+        st[0] = ((prev << 8) | (w01 & 0xFFu)) & 0x7FFFu;
+        st[1] = __byte_perm(w01, 0u,  0x2201u) & 0x7FFFu;
+        st[2] = __byte_perm(w01, w23, 0x2214u) & 0x7FFFu;
+        st[3] = __byte_perm(w23, 0u,  0x2201u) & 0x7FFFu;
+
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t x = st[i] * 0x9e3779b1u;
+            wq[i] = (int)((uint32_t)s_lut[x >> 21] | ((uint32_t)s_lut[(x >> 10) & 2047u] << 16));
+        }
+    } else {
+        constexpr int NH = 2 * KB;  // 12 halfwords for KB=6 (24 B), 14 halfwords for KB=7 (28 B)
+        uint32_t u01 = 0u;
+        dw = 0.0f;
+        if (active) {
+            const uint16_t dh = __ldg(reinterpret_cast<const uint16_t*>(blk));
+            dw = __half2float(__ushort_as_half(dh)) * TQ_LUT_I8_SCALE;
+            const uint16_t* qs16 = reinterpret_cast<const uint16_t*>(blk + 2);
+            const uint32_t u0 = (uint32_t)__ldg(qs16 + l);
+            const uint32_t u1 = (l < NH - 8) ? (uint32_t)__ldg(qs16 + 8 + l) : 0u;
+            u01 = u0 | (u1 << 16);
+        }
+        const int off_lo = (28 - 4 * l) * KB;
+        const int h0 = off_lo >> 4;
+        const int h1 = (h0 + 1 < NH) ? (h0 + 1) : (h0 + 1 - NH);
+        const int h2 = (h0 + 2 < NH) ? (h0 + 2) : (h0 + 2 - NH);
+        const int base_lane = prev_lane & ~7;
+        const uint32_t p0 = __shfl_sync(0xFFFFFFFFu, u01, base_lane | (h0 & 7));
+        const uint32_t p1 = __shfl_sync(0xFFFFFFFFu, u01, base_lane | (h1 & 7));
+        const uint32_t p2 = __shfl_sync(0xFFFFFFFFu, u01, base_lane | (h2 & 7));
+        if (!active) return;
+
+        const uint64_t w0 = (h0 < 8) ? (p0 & 0xFFFFu) : (p0 >> 16);
+        const uint64_t w1 = (h1 < 8) ? (p1 & 0xFFFFu) : (p1 >> 16);
+        const uint64_t w2 = (h2 < 8) ? (p2 & 0xFFFFu) : (p2 >> 16);
+        const uint64_t bits48 = w0 | (w1 << 16) | (w2 << 32);
+        const int sh0 = off_lo - (h0 << 4);
+
+        uint32_t st[4];
+        st[3] = (uint32_t)(bits48 >> (sh0 + 0 * KB)) & 0x7FFFu;
+        st[2] = (uint32_t)(bits48 >> (sh0 + 1 * KB)) & 0x7FFFu;
+        st[1] = (uint32_t)(bits48 >> (sh0 + 2 * KB)) & 0x7FFFu;
+        st[0] = (uint32_t)(bits48 >> (sh0 + 3 * KB)) & 0x7FFFu;
+
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t x = st[i] * 0x9e3779b1u;
+            wq[i] = (int)((uint32_t)s_lut[x >> 21] | ((uint32_t)s_lut[(x >> 10) & 2047u] << 16));
+        }
+    }
+}
+
+template <bool Smem>
+__device__ __forceinline__ int tq_block_sum(const int (&wq)[4], float dw,
+                                            const uint8_t* xc, int K, int q8_off, int qblk, float& scale) {
+    const int4 qa = tq_ld_act<Smem>(reinterpret_cast<const int4*>(xc + q8_off));
+    const float da = tq_ld_act<Smem>(reinterpret_cast<const float*>(xc + K) + qblk);
+    int sumi = 0;
+    sumi = STRATA_DP4A(wq[0], qa.x, sumi);
+    sumi = STRATA_DP4A(wq[1], qa.y, sumi);
+    sumi = STRATA_DP4A(wq[2], qa.z, sumi);
+    sumi = STRATA_DP4A(wq[3], qa.w, sumi);
+    scale = dw * da;
+    return sumi;
+}
+
+template <bool Smem>
+__device__ __forceinline__ float tq_block_term(const int (&wq)[4], float dw,
+                                               const uint8_t* xc, int K, int q8_off, int qblk) {
+    float scale;
+    const int sumi = tq_block_sum<Smem>(wq, dw, xc, K, q8_off, qblk, scale);
+    return scale * (float)sumi;
+}
+
+template <int KB, int NC, int R, bool Smem = false>
+__device__ __forceinline__ void warp_dot_tq(const uint8_t* const (&wr)[R],
+                                            int K,
+                                            const uint16_t* __restrict__ s_lut,
+                                            const uint8_t* __restrict__ xb,
+                                            size_t cs,
+                                            int nc,
+                                            int lane,
+                                            float (&acc)[R][NC]) {
+    constexpr size_t BLK_BYTES = 2u + 4u * (size_t)KB;
+    const int nblk      = K >> 7;
+    const int nblk_full = nblk & ~3;
+    const int rem       = nblk & 3;
+    const int b_lane    = lane >> 3;
+    const int l         = lane & 7;
+    const int prev_lane = (lane & ~7) | ((l + 7) & 7);
+
+    #pragma unroll 1
+    for (int b0 = 0; b0 < nblk_full; b0 += 4) {
+        const int b      = b0 + b_lane;
+        const int qblk   = (b << 2) + (l >> 1);
+        const int q8_off = (b << 7) + (l << 4);
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            float dw;
+            int wq[4];
+            tq_decode_4x4<KB>(wr[r] + (size_t)b * BLK_BYTES, l, prev_lane, true, s_lut, dw, wq);
+            if constexpr (NC == 1) {
+                acc[r][0] += tq_block_term<Smem>(wq, dw, xb, K, q8_off, qblk);
+            } else {
+                #pragma unroll
+                for (int j = 0; j < NC; ++j) {
+                    if (j < nc) acc[r][j] += tq_block_term<Smem>(wq, dw, xb + (size_t)j * cs, K, q8_off, qblk);
+                }
+            }
+        }
+    }
+
+    // When R == 2 and rem == 2 (Nano w1 L=768, nblk=6), pack row 0 on lanes 0..15 and row 1 on
+    // lanes 16..31 so all 32 lanes work in 1 pass, then shuffle row 1 back for bit-identical sum order.
+    if constexpr (R == 2) {
+        if (rem == 2) {
+            const int b      = nblk_full + (b_lane & 1);
+            const int qblk   = (b << 2) + (l >> 1);
+            const int q8_off = (b << 7) + (l << 4);
+            const uint8_t* blk = ((b_lane < 2) ? wr[0] : wr[1]) + (size_t)b * BLK_BYTES;
+            float dw;
+            int wq[4];
+            tq_decode_4x4<KB>(blk, l, prev_lane, true, s_lut, dw, wq);
+            // Hand over scale and integer sum separately: shuffling the product would round it before the add,
+            // while the 4-block loop above fuses multiply and add (last-digit differences on real GPUs).
+            #pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                if (NC == 1 || j < nc) {
+                    float s0;
+                    const int   i0 = tq_block_sum<Smem>(wq, dw, xb + (size_t)j * cs, K, q8_off, qblk, s0);
+                    const float s1 = __shfl_xor_sync(0xFFFFFFFFu, s0, 16);
+                    const int   i1 = __shfl_xor_sync(0xFFFFFFFFu, i0, 16);
+                    if (b_lane < 2) { acc[0][j] += s0 * (float)i0; acc[1][j] += s1 * (float)i1; }
+                }
+            }
+            return;
+        }
+    }
+
+    if (rem > 0) {
+        const int b = nblk_full + b_lane;
+        const bool active = (b < nblk);
+        const int qblk   = (b << 2) + (l >> 1);
+        const int q8_off = (b << 7) + (l << 4);
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            float dw;
+            int wq[4];
+            tq_decode_4x4<KB>(active ? (wr[r] + (size_t)b * BLK_BYTES) : nullptr, l, prev_lane, active, s_lut, dw, wq);
+            if (active) {
+                if constexpr (NC == 1) {
+                    acc[r][0] += tq_block_term<Smem>(wq, dw, xb, K, q8_off, qblk);
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < NC; ++j) {
+                        if (j < nc) acc[r][j] += tq_block_term<Smem>(wq, dw, xb + (size_t)j * cs, K, q8_off, qblk);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Fast bit-exact R=2 single-token warp dot:
+// - Issues weight loads for BOTH rows together before __shfl_sync and s_lut lookups (2x MLP).
+// - Loads activation int4 qa and float da ONCE per 4-block step and reuses them across both rows.
+// - Preserves exact per-lane b0 = 0, 4, 8, ... FMA order and rem==2 packed 16-lane handoff.
+template <int KB>
+__device__ __forceinline__ void tq_decode_4x4_pair(const uint8_t* blk0, const uint8_t* blk1,
+                                                   int l, int prev_lane, bool active,
+                                                   const uint16_t* __restrict__ s_lut,
+                                                   float (&dw)[2], int (&wq)[2][4]) {
+    if constexpr (KB == 8) {
+        uint32_t w01_0 = 0u, w23_0 = 0u, w01_1 = 0u, w23_1 = 0u;
+        dw[0] = 0.0f;
+        dw[1] = 0.0f;
+        if (active) {
+            const uint16_t dh0 = __ldg(reinterpret_cast<const uint16_t*>(blk0));
+            const uint16_t dh1 = __ldg(reinterpret_cast<const uint16_t*>(blk1));
+            const uint16_t* qs0 = reinterpret_cast<const uint16_t*>(blk0 + 2);
+            const uint16_t* qs1 = reinterpret_cast<const uint16_t*>(blk1 + 2);
+            w01_0 = (uint32_t)__ldg(qs0 + 2 * l + 0);
+            w23_0 = (uint32_t)__ldg(qs0 + 2 * l + 1);
+            w01_1 = (uint32_t)__ldg(qs1 + 2 * l + 0);
+            w23_1 = (uint32_t)__ldg(qs1 + 2 * l + 1);
+            dw[0] = __half2float(__ushort_as_half(dh0)) * TQ_LUT_I8_SCALE;
+            dw[1] = __half2float(__ushort_as_half(dh1)) * TQ_LUT_I8_SCALE;
+        }
+        const uint32_t prev0 = __shfl_sync(0xFFFFFFFFu, w23_0 >> 8, prev_lane);
+        const uint32_t prev1 = __shfl_sync(0xFFFFFFFFu, w23_1 >> 8, prev_lane);
+        if (!active) return;
+
+        uint32_t st0[4], st1[4];
+        st0[0] = ((prev0 << 8) | (w01_0 & 0xFFu)) & 0x7FFFu;
+        st0[1] = __byte_perm(w01_0, 0u,    0x2201u) & 0x7FFFu;
+        st0[2] = __byte_perm(w01_0, w23_0, 0x2214u) & 0x7FFFu;
+        st0[3] = __byte_perm(w23_0, 0u,    0x2201u) & 0x7FFFu;
+
+        st1[0] = ((prev1 << 8) | (w01_1 & 0xFFu)) & 0x7FFFu;
+        st1[1] = __byte_perm(w01_1, 0u,    0x2201u) & 0x7FFFu;
+        st1[2] = __byte_perm(w01_1, w23_1, 0x2214u) & 0x7FFFu;
+        st1[3] = __byte_perm(w23_1, 0u,    0x2201u) & 0x7FFFu;
+
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t x0 = st0[i] * 0x9e3779b1u;
+            wq[0][i] = (int)((uint32_t)s_lut[x0 >> 21] | ((uint32_t)s_lut[(x0 >> 10) & 2047u] << 16));
+            const uint32_t x1 = st1[i] * 0x9e3779b1u;
+            wq[1][i] = (int)((uint32_t)s_lut[x1 >> 21] | ((uint32_t)s_lut[(x1 >> 10) & 2047u] << 16));
+        }
+    } else {
+        constexpr int NH = 2 * KB;
+        uint32_t u01_0 = 0u, u01_1 = 0u;
+        dw[0] = 0.0f;
+        dw[1] = 0.0f;
+        if (active) {
+            const uint16_t dh0 = __ldg(reinterpret_cast<const uint16_t*>(blk0));
+            const uint16_t dh1 = __ldg(reinterpret_cast<const uint16_t*>(blk1));
+            const uint16_t* qs0 = reinterpret_cast<const uint16_t*>(blk0 + 2);
+            const uint16_t* qs1 = reinterpret_cast<const uint16_t*>(blk1 + 2);
+            const uint32_t u0_0 = (uint32_t)__ldg(qs0 + l);
+            const uint32_t u1_0 = (l < NH - 8) ? (uint32_t)__ldg(qs0 + 8 + l) : 0u;
+            const uint32_t u0_1 = (uint32_t)__ldg(qs1 + l);
+            const uint32_t u1_1 = (l < NH - 8) ? (uint32_t)__ldg(qs1 + 8 + l) : 0u;
+            u01_0 = u0_0 | (u1_0 << 16);
+            u01_1 = u0_1 | (u1_1 << 16);
+            dw[0] = __half2float(__ushort_as_half(dh0)) * TQ_LUT_I8_SCALE;
+            dw[1] = __half2float(__ushort_as_half(dh1)) * TQ_LUT_I8_SCALE;
+        }
+        const int off_lo = (28 - 4 * l) * KB;
+        const int h0 = off_lo >> 4;
+        const int h1 = (h0 + 1 < NH) ? (h0 + 1) : (h0 + 1 - NH);
+        const int h2 = (h0 + 2 < NH) ? (h0 + 2) : (h0 + 2 - NH);
+        const int base_lane = prev_lane & ~7;
+        const uint32_t p0_0 = __shfl_sync(0xFFFFFFFFu, u01_0, base_lane | (h0 & 7));
+        const uint32_t p1_0 = __shfl_sync(0xFFFFFFFFu, u01_0, base_lane | (h1 & 7));
+        const uint32_t p2_0 = __shfl_sync(0xFFFFFFFFu, u01_0, base_lane | (h2 & 7));
+        const uint32_t p0_1 = __shfl_sync(0xFFFFFFFFu, u01_1, base_lane | (h0 & 7));
+        const uint32_t p1_1 = __shfl_sync(0xFFFFFFFFu, u01_1, base_lane | (h1 & 7));
+        const uint32_t p2_1 = __shfl_sync(0xFFFFFFFFu, u01_1, base_lane | (h2 & 7));
+        if (!active) return;
+
+        const uint64_t b48_0 =
+            ((uint64_t)((h0 < 8) ? (p0_0 & 0xFFFFu) : (p0_0 >> 16))) |
+            ((uint64_t)((h1 < 8) ? (p1_0 & 0xFFFFu) : (p1_0 >> 16)) << 16) |
+            ((uint64_t)((h2 < 8) ? (p2_0 & 0xFFFFu) : (p2_0 >> 16)) << 32);
+        const uint64_t b48_1 =
+            ((uint64_t)((h0 < 8) ? (p0_1 & 0xFFFFu) : (p0_1 >> 16))) |
+            ((uint64_t)((h1 < 8) ? (p1_1 & 0xFFFFu) : (p1_1 >> 16)) << 16) |
+            ((uint64_t)((h2 < 8) ? (p2_1 & 0xFFFFu) : (p2_1 >> 16)) << 32);
+        const int sh0 = off_lo - (h0 << 4);
+
+        uint32_t st0[4], st1[4];
+        st0[3] = (uint32_t)(b48_0 >> (sh0 + 0 * KB)) & 0x7FFFu;
+        st0[2] = (uint32_t)(b48_0 >> (sh0 + 1 * KB)) & 0x7FFFu;
+        st0[1] = (uint32_t)(b48_0 >> (sh0 + 2 * KB)) & 0x7FFFu;
+        st0[0] = (uint32_t)(b48_0 >> (sh0 + 3 * KB)) & 0x7FFFu;
+
+        st1[3] = (uint32_t)(b48_1 >> (sh0 + 0 * KB)) & 0x7FFFu;
+        st1[2] = (uint32_t)(b48_1 >> (sh0 + 1 * KB)) & 0x7FFFu;
+        st1[1] = (uint32_t)(b48_1 >> (sh0 + 2 * KB)) & 0x7FFFu;
+        st1[0] = (uint32_t)(b48_1 >> (sh0 + 3 * KB)) & 0x7FFFu;
+
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t x0 = st0[i] * 0x9e3779b1u;
+            wq[0][i] = (int)((uint32_t)s_lut[x0 >> 21] | ((uint32_t)s_lut[(x0 >> 10) & 2047u] << 16));
+            const uint32_t x1 = st1[i] * 0x9e3779b1u;
+            wq[1][i] = (int)((uint32_t)s_lut[x1 >> 21] | ((uint32_t)s_lut[(x1 >> 10) & 2047u] << 16));
+        }
+    }
+}
+
+template <int KB>
+__device__ __forceinline__ void warp_dot_tq_r2_fast(const uint8_t* w0, const uint8_t* w1,
+                                                    int K,
+                                                    const uint16_t* __restrict__ s_lut,
+                                                    const uint8_t* __restrict__ xb,
+                                                    int lane,
+                                                    float (&acc)[2]) {
+    constexpr size_t BLK_BYTES = 2u + 4u * (size_t)KB;
+    const int nblk      = K >> 7;
+    const int nblk_full = nblk & ~3;
+    const int rem       = nblk & 3;
+    const int b_lane    = lane >> 3;
+    const int l         = lane & 7;
+    const int prev_lane = (lane & ~7) | ((l + 7) & 7);
+
+    #pragma unroll 1
+    for (int b0 = 0; b0 < nblk_full; b0 += 4) {
+        const int b      = b0 + b_lane;
+        const int qblk   = (b << 2) + (l >> 1);
+        const int q8_off = (b << 7) + (l << 4);
+        const int4  qa   = __ldg(reinterpret_cast<const int4*>(xb + q8_off));
+        const float da   = __ldg(reinterpret_cast<const float*>(xb + K) + qblk);
+        const size_t off = (size_t)b * BLK_BYTES;
+
+        float dw[2];
+        int wq[2][4];
+        tq_decode_4x4_pair<KB>(w0 + off, w1 + off, l, prev_lane, true, s_lut, dw, wq);
+
+        int s0 = 0, s1 = 0;
+        s0 = STRATA_DP4A(wq[0][0], qa.x, s0);
+        s1 = STRATA_DP4A(wq[1][0], qa.x, s1);
+        s0 = STRATA_DP4A(wq[0][1], qa.y, s0);
+        s1 = STRATA_DP4A(wq[1][1], qa.y, s1);
+        s0 = STRATA_DP4A(wq[0][2], qa.z, s0);
+        s1 = STRATA_DP4A(wq[1][2], qa.z, s1);
+        s0 = STRATA_DP4A(wq[0][3], qa.w, s0);
+        s1 = STRATA_DP4A(wq[1][3], qa.w, s1);
+        acc[0] += (dw[0] * da) * (float)s0;
+        acc[1] += (dw[1] * da) * (float)s1;
+    }
+
+    if (rem == 2) {
+        const int b      = nblk_full + (b_lane & 1);
+        const int qblk   = (b << 2) + (l >> 1);
+        const int q8_off = (b << 7) + (l << 4);
+        const uint8_t* blk = ((b_lane < 2) ? w0 : w1) + (size_t)b * BLK_BYTES;
+        float dw;
+        int wq[4];
+        tq_decode_4x4<KB>(blk, l, prev_lane, true, s_lut, dw, wq);
+        float s0;
+        const int   i0 = tq_block_sum<false>(wq, dw, xb, K, q8_off, qblk, s0);
+        const float s1 = __shfl_xor_sync(0xFFFFFFFFu, s0, 16);
+        const int   i1 = __shfl_xor_sync(0xFFFFFFFFu, i0, 16);
+        if (b_lane < 2) { acc[0] += s0 * (float)i0; acc[1] += s1 * (float)i1; }
+        return;
+    }
+
+    if (rem > 0) {
+        const int b = nblk_full + b_lane;
+        const bool active = (b < nblk);
+        const int qblk   = (b << 2) + (l >> 1);
+        const int q8_off = (b << 7) + (l << 4);
+        const size_t off = (size_t)b * BLK_BYTES;
+        float dw[2];
+        int wq[2][4];
+        tq_decode_4x4_pair<KB>(active ? (w0 + off) : nullptr, active ? (w1 + off) : nullptr,
+                               l, prev_lane, active, s_lut, dw, wq);
+        if (active) {
+            const int4  qa = __ldg(reinterpret_cast<const int4*>(xb + q8_off));
+            const float da = __ldg(reinterpret_cast<const float*>(xb + K) + qblk);
+            int s0 = 0, s1 = 0;
+            s0 = STRATA_DP4A(wq[0][0], qa.x, s0);
+            s1 = STRATA_DP4A(wq[1][0], qa.x, s1);
+            s0 = STRATA_DP4A(wq[0][1], qa.y, s0);
+            s1 = STRATA_DP4A(wq[1][1], qa.y, s1);
+            s0 = STRATA_DP4A(wq[0][2], qa.z, s0);
+            s1 = STRATA_DP4A(wq[1][2], qa.z, s1);
+            s0 = STRATA_DP4A(wq[0][3], qa.w, s0);
+            s1 = STRATA_DP4A(wq[1][3], qa.w, s1);
+            acc[0] += (dw[0] * da) * (float)s0;
+            acc[1] += (dw[1] * da) * (float)s1;
+        }
+    }
+}
+
+// Reference (pre-optimization) warp dot retained strictly for unit-test parity verification.
 template <int NC, int R, bool Smem = false>
-__device__ __forceinline__ void warp_dot_tq2_t(const uint8_t* const (&wr)[R],
-                                               int K,
-                                               const uint16_t* __restrict__ s_lut,
-                                               const uint8_t* __restrict__ xb,
-                                               size_t cs,
-                                               int nc,
-                                               int lane,
-                                               float (&acc)[R][NC]) {
+__device__ __forceinline__ void warp_dot_tq2_t_ref(const uint8_t* const (&wr)[R],
+                                                   int K,
+                                                   const uint16_t* __restrict__ s_lut,
+                                                   const uint8_t* __restrict__ xb,
+                                                   size_t cs,
+                                                   int nc,
+                                                   int lane,
+                                                   float (&acc)[R][NC]) {
     const int nblk = K >> 7;
-    const int b_lane = lane >> 3;   // 0..3 (block within 4-block group)
-    const int l      = lane & 7;    // 0..7 (16-weight chunk = 4 trellis steps)
+    const int b_lane = lane >> 3;
+    const int l      = lane & 7;
     const int prev_idx = (4 * l + 31) & 31;
 
     #pragma unroll 1
@@ -232,17 +609,7 @@ __device__ __forceinline__ void warp_dot_tq2_t(const uint8_t* const (&wr)[R],
 
                 #pragma unroll
                 for (int j = 0; j < NC; ++j) {
-                    if (j < nc) {
-                        const uint8_t* xc = xb + (size_t)j * cs;
-                        const int4 qa = tq_ld_act<Smem>(reinterpret_cast<const int4*>(xc + q8_off));
-                        const float da = tq_ld_act<Smem>(reinterpret_cast<const float*>(xc + K) + qblk);
-                        int sumi = 0;
-                        sumi = STRATA_DP4A(wq[0], qa.x, sumi);
-                        sumi = STRATA_DP4A(wq[1], qa.y, sumi);
-                        sumi = STRATA_DP4A(wq[2], qa.z, sumi);
-                        sumi = STRATA_DP4A(wq[3], qa.w, sumi);
-                        acc[r][j] += (dw * da) * (float)sumi;
-                    }
+                    if (j < nc) acc[r][j] += tq_block_term<Smem>(wq, dw, xb + (size_t)j * cs, K, q8_off, qblk);
                 }
             }
         }
@@ -254,6 +621,7 @@ __device__ __forceinline__ void warp_dot_tq2_t(const uint8_t* const (&wr)[R],
 //    W1: 1 CTA per (128 output rows, task) -> fuses ClampedReLU2 + optional Hadamard-128 + Q8_1.
 //    W2: 1 CTA per (8 output rows, task) -> atomicAdd into FP32 latent_accum.
 // ============================================================================
+template <int KB, bool UseRef = false>
 __global__ void __launch_bounds__(256, 2)
 k_tq_moe_w1_batched(const uint8_t* __restrict__ latent_act_img,
                     const uint8_t* const* __restrict__ w1_ptrs,
@@ -275,9 +643,10 @@ k_tq_moe_w1_batched(const uint8_t* __restrict__ latent_act_img,
         __ldg(reinterpret_cast<const uint4*>(tq_lut_i8) + threadIdx.x);
     __syncthreads();
 
+    constexpr size_t BLK_BYTES = 2u + 4u * (size_t)KB;
     const int warp_id = threadIdx.x >> 5;  // 0..7
     const int lane    = threadIdx.x & 31;
-    const size_t rb = (size_t)(L >> 7) * 34u;
+    const size_t rb = (size_t)(L >> 7) * BLK_BYTES;
 
     for (int task = blockIdx.y; task < n_tasks; task += gridDim.y) {
         const int tok     = tok_idx[task];
@@ -294,7 +663,8 @@ k_tq_moe_w1_batched(const uint8_t* __restrict__ latent_act_img,
                 base + (size_t)((r1 < I) ? r1 : (I - 1)) * rb
             };
             float acc[2][1] = {{0.0f}, {0.0f}};
-            warp_dot_tq2_t<1, 2, false>(wr, L, s_lut, xc, l_cs, 1, lane, acc);
+            if constexpr (UseRef && KB == 8) warp_dot_tq2_t_ref<1, 2, false>(wr, L, s_lut, xc, l_cs, 1, lane, acc);
+            else                             warp_dot_tq<KB, 1, 2, false>(wr, L, s_lut, xc, l_cs, 1, lane, acc);
             const float s0 = tq_warp_sum(acc[0][0]);
             const float s1 = tq_warp_sum(acc[1][0]);
             if (lane == 0) {
@@ -328,6 +698,7 @@ k_tq_moe_w1_batched(const uint8_t* __restrict__ latent_act_img,
     }
 }
 
+template <int KB, bool UseRef = false>
 __global__ void __launch_bounds__(128, 4)
 k_tq_moe_w2_batched(const uint8_t* __restrict__ inter_act_img,
                     const uint8_t* const* __restrict__ w2_ptrs,
@@ -349,7 +720,8 @@ k_tq_moe_w2_batched(const uint8_t* __restrict__ inter_act_img,
     const int row0    = block_row0 + warp_id * 2;
     if (row0 >= L) return;
 
-    const size_t rb = (size_t)(I >> 7) * 34u;
+    constexpr size_t BLK_BYTES = 2u + 4u * (size_t)KB;
+    const size_t rb = (size_t)(I >> 7) * BLK_BYTES;
     const int r1 = (row0 + 1 < L) ? (row0 + 1) : (L - 1);
 
     for (int task = blockIdx.y; task < n_tasks; task += gridDim.y) {
@@ -364,7 +736,8 @@ k_tq_moe_w2_batched(const uint8_t* __restrict__ inter_act_img,
         };
 
         float acc[2][1] = {{0.0f}, {0.0f}};
-        warp_dot_tq2_t<1, 2, false>(wr, I, s_lut, xc, i_cs, 1, lane, acc);
+        if constexpr (UseRef && KB == 8) warp_dot_tq2_t_ref<1, 2, false>(wr, I, s_lut, xc, i_cs, 1, lane, acc);
+        else                             warp_dot_tq<KB, 1, 2, false>(wr, I, s_lut, xc, i_cs, 1, lane, acc);
 
         const float s0 = tq_warp_sum(acc[0][0]);
         const float s1 = tq_warp_sum(acc[1][0]);

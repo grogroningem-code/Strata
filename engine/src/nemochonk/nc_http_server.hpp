@@ -3,11 +3,15 @@
 #pragma once
 
 #include "nc_engine.hpp"
+#include "nc_http_json.hpp"
+#include "nc_image_cache.hpp"
+#include "nc_sampling.hpp"
 #include "nc_slot_router.hpp"
 #include "nc_tekken.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <condition_variable>
 #include <deque>
 #include <memory>
@@ -15,6 +19,7 @@
 #include <thread>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +29,8 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifdef _WIN32
@@ -35,14 +42,17 @@
 #  endif
 #  include <winsock2.h>
 #  include <ws2tcpip.h>
+#  include <mstcpip.h>
 #  pragma comment(lib, "ws2_32.lib")
 using nc_sock_t = SOCKET;
 static constexpr nc_sock_t NC_INVALID_SOCK = INVALID_SOCKET;
 static inline void nc_close_sock(nc_sock_t s) { if (s != INVALID_SOCKET) closesocket(s); }
+static inline void nc_shutdown_sock(nc_sock_t s) { if (s != INVALID_SOCKET) ::shutdown(s, SD_BOTH); }
 #else
 #  include <arpa/inet.h>
 #  include <netinet/in.h>
 #  include <netinet/tcp.h>
+#  include <poll.h>
 #  include <signal.h>
 #  include <sys/socket.h>
 #  include <sys/types.h>
@@ -50,27 +60,66 @@ static inline void nc_close_sock(nc_sock_t s) { if (s != INVALID_SOCKET) closeso
 using nc_sock_t = int;
 static constexpr nc_sock_t NC_INVALID_SOCK = -1;
 static inline void nc_close_sock(nc_sock_t s) { if (s >= 0) ::close(s); }
+static inline void nc_shutdown_sock(nc_sock_t s) { if (s >= 0) ::shutdown(s, SHUT_RDWR); }
 #endif
+
+static inline void nc_enable_tcp_keepalive(nc_sock_t s) {
+    if (s == NC_INVALID_SOCK) return;
+    int keepalive = 1;
+    ::setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&keepalive), sizeof(keepalive));
+#ifdef _WIN32
+    tcp_keepalive ka{};
+    ka.onoff = 1;
+    ka.keepalivetime = 15000;      // 15 s idle before first probe
+    ka.keepaliveinterval = 10000;  // 10 s between probes
+    DWORD bytes_ret = 0;
+    ::WSAIoctl(s, SIO_KEEPALIVE_VALS, &ka, sizeof(ka), nullptr, 0, &bytes_ret, nullptr, nullptr);
+#else
+    int idle = 15;
+#  ifdef TCP_KEEPIDLE
+    ::setsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+#  elif defined(TCP_KEEPALIVE)
+    ::setsockopt(s, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(idle));
+#  endif
+#  ifdef TCP_KEEPINTVL
+    int intvl = 10;
+    ::setsockopt(s, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+#  endif
+#  ifdef TCP_KEEPCNT
+    int cnt = 6;
+    ::setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+#  endif
+#endif
+}
 
 static inline bool nc_sock_peer_closed(nc_sock_t s) {
     if (s == NC_INVALID_SOCK) return true;
-    fd_set rfds;
-    FD_ZERO(&rfds);
-    FD_SET(s, &rfds);
-    timeval tv{0, 0};
 #ifdef _WIN32
-    int r = ::select(0, &rfds, nullptr, nullptr, &tv);
+    WSAPOLLFD pfd{};
+    pfd.fd = s;
+    pfd.events = POLLRDNORM;
+    int r = ::WSAPoll(&pfd, 1, 0);
+    if (r < 0) return true;
+    if (r == 0) return false;
+    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) return true;
+    if (pfd.revents & POLLRDNORM) {
+        u_long avail = 0;
+        if (::ioctlsocket(s, FIONREAD, &avail) == 0 && avail == 0) return true;
+    }
+    return false;
 #else
-    int r = ::select(s + 1, &rfds, nullptr, nullptr, &tv);
-#endif
+    pollfd pfd{};
+    pfd.fd = s;
+    pfd.events = POLLIN;
+    int r = ::poll(&pfd, 1, 0);
     if (r <= 0) return false;
-    char b = 0;
-#ifdef _WIN32
-    int n = ::recv(s, &b, 1, MSG_PEEK);
-    return n == 0 || (n < 0 && WSAGetLastError() != WSAEWOULDBLOCK);
-#else
-    ssize_t n = ::recv(s, &b, 1, MSG_PEEK | MSG_DONTWAIT);
-    return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK);
+    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) return true;
+    if (pfd.revents & POLLIN) {
+        char b = 0;
+        ssize_t n = ::recv(s, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+        return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK);
+    }
+    return false;
 #endif
 }
 
@@ -87,250 +136,17 @@ struct NcHttpServerConfig {
     int default_top_k = 0;
     uint64_t default_seed = 42;
     int default_max_tokens = 2048;
+    bool use_builtin_sampler = false; // set true only when sample_fn is built-in nc_sample_logits
 };
 
+// Note: run_openai_http_server_batched invokes NcSampleFn concurrently across up to 8 threads
+// (one per active chat, each with its own logits vector and mt19937_64 rng). Implementations
+// must be thread-safe across distinct rng instances (no unsynchronized shared mutable state).
 using NcSampleFn = std::function<int(const std::vector<float>&, float, float, float, int, std::mt19937_64&)>;
 
 namespace http_detail {
 
-// Minimal RFC 8259 JSON value for OpenAI chat/completions requests
-struct JVal {
-    enum Type { Null, Bool, Num, Str, Arr, Obj } type = Null;
-    bool b = false;
-    double n = 0.0;
-    std::string s;
-    std::vector<JVal> arr;
-    std::map<std::string, JVal> obj;
-
-    const JVal* get(const std::string& k) const {
-        if (type != Obj) return nullptr;
-        auto it = obj.find(k);
-        return (it != obj.end()) ? &it->second : nullptr;
-    }
-    std::string as_str(const std::string& def = "") const { return type == Str ? s : def; }
-    double as_num(double def = 0.0) const { return type == Num ? n : def; }
-    int as_int(int def = 0) const { return type == Num ? (int)std::llround(n) : def; }
-    bool as_bool(bool def = false) const { return type == Bool ? b : def; }
-
-    static void append_escaped(std::ostringstream& os, const std::string& s) {
-        os << '"';
-        for (unsigned char c : s) {
-            switch (c) {
-                case '"':  os << "\\\""; break;
-                case '\\': os << "\\\\"; break;
-                case '\b': os << "\\b"; break;
-                case '\f': os << "\\f"; break;
-                case '\n': os << "\\n"; break;
-                case '\r': os << "\\r"; break;
-                case '\t': os << "\\t"; break;
-                default:
-                    if (c < 0x20) {
-                        char buf[8];
-                        std::snprintf(buf, sizeof(buf), "\\u%04x", (unsigned)c);
-                        os << buf;
-                    } else {
-                        os << (char)c;
-                    }
-            }
-        }
-        os << '"';
-    }
-
-    void dump_to(std::ostringstream& os) const {
-        switch (type) {
-            case Null: os << "null"; break;
-            case Bool: os << (b ? "true" : "false"); break;
-            case Num: {
-                double iv = 0.0;
-                if (std::isfinite(n) && std::modf(n, &iv) == 0.0 && std::fabs(n) < 9e15) {
-                    os << (long long)iv;
-                } else {
-                    os << n;
-                }
-                break;
-            }
-            case Str: append_escaped(os, s); break;
-            case Arr:
-                os << '[';
-                for (size_t i = 0; i < arr.size(); ++i) {
-                    if (i > 0) os << ',';
-                    arr[i].dump_to(os);
-                }
-                os << ']';
-                break;
-            case Obj:
-                os << '{';
-                bool first = true;
-                for (const auto& kv : obj) {
-                    if (!first) os << ',';
-                    first = false;
-                    append_escaped(os, kv.first);
-                    os << ':';
-                    kv.second.dump_to(os);
-                }
-                os << '}';
-                break;
-        }
-    }
-
-    std::string dump() const {
-        std::ostringstream os;
-        dump_to(os);
-        return os.str();
-    }
-};
-
-struct JParser {
-    const std::string& src;
-    size_t pos = 0;
-
-    void skip_ws() {
-        while (pos < src.size()) {
-            unsigned char c = (unsigned char)src[pos];
-            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') ++pos;
-            else break;
-        }
-    }
-
-    static void append_utf8(std::string& out, uint32_t cp) {
-        if (cp <= 0x7F) {
-            out.push_back((char)cp);
-        } else if (cp <= 0x7FF) {
-            out.push_back((char)(0xC0 | ((cp >> 6) & 0x1F)));
-            out.push_back((char)(0x80 | (cp & 0x3F)));
-        } else if (cp <= 0xFFFF) {
-            out.push_back((char)(0xE0 | ((cp >> 12) & 0x0F)));
-            out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-            out.push_back((char)(0x80 | (cp & 0x3F)));
-        } else if (cp <= 0x10FFFF) {
-            out.push_back((char)(0xF0 | ((cp >> 18) & 0x07)));
-            out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
-            out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-            out.push_back((char)(0x80 | (cp & 0x3F)));
-        }
-    }
-
-    bool parse_hex4(uint32_t& out) {
-        if (pos + 4 > src.size()) return false;
-        uint32_t v = 0;
-        for (int i = 0; i < 4; ++i) {
-            char c = src[pos++];
-            v <<= 4;
-            if (c >= '0' && c <= '9') v |= (uint32_t)(c - '0');
-            else if (c >= 'a' && c <= 'f') v |= (uint32_t)(c - 'a' + 10);
-            else if (c >= 'A' && c <= 'F') v |= (uint32_t)(c - 'A' + 10);
-            else return false;
-        }
-        out = v;
-        return true;
-    }
-
-    bool parse_string(std::string& out) {
-        if (pos >= src.size() || src[pos] != '"') return false;
-        ++pos;
-        out.clear();
-        while (pos < src.size()) {
-            char c = src[pos++];
-            if (c == '"') return true;
-            if (c == '\\') {
-                if (pos >= src.size()) return false;
-                char e = src[pos++];
-                switch (e) {
-                    case '"': out.push_back('"'); break;
-                    case '\\': out.push_back('\\'); break;
-                    case '/': out.push_back('/'); break;
-                    case 'b': out.push_back('\b'); break;
-                    case 'f': out.push_back('\f'); break;
-                    case 'n': out.push_back('\n'); break;
-                    case 'r': out.push_back('\r'); break;
-                    case 't': out.push_back('\t'); break;
-                    case 'u': {
-                        uint32_t cp = 0;
-                        if (!parse_hex4(cp)) return false;
-                        if (cp >= 0xD800 && cp <= 0xDBFF && pos + 6 <= src.size() &&
-                            src[pos] == '\\' && src[pos + 1] == 'u') {
-                            pos += 2;
-                            uint32_t lo = 0;
-                            if (!parse_hex4(lo)) return false;
-                            if (lo >= 0xDC00 && lo <= 0xDFFF) {
-                                cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
-                            }
-                        }
-                        append_utf8(out, cp);
-                        break;
-                    }
-                    default: out.push_back(e); break;
-                }
-            } else {
-                out.push_back(c);
-            }
-        }
-        return false;
-    }
-
-    bool parse_value(JVal& out, int depth = 0) {
-        if (depth > 64) return false;
-        skip_ws();
-        if (pos >= src.size()) return false;
-        char c = src[pos];
-        if (c == '"') {
-            out.type = JVal::Str;
-            return parse_string(out.s);
-        }
-        if (c == '{') {
-            out.type = JVal::Obj;
-            ++pos;
-            skip_ws();
-            if (pos < src.size() && src[pos] == '}') { ++pos; return true; }
-            while (pos < src.size()) {
-                skip_ws();
-                std::string k;
-                if (!parse_string(k)) return false;
-                skip_ws();
-                if (pos >= src.size() || src[pos] != ':') return false;
-                ++pos;
-                JVal v;
-                if (!parse_value(v, depth + 1)) return false;
-                out.obj[std::move(k)] = std::move(v);
-                skip_ws();
-                if (pos < src.size() && src[pos] == ',') { ++pos; continue; }
-                if (pos < src.size() && src[pos] == '}') { ++pos; return true; }
-                return false;
-            }
-            return false;
-        }
-        if (c == '[') {
-            out.type = JVal::Arr;
-            ++pos;
-            skip_ws();
-            if (pos < src.size() && src[pos] == ']') { ++pos; return true; }
-            while (pos < src.size()) {
-                JVal v;
-                if (!parse_value(v, depth + 1)) return false;
-                out.arr.push_back(std::move(v));
-                skip_ws();
-                if (pos < src.size() && src[pos] == ',') { ++pos; continue; }
-                if (pos < src.size() && src[pos] == ']') { ++pos; return true; }
-                return false;
-            }
-            return false;
-        }
-        if (src.compare(pos, 4, "true") == 0) { out.type = JVal::Bool; out.b = true; pos += 4; return true; }
-        if (src.compare(pos, 5, "false") == 0) { out.type = JVal::Bool; out.b = false; pos += 5; return true; }
-        if (src.compare(pos, 4, "null") == 0) { out.type = JVal::Null; pos += 4; return true; }
-        if (c == '-' || (c >= '0' && c <= '9')) {
-            const char* start = src.c_str() + pos;
-            char* endp = nullptr;
-            double v = std::strtod(start, &endp);
-            if (endp == start) return false;
-            out.type = JVal::Num;
-            out.n = v;
-            pos = (size_t)(endp - src.c_str());
-            return true;
-        }
-        return false;
-    }
-};
+// JVal, JParser, and OpenAI message parsers are defined in nc_http_json.hpp (CUDA-free header).
 
 static inline std::string json_escape(const std::string& in) {
     std::string out;
@@ -528,43 +344,38 @@ static inline std::string to_lower_ascii(std::string s) {
     return s;
 }
 
-static inline bool decode_chunked_body(const std::string& raw, std::string& out) {
-    out.clear();
-    size_t p = 0;
-    while (p < raw.size()) {
-        size_t crlf = raw.find("\r\n", p);
-        if (crlf == std::string::npos) return false;
-        std::string hex = raw.substr(p, crlf - p);
-        size_t semi = hex.find(';');
-        if (semi != std::string::npos) hex.resize(semi);
-        size_t sz = (size_t)std::strtoull(hex.c_str(), nullptr, 16);
-        p = crlf + 2;
-        if (sz == 0) return true;
-        if (sz > raw.size() - p || raw.size() - p - sz < 2) return false;
-        out.append(raw, p, sz);
-        p += sz + 2;
-    }
-    return false;
-}
+static constexpr size_t kMaxHttpHeaderBytes = 1024ULL * 1024ULL;          // 1 MiB
+static constexpr size_t kMaxHttpBodyBytes   = 512ULL * 1024ULL * 1024ULL; // 512 MiB
 
-static inline bool read_http_request(nc_sock_t fd, HttpRequest& req) {
+enum class HttpReadStatus {
+    Ok,
+    Closed,
+    BadRequest,
+    PayloadTooLarge,
+};
+
+static inline HttpReadStatus read_http_request(nc_sock_t fd, HttpRequest& req) {
     std::string buf;
     buf.reserve(4096);
-    char tmp[4096];
+    std::vector<char> tmp(65536);
     size_t hdr_end = std::string::npos;
+    size_t scan_from = 0;
     while (hdr_end == std::string::npos) {
 #ifdef _WIN32
-        int n = ::recv(fd, tmp, (int)sizeof(tmp), 0);
+        int n = ::recv(fd, tmp.data(), (int)tmp.size(), 0);
 #else
-        ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        ssize_t n = ::recv(fd, tmp.data(), tmp.size(), 0);
 #endif
-        if (n <= 0) return false;
-        buf.append(tmp, (size_t)n);
-        if (buf.size() > 64 * 1024 * 1024) return false;
-        hdr_end = buf.find("\r\n\r\n");
+        if (n <= 0) return HttpReadStatus::Closed;
+        buf.append(tmp.data(), (size_t)n);
+        hdr_end = buf.find("\r\n\r\n", scan_from);
+        if (hdr_end == std::string::npos) {
+            if (buf.size() > kMaxHttpHeaderBytes) return HttpReadStatus::PayloadTooLarge;
+            scan_from = (buf.size() >= 3) ? (buf.size() - 3) : 0;
+        }
     }
 
-    std::string hdrs = buf.substr(0, hdr_end);
+    const std::string hdrs = buf.substr(0, hdr_end);
     size_t line_end = hdrs.find("\r\n");
     std::string req_line = (line_end == std::string::npos) ? hdrs : hdrs.substr(0, line_end);
     {
@@ -588,7 +399,8 @@ static inline bool read_http_request(nc_sock_t fd, HttpRequest& req) {
         }
     }
 
-    std::string rest = buf.substr(hdr_end + 4);
+    const size_t init_off = hdr_end + 4;
+    const size_t init_len = buf.size() - init_off;
     bool is_chunked = false;
     auto te_it = req.headers.find("transfer-encoding");
     if (te_it != req.headers.end() && to_lower_ascii(te_it->second).find("chunked") != std::string::npos) {
@@ -596,17 +408,113 @@ static inline bool read_http_request(nc_sock_t fd, HttpRequest& req) {
     }
 
     if (is_chunked) {
-        while (rest.find("\r\n0\r\n\r\n") == std::string::npos && rest.rfind("0\r\n\r\n", 0) != 0) {
+        // Streaming O(N) single-pass chunked decoder with 512 MiB cap and minimal buffering.
+        std::string wire(buf.data() + init_off, init_len);
+        std::string().swap(buf);
+        size_t wpos = 0;
+        req.body.clear();
+
+        auto compact_wire = [&]() {
+            if (wpos == wire.size()) {
+                wire.clear();
+                wpos = 0;
+            } else if (wpos >= 65536) {
+                wire.erase(0, wpos);
+                wpos = 0;
+            }
+        };
+        auto recv_more = [&]() -> bool {
 #ifdef _WIN32
-            int n = ::recv(fd, tmp, (int)sizeof(tmp), 0);
+            int n = ::recv(fd, tmp.data(), (int)tmp.size(), 0);
 #else
-            ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+            ssize_t n = ::recv(fd, tmp.data(), tmp.size(), 0);
 #endif
-            if (n <= 0) break;
-            rest.append(tmp, (size_t)n);
-            if (rest.size() > 64 * 1024 * 1024) return false;
+            if (n <= 0) return false;
+            wire.append(tmp.data(), (size_t)n);
+            return true;
+        };
+
+        for (;;) {
+            size_t crlf = std::string::npos;
+            size_t line_scan = wpos;
+            while (crlf == std::string::npos) {
+                crlf = wire.find("\r\n", line_scan);
+                if (crlf != std::string::npos) break;
+                if (wire.size() - wpos > 4096) return HttpReadStatus::BadRequest;
+                line_scan = (wire.size() > wpos) ? (wire.size() - 1) : wpos;
+                if (!recv_more()) return HttpReadStatus::Closed;
+            }
+            const char* hex_s = wire.data() + wpos;
+            size_t hex_len = crlf - wpos;
+            for (size_t i = 0; i < hex_len; ++i) {
+                if (hex_s[i] == ';') { hex_len = i; break; }
+            }
+            while (hex_len > 0 && (hex_s[0] == ' ' || hex_s[0] == '\t')) { ++hex_s; --hex_len; }
+            while (hex_len > 0 && (hex_s[hex_len - 1] == ' ' || hex_s[hex_len - 1] == '\t')) { --hex_len; }
+            if (hex_len == 0) return HttpReadStatus::BadRequest;
+            size_t sz = 0;
+            for (size_t i = 0; i < hex_len; ++i) {
+                char c = hex_s[i];
+                unsigned d = 0;
+                if (c >= '0' && c <= '9') d = (unsigned)(c - '0');
+                else if (c >= 'a' && c <= 'f') d = (unsigned)(c - 'a' + 10);
+                else if (c >= 'A' && c <= 'F') d = (unsigned)(c - 'A' + 10);
+                else return HttpReadStatus::BadRequest;
+                if (sz > (kMaxHttpBodyBytes >> 4)) return HttpReadStatus::PayloadTooLarge;
+                sz = (sz << 4) | d;
+            }
+            wpos = crlf + 2;
+            compact_wire();
+
+            if (sz == 0) {
+                // Consume optional trailer lines through terminating empty line.
+                for (;;) {
+                    size_t tr = std::string::npos;
+                    size_t tr_scan = wpos;
+                    while (tr == std::string::npos) {
+                        tr = wire.find("\r\n", tr_scan);
+                        if (tr != std::string::npos) break;
+                        if (wire.size() - wpos > 16384) return HttpReadStatus::BadRequest;
+                        tr_scan = (wire.size() > wpos) ? (wire.size() - 1) : wpos;
+                        if (!recv_more()) return HttpReadStatus::Ok;
+                    }
+                    const bool empty_line = (tr == wpos);
+                    wpos = tr + 2;
+                    compact_wire();
+                    if (empty_line) return HttpReadStatus::Ok;
+                }
+            }
+
+            if (sz > kMaxHttpBodyBytes || req.body.size() > kMaxHttpBodyBytes - sz) {
+                return HttpReadStatus::PayloadTooLarge;
+            }
+            const size_t dst_off = req.body.size();
+            req.body.resize(dst_off + sz);
+            size_t got = 0;
+            if (wpos < wire.size()) {
+                const size_t take = std::min(sz, wire.size() - wpos);
+                std::memcpy(&req.body[dst_off], wire.data() + wpos, take);
+                wpos += take;
+                got += take;
+                compact_wire();
+            }
+            while (got < sz) {
+                const size_t want = std::min<size_t>(65536, sz - got);
+#ifdef _WIN32
+                int n = ::recv(fd, &req.body[dst_off + got], (int)want, 0);
+#else
+                ssize_t n = ::recv(fd, &req.body[dst_off + got], want, 0);
+#endif
+                if (n <= 0) return HttpReadStatus::Closed;
+                got += (size_t)n;
+            }
+            while (wire.size() - wpos < 2) {
+                if (!recv_more()) return HttpReadStatus::Closed;
+            }
+            if (wire[wpos] != '\r' || wire[wpos + 1] != '\n') return HttpReadStatus::BadRequest;
+            wpos += 2;
+            compact_wire();
         }
-        return decode_chunked_body(rest, req.body);
     }
 
     size_t content_len = 0;
@@ -614,53 +522,103 @@ static inline bool read_http_request(nc_sock_t fd, HttpRequest& req) {
     if (cl_it != req.headers.end()) {
         const char* cs = cl_it->second.c_str();
         while (*cs == ' ' || *cs == '\t') ++cs;
-        if (*cs == '-') return false;
-        content_len = (size_t)std::strtoull(cs, nullptr, 10);
-        if (content_len > 64 * 1024 * 1024) return false;
+        if (*cs == '\0' || *cs == '-') return HttpReadStatus::BadRequest;
+        errno = 0;
+        char* endp = nullptr;
+        unsigned long long val = std::strtoull(cs, &endp, 10);
+        if (endp == cs) return HttpReadStatus::BadRequest;
+        while (*endp == ' ' || *endp == '\t') ++endp;
+        if (*endp != '\0') return HttpReadStatus::BadRequest;
+        if (errno == ERANGE || val > (unsigned long long)kMaxHttpBodyBytes) {
+            return HttpReadStatus::PayloadTooLarge;
+        }
+        content_len = (size_t)val;
     }
-    while (rest.size() < content_len) {
+
+    if (content_len == 0) {
+        req.body.clear();
+        return HttpReadStatus::Ok;
+    }
+
+    // Single exact-size allocation directly into req.body (zero reallocations, zero extra copy).
+    req.body.resize(content_len);
+    size_t got = std::min(init_len, content_len);
+    if (got > 0) {
+        std::memcpy(&req.body[0], buf.data() + init_off, got);
+    }
+    std::string().swap(buf);
+
+    while (got < content_len) {
+        const size_t want = std::min<size_t>(65536, content_len - got);
 #ifdef _WIN32
-        int n = ::recv(fd, tmp, (int)sizeof(tmp), 0);
+        int n = ::recv(fd, &req.body[got], (int)want, 0);
 #else
-        ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        ssize_t n = ::recv(fd, &req.body[got], want, 0);
 #endif
-        if (n <= 0) return false;
-        rest.append(tmp, (size_t)n);
-        if (rest.size() > 64 * 1024 * 1024) return false;
+        if (n <= 0) return HttpReadStatus::Closed;
+        got += (size_t)n;
     }
-    if (rest.size() > content_len && content_len > 0) rest.resize(content_len);
-    req.body = std::move(rest);
-    return true;
+    return HttpReadStatus::Ok;
 }
 
-static inline std::string extract_message_text(const JVal& content_val, std::vector<std::string>* out_image_urls = nullptr) {
-    if (content_val.type == JVal::Str) return content_val.s;
-    if (content_val.type == JVal::Arr) {
-        std::string out;
-        for (const auto& part : content_val.arr) {
-            if (part.type != JVal::Obj) continue;
-            const auto* t = part.get("type");
-            const std::string tp = t ? t->as_str() : "";
-            if (tp.empty() || tp == "text" || tp == "input_text") {
-                const auto* txt = part.get("text");
-                if (txt && txt->type == JVal::Str) {
-                    if (!out.empty()) out.push_back('\n');
-                    out += txt->s;
-                }
-            } else if ((tp == "image_url" || tp == "input_image") && out_image_urls) {
-                const auto* iu = part.get("image_url");
-                if (iu && iu->type == JVal::Obj) {
-                    if (const auto* u = iu->get("url"); u && u->type == JVal::Str && !u->s.empty()) {
-                        out_image_urls->push_back(u->s);
-                    }
-                } else if (iu && iu->type == JVal::Str && !iu->s.empty()) {
-                    out_image_urls->push_back(iu->s);
-                }
-            }
-        }
-        return out;
+// Decode base64 data URLs, hash bytes, and probe header-only vision token counts before placement (F1).
+// Releases each base64 data URL immediately after decoding to minimize peak RAM during seat waits.
+static inline bool prepare_request_images(const NcEngine& eng,
+                                          std::vector<std::string>& image_urls,
+                                          nc_sock_t cli,
+                                          std::vector<NcImageMeta>& out_metas,
+                                          int& out_http_status,
+                                          std::string& err,
+                                          const std::atomic<bool>* stop_flag = nullptr) {
+    out_metas.clear();
+    out_http_status = 200;
+    if (image_urls.empty()) return true;
+    if (!eng.has_mmproj()) {
+        std::vector<std::string>().swap(image_urls);
+        out_http_status = 400;
+        err = "Images require --mmproj PATH";
+        return false;
     }
-    return {};
+    out_metas.reserve(image_urls.size());
+    for (auto& url : image_urls) {
+        if (stop_flag && stop_flag->load(std::memory_order_acquire)) {
+            std::vector<std::string>().swap(image_urls);
+            out_metas.clear();
+            out_http_status = 503;
+            err = "server shutting down";
+            return false;
+        }
+        if (cli != NC_INVALID_SOCK && nc_sock_peer_closed(cli)) {
+            std::vector<std::string>().swap(image_urls);
+            out_metas.clear();
+            out_http_status = 0;
+            err = "client disconnected";
+            return false;
+        }
+        std::vector<uint8_t> raw;
+        const bool dec_ok = nc_decode_data_image_url(url, raw, err);
+        std::string().swap(url);  // release base64 data URL immediately
+        if (!dec_ok) {
+            std::vector<std::string>().swap(image_urls);
+            out_metas.clear();
+            out_http_status = 400;
+            return false;
+        }
+        int n_tokens = 0;
+        if (!eng.probe_image_bytes(raw.data(), raw.size(), n_tokens, err)) {
+            std::vector<std::string>().swap(image_urls);
+            out_metas.clear();
+            out_http_status = 400;
+            return false;
+        }
+        NcImageMeta meta;
+        meta.hash = nc_sha256(raw.data(), raw.size());
+        meta.n_tokens = n_tokens;
+        meta.raw_bytes = std::move(raw);
+        out_metas.push_back(std::move(meta));
+    }
+    std::vector<std::string>().swap(image_urls);
+    return true;
 }
 
 } // namespace http_detail
@@ -681,7 +639,8 @@ inline int run_openai_http_server_batched(NcEngine& eng,
     struct PrefillOp {
         bool is_image = false;
         std::vector<int> ids;
-        std::vector<uint16_t> emb_bf16;
+        std::shared_ptr<const NcEncodedImage> img;
+        int img_off = 0;
         int len = 0;
         int off = 0;
         bool checkpoint_after = false;
@@ -691,9 +650,10 @@ inline int run_openai_http_server_batched(NcEngine& eng,
         uint64_t req_id = 0;
         std::string comp_id;
         int64_t created_ts = 0;
+        int64_t arrived_ms = 0;
         bool stream = false;
         std::vector<int> prompt_ids;
-        std::vector<std::string> image_urls;
+        std::vector<NcImageSpan> image_spans;
         int max_tokens = 2048;
         float temp = 0.0f;
         float top_p = 1.0f;
@@ -706,9 +666,31 @@ inline int run_openai_http_server_batched(NcEngine& eng,
         std::mutex mu;
         std::condition_variable cv;
         std::deque<int> out_tokens;
+        // Ownership of `phase`, `encode_requested`, `encode_done`, and `image_spans`:
+        //  1. Before admission (`slot < 0`, `!encode_requested`): connection thread owns `image_spans`
+        //     only if it cancels under `mu` before admission; scheduler has not placed job in `active`.
+        //  2. On admission into `EncodingImages`: scheduler sets `slot = s` under `mu`, then after
+        //     `reuse_prefix_slot` re-checks `cancelled` under `mu` and atomically sets
+        //     `encode_from_pos`, `encode_requested = true`, and `phase = EncodingImages`.
+        //     While `encode_requested && !encode_done`, connection thread owns `image_spans` and
+        //     scheduler skips slot `s` (never calls `finish_slot` except on server shutdown, which sets
+        //     `done = true` under `mu` without touching `image_spans`).
+        //  3. Leaving `EncodingImages`: ONLY the single code path in connection thread (either
+        //     `cancel_job` before encoding starts, or completion of `nc_encode_needed_image_spans`)
+        //     that flips `encode_done` from false to true under `mu` transitions `phase` from
+        //     `EncodingImages` -> `Prefill` (and ONLY if `!done`, i.e. scheduler has not reclaimed it).
+        //  4. Once `phase == Prefill` (`encode_done == true` or `!encode_requested`): scheduler
+        //     exclusively owns `phase` (Prefill -> Decode) and reads `image_spans`.
+        bool encode_requested = false;
+        int encode_from_pos = 0;
+        bool encode_done = false;
+        bool encode_ok = false;
+        int encode_http_status = 200;
+        std::string encode_err;
         bool started_decode = false;
         bool done = false;
         bool failed = false;
+        int fail_http_status = 500;
         std::string err_msg;
         std::atomic<bool> cancelled{false};
 
@@ -722,8 +704,10 @@ inline int run_openai_http_server_batched(NcEngine& eng,
         double mtp_pct = 0.0;
         NcKvResidentStats kv_res_stats;
 
-        // Scheduler-thread-only fields
-        enum class Phase { Prefill, Decode } phase = Phase::Prefill;
+        // Phase is atomic so connection thread can perform the single EncodingImages -> Prefill
+        // transition without altering the steady-state --pipeline 1 loop's has_prefill check.
+        enum class Phase { EncodingImages, Prefill, Decode };
+        std::atomic<Phase> phase{Phase::Prefill};
         std::vector<PrefillOp> prefill_ops;
         size_t op_idx = 0;
         std::mt19937_64 rng;
@@ -737,18 +721,29 @@ inline int run_openai_http_server_batched(NcEngine& eng,
         std::condition_variable cv;
         std::deque<std::shared_ptr<HttpBatchJob>> pending;
         std::atomic<uint64_t> req_counter{0};
+        std::atomic<uint64_t> cancel_seq{0};
         std::atomic<int> busy_slots{0};
         std::atomic<bool> stop{false};
+        std::mutex active_threads_mu;
+        std::condition_variable active_threads_cv;
+        int active_client_threads = 0;
+        std::unordered_set<nc_sock_t> active_client_socks;  // guarded by active_threads_mu; erased before close
     } sched;
+
+    NcImageCache img_cache;
 
     auto now_ms = []() -> int64_t {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
     };
 
-    // Dedicated GPU scheduler thread: exclusively owns NcEngine + NcSlotRouter.
+    // Dedicated GPU scheduler thread: exclusively owns NcEngine + NcSlotRouter + NcSeatQueue.
     std::thread gpu_thread([&]() {
+        BatchSamplePool sample_pool(n_slots);
         NcSlotRouter router(n_slots);
+        NcSeatQueue seat_queue;
+        std::unordered_map<uint64_t, std::shared_ptr<HttpBatchJob>> waiting_jobs;
+        uint64_t seen_cancel_seq = 0;
         std::vector<std::shared_ptr<HttpBatchJob>> active((size_t)n_slots);
         const int step_chunk = std::max(1, eng.max_chunk());
         const int H = eng.config().dim;
@@ -757,7 +752,7 @@ inline int run_openai_http_server_batched(NcEngine& eng,
         auto finish_slot = [&](int s, bool failed, const std::string& err_msg) {
             auto job = active[(size_t)s];
             if (!job) return;
-            if (!failed && job->gen_tokens > 0 && job->image_urls.empty() && eng.slot_pos(s) >= 16) {
+            if (!failed && job->gen_tokens > 0 && eng.slot_pos(s) >= 16) {
                 eng.save_prefix_checkpoint_slot(s);
             }
             const auto& st = eng.stats();
@@ -785,8 +780,18 @@ inline int run_openai_http_server_batched(NcEngine& eng,
                 job->done = true;
             }
             job->cv.notify_all();
-            router.mark_idle(s, eng.slot_pos(s), eng.slot_tokens(s), now_ms(), !job->image_urls.empty());
-            router.set_checkpoints(s, eng.slot_checkpoint_tokens(s));
+            const auto slot_toks = eng.slot_tokens(s);
+            const bool aborted_before_first_turn =
+                (failed || job->cancelled.load(std::memory_order_acquire)) &&
+                job->gen_tokens == 0 &&
+                NcSlotRouter::first_inst_end(slot_toks.data(), (int)slot_toks.size()) == 0;
+            if (aborted_before_first_turn) {
+                eng.reset_slot(s);
+                router.clear_slot(s);
+            } else {
+                router.mark_idle(s, eng.slot_pos(s), slot_toks, now_ms());
+                router.set_checkpoints(s, eng.slot_checkpoint_tokens(s));
+            }
             active[(size_t)s].reset();
             sched.busy_slots.store(router.busy_count(), std::memory_order_release);
         };
@@ -801,160 +806,429 @@ inline int run_openai_http_server_batched(NcEngine& eng,
             job->cv.notify_all();
         };
 
+        struct PipeGroup {
+            int buf = 0;
+            std::vector<int> slots;
+            std::vector<int> tok_in;
+            std::vector<int> greedy_out;
+            std::vector<std::vector<float>> logits_out;
+            std::vector<std::vector<std::pair<float, int>>> cands_out;
+            std::vector<NcBatchItem> items;
+            bool active() const { return !slots.empty(); }
+            void clear() { slots.clear(); tok_in.clear(); greedy_out.clear(); logits_out.clear(); cands_out.clear(); items.clear(); }
+        };
+        PipeGroup pipe_inflight;
+        PipeGroup pipe_prev;
+        int pipe_next_buf = 0;
+        const int pipe_max_rows = std::max(1, eng.pipeline_max_rows());
+
+        auto build_pipe_group = [&](const std::vector<int>& slots_vec, int buf, PipeGroup& out) {
+            out.clear();
+            out.buf = buf;
+            out.slots = slots_vec;
+            const size_t B = slots_vec.size();
+            out.tok_in.resize(B);
+            out.greedy_out.assign(B, 0);
+            out.logits_out.resize(B);
+            out.cands_out.resize(B);
+            out.items.resize(B);
+            for (size_t i = 0; i < B; ++i) {
+                auto& job = active[(size_t)slots_vec[i]];
+                out.tok_in[i] = job->last_token;
+                out.items[i].slot = slots_vec[i];
+                out.items[i].token_ids = &out.tok_in[i];
+                out.items[i].count = 1;
+                out.items[i].need_full_logits = (job->temp > 0.0f);
+                out.items[i].out_last_logits = (job->temp > 0.0f) ? &out.logits_out[i] : nullptr;
+                out.items[i].out_greedy_id = (job->temp <= 0.0f) ? &out.greedy_out[i] : nullptr;
+                if (scfg.use_builtin_sampler && job->temp > 0.0f) {
+                    out.items[i].sample_temp = job->temp;
+                    out.items[i].sample_min_p = job->min_p;
+                    out.items[i].out_filtered_cands = &out.cands_out[i];
+                }
+            }
+        };
+
+        auto collect_and_sample_group = [&](PipeGroup& pg,
+                                            std::vector<int>& to_finish,
+                                            std::vector<std::pair<int, std::string>>& to_fail) {
+            if (!pg.active()) return;
+            std::string cerr;
+            if (!eng.pipeline_collect_logits(pg.items, pg.buf, cerr)) {
+                for (int s : pg.slots) to_fail.push_back({s, cerr});
+                pg.clear();
+                return;
+            }
+            const size_t B = pg.slots.size();
+            std::vector<int> sampled_tids(B, 0);
+            std::vector<size_t> sample_indices;
+            sample_indices.reserve(B);
+            for (size_t i = 0; i < B; ++i) {
+                auto& job = active[(size_t)pg.slots[i]];
+                if (!job || job->cancelled.load(std::memory_order_acquire)) continue;
+                if (job->temp > 0.0f) sample_indices.push_back(i);
+                else sampled_tids[i] = pg.greedy_out[i];
+            }
+            if (!sample_indices.empty()) {
+                sample_pool.run(sample_indices.size(), [&](size_t k) {
+                    const size_t idx = sample_indices[k];
+                    auto& job = active[(size_t)pg.slots[idx]];
+                    if (scfg.use_builtin_sampler && !pg.cands_out[idx].empty()) {
+                        const NcSamplingParams sp{job->temp, job->top_p, job->min_p, job->top_k};
+                        sampled_tids[idx] = nc_sample_filtered_cands(pg.cands_out[idx], sp, job->rng);
+                    } else {
+                        sampled_tids[idx] = sample_fn(pg.logits_out[idx], job->temp, job->top_p, job->min_p, job->top_k, job->rng);
+                    }
+                });
+            }
+            for (size_t i = 0; i < B; ++i) {
+                const int s = pg.slots[i];
+                auto& job = active[(size_t)s];
+                if (!job) continue;
+                if (job->cancelled.load(std::memory_order_acquire)) {
+                    to_finish.push_back(s);
+                    continue;
+                }
+                const int tid = sampled_tids[i];
+                const bool is_eos = (tid == TekkenTokenizer::ID_EOS);
+                if (!is_eos) {
+                    job->gen_tokens++;
+                    job->last_token = tid;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(job->mu);
+                    job->out_tokens.push_back(tid);
+                }
+                job->cv.notify_all();
+                if (is_eos || job->gen_tokens >= job->max_tokens || eng.slot_pos(s) >= opts.max_ctx ||
+                    job->cancelled.load(std::memory_order_acquire)) {
+                    to_finish.push_back(s);
+                }
+            }
+            pg.clear();
+        };
+
+        auto drain_pipeline = [&]() {
+            while (pipe_inflight.active() || pipe_prev.active()) {
+                std::vector<int> to_finish;
+                std::vector<std::pair<int, std::string>> to_fail;
+                bool s1_started = false;
+                if (pipe_inflight.active()) {
+                    std::string lerr;
+                    if (!eng.pipeline_launch_stage1(pipe_inflight.items, pipe_inflight.buf, lerr)) {
+                        for (int s : pipe_inflight.slots) to_fail.push_back({s, lerr});
+                        pipe_inflight.clear();
+                    } else {
+                        s1_started = true;
+                    }
+                }
+                if (pipe_prev.active()) {
+                    collect_and_sample_group(pipe_prev, to_finish, to_fail);
+                }
+                if (s1_started) {
+                    bool s0_ok = true, s1_ok = true;
+                    std::string s0_err, s1_err;
+                    eng.pipeline_wait_stages(s0_ok, s0_err, s1_ok, s1_err);
+                    if (!s1_ok) {
+                        for (int s : pipe_inflight.slots) to_fail.push_back({s, s1_err});
+                        pipe_inflight.clear();
+                    } else {
+                        pipe_prev = std::move(pipe_inflight);
+                        pipe_inflight.clear();
+                    }
+                }
+                for (int s : to_finish) finish_slot(s, false, "");
+                for (const auto& kv : to_fail) finish_slot(kv.first, true, kv.second);
+            }
+            pipe_next_buf = 0;
+        };
+
         while (!sched.stop.load(std::memory_order_acquire)) {
+            if (eng.pipeline_active() && (pipe_inflight.active() || pipe_prev.active())) {
+                bool need_admit = false;
+                if (router.idle_count() > 0) {
+                    if (seat_queue.can_admit_now(router, now_ms())) {
+                        need_admit = true;
+                    } else {
+                        std::lock_guard<std::mutex> lk(sched.mu);
+                        need_admit = !sched.pending.empty();
+                    }
+                }
+                bool has_prefill = false;
+                for (int s = 0; s < n_slots; ++s) {
+                    if (active[(size_t)s] && active[(size_t)s]->phase == HttpBatchJob::Phase::Prefill) {
+                        has_prefill = true;
+                        break;
+                    }
+                }
+                if (need_admit || has_prefill) {
+                    drain_pipeline();
+                } else {
+                    // Steady-state 2-stage pipeline tick: overlap Stage 1 (GPU1) with CPU sampling of pipe_prev + Stage 0 (GPU0)
+                    std::vector<int> to_finish;
+                    std::vector<std::pair<int, std::string>> to_fail;
+                    bool s1_started = false;
+                    if (pipe_inflight.active()) {
+                        std::string lerr;
+                        if (!eng.pipeline_launch_stage1(pipe_inflight.items, pipe_inflight.buf, lerr)) {
+                            for (int s : pipe_inflight.slots) to_fail.push_back({s, lerr});
+                            pipe_inflight.clear();
+                        } else {
+                            s1_started = true;
+                        }
+                    }
+                    if (pipe_prev.active()) {
+                        collect_and_sample_group(pipe_prev, to_finish, to_fail);
+                    }
+                    auto in_vec = [](const std::vector<int>& v, int x) {
+                        return std::find(v.begin(), v.end(), x) != v.end();
+                    };
+                    auto in_fail = [&](int x) {
+                        for (const auto& kv : to_fail) if (kv.first == x) return true;
+                        return false;
+                    };
+                    std::vector<int> ready_slots;
+                    for (int s = 0; s < n_slots; ++s) {
+                        auto& job = active[(size_t)s];
+                        if (!job || job->phase != HttpBatchJob::Phase::Decode) continue;
+                        if (in_vec(pipe_inflight.slots, s) || in_vec(to_finish, s) || in_fail(s)) continue;
+                        if (job->cancelled.load(std::memory_order_acquire) ||
+                            job->gen_tokens >= job->max_tokens || eng.slot_pos(s) >= opts.max_ctx) {
+                            to_finish.push_back(s);
+                            continue;
+                        }
+                        ready_slots.push_back(s);
+                    }
+                    // Rebalance smoothly without starving anyone: if ready exceeds inflight by >=2,
+                    // defer half the surplus by 1 tick so it joins the smaller group next tick.
+                    if (s1_started && (int)ready_slots.size() >= (int)pipe_inflight.slots.size() + 2) {
+                        const int move_n = ((int)ready_slots.size() - (int)pipe_inflight.slots.size()) / 2;
+                        ready_slots.resize(ready_slots.size() - (size_t)move_n);
+                    }
+                    if ((int)ready_slots.size() > pipe_max_rows) {
+                        ready_slots.resize((size_t)pipe_max_rows);
+                    }
+
+                    PipeGroup next_pg;
+                    bool s0_started = false;
+                    if (s1_started && !ready_slots.empty()) {
+                        build_pipe_group(ready_slots, pipe_next_buf, next_pg);
+                        std::string p0err;
+                        if (!eng.pipeline_launch_stage0(next_pg.items, pipe_next_buf, p0err)) {
+                            for (int s : next_pg.slots) to_fail.push_back({s, p0err});
+                            next_pg.clear();
+                        } else {
+                            s0_started = true;
+                        }
+                    }
+
+                    bool s0_ok = true, s1_ok = true;
+                    std::string s0_err, s1_err;
+                    if (s0_started || s1_started) {
+                        eng.pipeline_wait_stages(s0_ok, s0_err, s1_ok, s1_err);
+                    }
+                    if (s1_started) {
+                        if (!s1_ok) {
+                            for (int s : pipe_inflight.slots) to_fail.push_back({s, s1_err});
+                            pipe_inflight.clear();
+                        } else {
+                            pipe_prev = std::move(pipe_inflight);
+                            pipe_inflight.clear();
+                        }
+                    }
+                    if (s0_started) {
+                        if (!s0_ok) {
+                            for (int s : next_pg.slots) to_fail.push_back({s, s0_err});
+                            next_pg.clear();
+                        } else {
+                            pipe_inflight = std::move(next_pg);
+                            pipe_next_buf = 1 - pipe_next_buf;
+                        }
+                    }
+                    for (int s : to_finish) finish_slot(s, false, "");
+                    for (const auto& kv : to_fail) finish_slot(kv.first, true, kv.second);
+                    continue;
+                }
+            }
+
             // 1. Release any slots whose HTTP client disconnected or hit a stop condition.
+            //    Skip EncodingImages slots until the connection thread finishes its single handoff to Prefill.
             for (int s = 0; s < n_slots; ++s) {
-                if (active[(size_t)s] && active[(size_t)s]->cancelled.load(std::memory_order_acquire)) {
+                if (active[(size_t)s] &&
+                    active[(size_t)s]->phase.load(std::memory_order_acquire) != HttpBatchJob::Phase::EncodingImages &&
+                    active[(size_t)s]->cancelled.load(std::memory_order_acquire)) {
                     finish_slot(s, false, "");
                 }
             }
 
-            // 2. Admit pending requests into idle slots via NcSlotRouter.
-            while (router.idle_count() > 0) {
-                std::shared_ptr<HttpBatchJob> job;
-                {
-                    std::lock_guard<std::mutex> lk(sched.mu);
-                    while (!sched.pending.empty() && sched.pending.front()->cancelled.load(std::memory_order_acquire)) {
-                        sched.pending.pop_front();
-                    }
-                    if (sched.pending.empty()) break;
-                    job = sched.pending.front();
+            // 2. Drain newly arrived jobs into the seat queue, drop cancelled waiters,
+            //    and admit eligible requests into idle slots via NcSlotRouter + NcSeatQueue.
+            {
+                std::lock_guard<std::mutex> lk(sched.mu);
+                while (!sched.pending.empty()) {
+                    auto j = std::move(sched.pending.front());
                     sched.pending.pop_front();
+                    if (j->cancelled.load(std::memory_order_acquire)) continue;
+                    const uint64_t jid = j->req_id;
+                    seat_queue.enqueue(jid, j->prompt_ids.data(), (int)j->prompt_ids.size(),
+                                       j->arrived_ms, &j->cancelled);
+                    waiting_jobs.emplace(jid, std::move(j));
+                }
+            }
+            for (auto it = waiting_jobs.begin(); it != waiting_jobs.end(); ) {
+                if (it->second->cancelled.load(std::memory_order_acquire)) {
+                    seat_queue.cancel(it->first);
+                    it = waiting_jobs.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+
+            auto build_job_prefill_ops = [&](const std::shared_ptr<HttpBatchJob>& job, int cache_n) {
+                job->prefill_ops.clear();
+                job->op_idx = 0;
+                const int split_pos = nc_prefix_split_pos(
+                    job->prompt_ids.data(), (int)job->prompt_ids.size(), cache_n,
+                    TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END,
+                    TekkenTokenizer::ID_TOOL_RESULTS_END);
+                const auto slices = nc_build_prefill_slices(
+                    (int)job->prompt_ids.size(), job->image_spans, cache_n, split_pos);
+                job->prefill_ops.reserve(slices.size());
+                for (const auto& slc : slices) {
+                    PrefillOp op;
+                    op.is_image = slc.is_image;
+                    op.ids.assign(job->prompt_ids.begin() + slc.start_pos,
+                                  job->prompt_ids.begin() + slc.start_pos + slc.len);
+                    op.img = slc.img;
+                    op.img_off = slc.img_off;
+                    op.len = slc.len;
+                    op.checkpoint_after = slc.checkpoint_after;
+                    job->prefill_ops.push_back(std::move(op));
+                }
+            };
+
+            while (router.idle_count() > 0 && !seat_queue.empty()) {
+                const int64_t t_now = now_ms();
+                NcSeatAdmission adm = seat_queue.admit_next(router, t_now);
+                if (!adm.admitted) break;
+
+                auto wit = waiting_jobs.find(adm.req_id);
+                if (wit == waiting_jobs.end()) continue;
+                auto job = std::move(wit->second);
+                waiting_jobs.erase(wit);
+
+                const int s = adm.decision.slot_id;
+                bool already_cancelled = false;
+                {
+                    std::lock_guard<std::mutex> jlk(job->mu);
+                    if (job->cancelled.load(std::memory_order_acquire)) {
+                        already_cancelled = true;
+                    } else {
+                        job->slot = s;  // claim slot before inspecting image_spans
+                    }
+                }
+                if (already_cancelled) continue;
+
+                if (adm.was_deferred) {
+                    std::fprintf(stderr, "[nc-http] #%llu waited %.2fs for slot %d (reason=%s)\n",
+                                 (unsigned long long)job->req_id, (double)adm.waited_ms / 1000.0, s,
+                                 nc_route_reason_name(adm.decision.reason));
+                    std::fflush(stderr);
                 }
 
-                const int64_t t_now = now_ms();
-                int route_len = (int)job->prompt_ids.size();
-                if (!job->image_urls.empty() && eng.has_mmproj()) {
-                    int inst_split = 1;
-                    for (int i = (int)job->prompt_ids.size() - 1; i >= 0; --i) {
-                        if (job->prompt_ids[(size_t)i] == TekkenTokenizer::ID_INST) { inst_split = i + 1; break; }
-                    }
-                    route_len = std::min<int>(inst_split, (int)job->prompt_ids.size());
-                }
-                NcRouteDecision dec = router.select_slot(job->prompt_ids.data(), route_len, t_now);
-                if (dec.slot_id < 0) {
-                    std::lock_guard<std::mutex> lk(sched.mu);
-                    sched.pending.push_front(job);
-                    break;
-                }
-                const int s = dec.slot_id;
                 router.mark_busy(s, t_now);
                 sched.busy_slots.store(router.busy_count(), std::memory_order_release);
 
                 std::string err;
-                int cache_n = 0;
-                if (!job->image_urls.empty() && eng.has_mmproj()) {
-                    eng.reset_slot(s);
-                    cache_n = 0;
-                } else {
-                    cache_n = eng.reuse_prefix_slot(s, job->prompt_ids.data(), (int)job->prompt_ids.size(), err);
-                    if (cache_n < 0) {
-                        router.mark_idle(s, eng.slot_pos(s), eng.slot_tokens(s), now_ms(), !job->image_urls.empty());
-            router.set_checkpoints(s, eng.slot_checkpoint_tokens(s));
-                        sched.busy_slots.store(router.busy_count(), std::memory_order_release);
-                        fail_unassigned(job, err);
-                        continue;
-                    }
+                const int cache_n = eng.reuse_prefix_slot(
+                    s, job->prompt_ids.data(), (int)job->prompt_ids.size(), err);
+                if (cache_n < 0) {
+                    router.mark_idle(s, eng.slot_pos(s), eng.slot_tokens(s), now_ms());
+                    router.set_checkpoints(s, eng.slot_checkpoint_tokens(s));
+                    sched.busy_slots.store(router.busy_count(), std::memory_order_release);
+                    fail_unassigned(job, err);
+                    continue;
                 }
 
                 std::fprintf(stderr, "[nc-http] #%llu -> slot %d (reused %d/%zu tokens, reason=%s)\n",
                              (unsigned long long)job->req_id, s, cache_n, job->prompt_ids.size(),
-                             nc_route_reason_name(dec.reason));
+                             nc_route_reason_name(adm.decision.reason));
                 std::fflush(stderr);
 
                 eng.reset_kv_resident_stats(s);
-                job->slot = s;
-                job->cache_n = cache_n;
-                job->delta_n = (int)job->prompt_ids.size() - cache_n;
+                {
+                    std::lock_guard<std::mutex> jlk(job->mu);
+                    job->slot = s;
+                    job->cache_n = cache_n;
+                    job->delta_n = (int)job->prompt_ids.size() - cache_n;
+                }
                 job->rng.seed(job->seed);
                 job->t_pp0 = std::chrono::steady_clock::now();
-                job->phase = HttpBatchJob::Phase::Prefill;
-                job->prefill_ops.clear();
-                job->op_idx = 0;
 
-                if (!job->image_urls.empty() && eng.has_mmproj() && cache_n == 0) {
-                    int inst_split = 1;
-                    for (int i = (int)job->prompt_ids.size() - 1; i >= 0; --i) {
-                        if (job->prompt_ids[(size_t)i] == TekkenTokenizer::ID_INST) { inst_split = i + 1; break; }
-                    }
-                    if (inst_split > 0) {
-                        PrefillOp op;
-                        op.is_image = false;
-                        op.ids.assign(job->prompt_ids.begin(), job->prompt_ids.begin() + inst_split);
-                        op.len = (int)op.ids.size();
-                        job->prefill_ops.push_back(std::move(op));
-                    }
-                    bool img_ok = true;
-                    for (const auto& u : job->image_urls) {
-                        PrefillOp img_op;
-                        img_op.is_image = true;
-                        int img_toks = 0;
-                        if (!eng.encode_image_url(u, img_op.emb_bf16, img_toks, err)) {
-                            img_ok = false;
-                            break;
+                if (nc_has_unencoded_image_spans(job->image_spans, cache_n)) {
+                    // F1 / B2: hold slot `s` while the connection thread fetches/encodes only images >= cache_n;
+                    // re-check `cancelled` under `job->mu` right when arming EncodingImages so a client that
+                    // disconnected during `reuse_prefix_slot` can never leave slot `s` leaked in EncodingImages.
+                    bool cancelled_during_reuse = false;
+                    job->prefill_ops.clear();
+                    job->op_idx = 0;
+                    {
+                        std::lock_guard<std::mutex> jlk(job->mu);
+                        if (job->cancelled.load(std::memory_order_acquire)) {
+                            cancelled_during_reuse = true;
+                            job->done = true;
+                        } else {
+                            job->encode_from_pos = cache_n;
+                            job->encode_requested = true;
+                            job->phase.store(HttpBatchJob::Phase::EncodingImages, std::memory_order_release);
                         }
-                        if (img_toks > 0) {
-                            img_op.len = img_toks;
-                            job->prefill_ops.push_back(std::move(img_op));
-                        }
-                        PrefillOp end_op;
-                        end_op.is_image = false;
-                        end_op.ids = {TekkenTokenizer::ID_IMG_END};
-                        end_op.len = 1;
-                        job->prefill_ops.push_back(std::move(end_op));
                     }
-                    if (!img_ok) {
-                        router.mark_idle(s, eng.slot_pos(s), eng.slot_tokens(s), now_ms(), !job->image_urls.empty());
-            router.set_checkpoints(s, eng.slot_checkpoint_tokens(s));
+                    if (cancelled_during_reuse) {
+                        const auto slot_toks = eng.slot_tokens(s);
+                        if (NcSlotRouter::first_inst_end(slot_toks.data(), (int)slot_toks.size()) == 0) {
+                            eng.reset_slot(s);
+                            router.clear_slot(s);
+                        } else {
+                            router.mark_idle(s, eng.slot_pos(s), slot_toks, now_ms());
+                            router.set_checkpoints(s, eng.slot_checkpoint_tokens(s));
+                        }
                         sched.busy_slots.store(router.busy_count(), std::memory_order_release);
-                        fail_unassigned(job, err);
+                        job->cv.notify_all();
                         continue;
                     }
-                    if (inst_split < (int)job->prompt_ids.size()) {
-                        PrefillOp tail_op;
-                        tail_op.is_image = false;
-                        tail_op.ids.assign(job->prompt_ids.begin() + inst_split, job->prompt_ids.end());
-                        tail_op.len = (int)tail_op.ids.size();
-                        job->prefill_ops.push_back(std::move(tail_op));
-                    }
+                    active[(size_t)s] = job;
+                    job->cv.notify_all();
                 } else {
-                    const int split_pos = nc_prefix_split_pos(
-                        job->prompt_ids.data(), (int)job->prompt_ids.size(), cache_n,
-                        TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END);
-                    if (split_pos > cache_n && split_pos < (int)job->prompt_ids.size()) {
-                        PrefillOp op1;
-                        op1.is_image = false;
-                        op1.ids.assign(job->prompt_ids.begin() + cache_n, job->prompt_ids.begin() + split_pos);
-                        op1.len = (int)op1.ids.size();
-                        op1.checkpoint_after = true;
-                        job->prefill_ops.push_back(std::move(op1));
-
-                        PrefillOp op2;
-                        op2.is_image = false;
-                        op2.ids.assign(job->prompt_ids.begin() + split_pos, job->prompt_ids.end());
-                        op2.len = (int)op2.ids.size();
-                        job->prefill_ops.push_back(std::move(op2));
-                    } else {
-                        PrefillOp op;
-                        op.is_image = false;
-                        op.ids.assign(job->prompt_ids.begin() + cache_n, job->prompt_ids.end());
-                        op.len = (int)op.ids.size();
-                        job->prefill_ops.push_back(std::move(op));
-                    }
+                    nc_release_span_raw_bytes(job->image_spans);
+                    build_job_prefill_ops(job, cache_n);
+                    job->phase.store(HttpBatchJob::Phase::Prefill, std::memory_order_release);
+                    active[(size_t)s] = job;
                 }
-                active[(size_t)s] = job;
             }
 
-            // 3. Sleep if nothing is active or pending.
-            bool any_active = false;
+            // 3. Sleep without spinning when no slot has GPU work (Prefill or Decode);
+            //    wake on arrival, cancel, lazy image-encode completion, or seat timer.
+            bool any_gpu_work = false;
             for (int s = 0; s < n_slots; ++s) {
-                if (active[(size_t)s]) { any_active = true; break; }
+                if (active[(size_t)s] &&
+                    active[(size_t)s]->phase.load(std::memory_order_acquire) != HttpBatchJob::Phase::EncodingImages) {
+                    any_gpu_work = true;
+                    break;
+                }
             }
-            if (!any_active) {
+            if (!any_gpu_work) {
+                int64_t sleep_ms = 50;
+                if (!seat_queue.empty()) {
+                    const int64_t wake_ms = seat_queue.next_wakeup_ms(router, now_ms());
+                    if (wake_ms == 0) continue;
+                    sleep_ms = (wake_ms > 0) ? wake_ms : 50;
+                }
                 std::unique_lock<std::mutex> lk(sched.mu);
-                sched.cv.wait_for(lk, std::chrono::milliseconds(50), [&]() {
-                    return !sched.pending.empty() || sched.stop.load(std::memory_order_acquire);
+                sched.cv.wait_for(lk, std::chrono::milliseconds(sleep_ms), [&]() {
+                    return !sched.pending.empty() || sched.stop.load(std::memory_order_acquire) ||
+                           sched.cancel_seq.load(std::memory_order_acquire) != seen_cancel_seq;
                 });
+                seen_cancel_seq = sched.cancel_seq.load(std::memory_order_acquire);
                 continue;
             }
 
@@ -963,7 +1237,8 @@ inline int run_openai_http_server_batched(NcEngine& eng,
             int pf_slot = -1;
             for (int k = 0; k < n_slots; ++k) {
                 int s = (prefill_rr + k) % n_slots;
-                if (active[(size_t)s] && active[(size_t)s]->phase == HttpBatchJob::Phase::Prefill) {
+                if (active[(size_t)s] &&
+                    active[(size_t)s]->phase.load(std::memory_order_acquire) == HttpBatchJob::Phase::Prefill) {
                     pf_slot = s;
                     prefill_rr = (s + 1) % n_slots;
                     break;
@@ -973,64 +1248,114 @@ inline int run_openai_http_server_batched(NcEngine& eng,
                 auto job = active[(size_t)pf_slot];
                 if (job->cancelled.load(std::memory_order_acquire)) {
                     finish_slot(pf_slot, false, "");
-                } else if (job->op_idx < job->prefill_ops.size()) {
-                    auto& op = job->prefill_ops[job->op_idx];
-                    const int chunk = std::min(op.len - op.off, step_chunk);
-                    const bool is_last_chunk_of_op = (op.off + chunk == op.len);
-                    const bool is_final_op = (job->op_idx + 1 == job->prefill_ops.size());
-                    const bool is_final = is_last_chunk_of_op && is_final_op;
-
-                    std::string err;
-                    int next_id = 0;
-                    bool ok = false;
-                    if (op.is_image) {
-                        std::vector<float> logits;
-                        const bool want_logits = is_final && (job->temp > 0.0f);
-                        ok = eng.forward_embeddings_bf16_slot(
-                            pf_slot, op.emb_bf16.data() + (size_t)op.off * (size_t)H, chunk,
-                            want_logits, want_logits ? &logits : nullptr,
-                            is_final ? &next_id : nullptr, err);
-                        if (ok && want_logits) {
-                            next_id = sample_fn(logits, job->temp, job->top_p, job->min_p, job->top_k, job->rng);
+                } else {
+                    bool enc_failed = false;
+                    int enc_status = 500;
+                    std::string enc_err;
+                    bool need_build_ops = false;
+                    int job_cache_n = 0;
+                    {
+                        std::lock_guard<std::mutex> jlk(job->mu);
+                        job_cache_n = job->cache_n;
+                        if (job->encode_requested) {
+                            if (!job->encode_ok) {
+                                enc_failed = true;
+                                enc_status = job->encode_http_status;
+                                enc_err = job->encode_err;
+                            } else if (job->prefill_ops.empty()) {
+                                need_build_ops = true;
+                            }
                         }
-                    } else if (is_final) {
-                        ok = eng.forward_and_sample_slot(
-                            pf_slot, op.ids.data() + op.off, chunk,
-                            job->temp, job->top_p, job->min_p, job->top_k, job->rng(), &next_id, err);
-                    } else {
-                        ok = eng.forward_tokens_slot(
-                            pf_slot, op.ids.data() + op.off, chunk, false, nullptr, nullptr, err);
                     }
-
-                    if (!ok) {
-                        finish_slot(pf_slot, true, err);
-                    } else {
-                        op.off += chunk;
-                        if (is_last_chunk_of_op) {
-                            if (op.checkpoint_after && eng.slot_pos(pf_slot) >= 16) {
-                                eng.save_prefix_checkpoint_slot(pf_slot);
-                            }
-                            job->op_idx++;
+                    if (enc_failed) {
+                        {
+                            std::lock_guard<std::mutex> jlk(job->mu);
+                            job->fail_http_status = enc_status;
                         }
-                        if (is_final) {
-                            job->pp_ms = std::chrono::duration<double, std::milli>(
-                                std::chrono::steady_clock::now() - job->t_pp0).count();
-                            if (job->image_urls.empty() && eng.slot_pos(pf_slot) >= 16) {
-                                eng.save_prefix_checkpoint_slot(pf_slot);
+                        finish_slot(pf_slot, true, enc_err);
+                    } else {
+                        if (need_build_ops) {
+                            build_job_prefill_ops(job, job_cache_n);
+                            job->t_pp0 = std::chrono::steady_clock::now();
+                        }
+                        if (job->op_idx < job->prefill_ops.size()) {
+                            auto& op = job->prefill_ops[job->op_idx];
+                            int pf_step = step_chunk;
+                            if (eng.pipeline_active()) {
+                                bool any_decoding = false;
+                                for (int s = 0; s < n_slots; ++s) {
+                                    if (active[(size_t)s] &&
+                                        active[(size_t)s]->phase.load(std::memory_order_acquire) == HttpBatchJob::Phase::Decode) {
+                                        any_decoding = true;
+                                        break;
+                                    }
+                                }
+                                if (!any_decoding) {
+                                    const int pf_piece = eng.pipeline_prefill_piece();
+                                    if (pf_piece > 0) pf_step = std::max(step_chunk, 7 * pf_piece);
+                                }
                             }
-                            job->t_tg0 = std::chrono::steady_clock::now();
-                            job->phase = HttpBatchJob::Phase::Decode;
-                            job->last_token = next_id;
-                            const bool is_eos = (next_id == TekkenTokenizer::ID_EOS);
-                            if (!is_eos) job->gen_tokens++;
-                            {
-                                std::lock_guard<std::mutex> lk(job->mu);
-                                job->started_decode = true;
-                                job->out_tokens.push_back(next_id);
+                            const int chunk = std::min(op.len - op.off, pf_step);
+                            const bool is_last_chunk_of_op = (op.off + chunk == op.len);
+                            const bool is_final_op = (job->op_idx + 1 == job->prefill_ops.size());
+                            const bool is_final = is_last_chunk_of_op && is_final_op;
+
+                            std::string err;
+                            int next_id = 0;
+                            bool ok = false;
+                            if (op.is_image) {
+                                std::vector<float> logits;
+                                const bool want_logits = is_final && (job->temp > 0.0f);
+                                ok = eng.forward_embeddings_bf16_slot(
+                                    pf_slot,
+                                    op.img->emb_bf16.data() + (size_t)(op.img_off + op.off) * (size_t)H,
+                                    chunk, want_logits, want_logits ? &logits : nullptr,
+                                    is_final ? &next_id : nullptr, err,
+                                    op.ids.data() + op.off);
+                                if (ok && want_logits) {
+                                    next_id = sample_fn(logits, job->temp, job->top_p, job->min_p, job->top_k, job->rng);
+                                }
+                            } else if (is_final) {
+                                ok = eng.forward_and_sample_slot(
+                                    pf_slot, op.ids.data() + op.off, chunk,
+                                    job->temp, job->top_p, job->min_p, job->top_k, job->rng(), &next_id, err);
+                            } else {
+                                ok = eng.forward_tokens_slot(
+                                    pf_slot, op.ids.data() + op.off, chunk, false, nullptr, nullptr, err);
                             }
-                            job->cv.notify_all();
-                            if (is_eos || job->gen_tokens >= job->max_tokens || eng.slot_pos(pf_slot) >= opts.max_ctx) {
-                                finish_slot(pf_slot, false, "");
+
+                            if (!ok) {
+                                finish_slot(pf_slot, true, err);
+                            } else {
+                                op.off += chunk;
+                                if (is_last_chunk_of_op) {
+                                    if (op.checkpoint_after && eng.slot_pos(pf_slot) >= 16) {
+                                        eng.save_prefix_checkpoint_slot(pf_slot);
+                                    }
+                                    job->op_idx++;
+                                }
+                                if (is_final) {
+                                    const double pp_ms = std::chrono::duration<double, std::milli>(
+                                        std::chrono::steady_clock::now() - job->t_pp0).count();
+                                    if (eng.slot_pos(pf_slot) >= 16) {
+                                        eng.save_prefix_checkpoint_slot(pf_slot);
+                                    }
+                                    job->t_tg0 = std::chrono::steady_clock::now();
+                                    job->phase.store(HttpBatchJob::Phase::Decode, std::memory_order_release);
+                                    job->last_token = next_id;
+                                    const bool is_eos = (next_id == TekkenTokenizer::ID_EOS);
+                                    if (!is_eos) job->gen_tokens++;
+                                    {
+                                        std::lock_guard<std::mutex> lk(job->mu);
+                                        job->pp_ms = pp_ms;
+                                        job->started_decode = true;
+                                        job->out_tokens.push_back(next_id);
+                                    }
+                                    job->cv.notify_all();
+                                    if (is_eos || job->gen_tokens >= job->max_tokens || eng.slot_pos(pf_slot) >= opts.max_ctx) {
+                                        finish_slot(pf_slot, false, "");
+                                    }
+                                }
                             }
                         }
                     }
@@ -1103,11 +1428,52 @@ inline int run_openai_http_server_batched(NcEngine& eng,
                 }
             }
 
-            if (!plain_slots.empty()) {
+            bool pipe_can_prime = eng.pipeline_active() && plain_slots.size() >= 2;
+            if (pipe_can_prime) {
+                for (int s = 0; s < n_slots; ++s) {
+                    if (active[(size_t)s] && active[(size_t)s]->phase == HttpBatchJob::Phase::Prefill) {
+                        pipe_can_prime = false;
+                        break;
+                    }
+                }
+                if (pipe_can_prime && router.idle_count() > 0) {
+                    if (seat_queue.can_admit_now(router, now_ms())) {
+                        pipe_can_prime = false;
+                    } else {
+                        std::lock_guard<std::mutex> lk(sched.mu);
+                        if (!sched.pending.empty()) pipe_can_prime = false;
+                    }
+                }
+            }
+
+            if (!plain_slots.empty() && pipe_can_prime) {
+                const size_t nA = std::min((plain_slots.size() + 1) / 2, (size_t)pipe_max_rows);
+                std::vector<int> grpA(plain_slots.begin(), plain_slots.begin() + static_cast<std::ptrdiff_t>(nA));
+                PipeGroup next_pg;
+                build_pipe_group(grpA, 0, next_pg);
+                std::string p0err;
+                if (!eng.pipeline_launch_stage0(next_pg.items, 0, p0err)) {
+                    for (int s : next_pg.slots) finish_slot(s, true, p0err);
+                } else {
+                    bool s0_ok = true, s1_ok = true;
+                    std::string s0_err, s1_err;
+                    eng.pipeline_wait_stages(s0_ok, s0_err, s1_ok, s1_err);
+                    if (!s0_ok) {
+                        for (int s : next_pg.slots) finish_slot(s, true, s0_err);
+                    } else {
+                        pipe_inflight = std::move(next_pg);
+                        pipe_next_buf = 1;
+                    }
+                }
+            } else if (!plain_slots.empty()) {
+                if (eng.pipeline_active() && plain_slots.size() < 2) {
+                    eng.pipeline_note_fallback_once("<2 active chats");
+                }
                 const size_t B = plain_slots.size();
                 std::vector<int> tok_in(B);
                 std::vector<int> greedy_out(B, 0);
                 std::vector<std::vector<float>> logits_out(B);
+                std::vector<std::vector<std::pair<float, int>>> cands_out(B);
                 std::vector<NcBatchItem> items(B);
                 for (size_t i = 0; i < B; ++i) {
                     auto& job = active[(size_t)plain_slots[i]];
@@ -1118,17 +1484,40 @@ inline int run_openai_http_server_batched(NcEngine& eng,
                     items[i].need_full_logits = (job->temp > 0.0f);
                     items[i].out_last_logits = (job->temp > 0.0f) ? &logits_out[i] : nullptr;
                     items[i].out_greedy_id = (job->temp <= 0.0f) ? &greedy_out[i] : nullptr;
+                    if (scfg.use_builtin_sampler && job->temp > 0.0f) {
+                        items[i].sample_temp = job->temp;
+                        items[i].sample_min_p = job->min_p;
+                        items[i].out_filtered_cands = &cands_out[i];
+                    }
                 }
                 std::string err;
                 if (!eng.forward_batch(items, err)) {
                     for (int s : plain_slots) finish_slot(s, true, err);
                 } else {
+                    std::vector<int> sampled_tids(B, 0);
+                    std::vector<size_t> sample_indices;
+                    sample_indices.reserve(B);
+                    for (size_t i = 0; i < B; ++i) {
+                        auto& job = active[(size_t)plain_slots[i]];
+                        if (job->temp > 0.0f) sample_indices.push_back(i);
+                        else sampled_tids[i] = greedy_out[i];
+                    }
+                    if (!sample_indices.empty()) {
+                        sample_pool.run(sample_indices.size(), [&](size_t k) {
+                            const size_t idx = sample_indices[k];
+                            auto& job = active[(size_t)plain_slots[idx]];
+                            if (scfg.use_builtin_sampler && !cands_out[idx].empty()) {
+                                const NcSamplingParams sp{job->temp, job->top_p, job->min_p, job->top_k};
+                                sampled_tids[idx] = nc_sample_filtered_cands(cands_out[idx], sp, job->rng);
+                            } else {
+                                sampled_tids[idx] = sample_fn(logits_out[idx], job->temp, job->top_p, job->min_p, job->top_k, job->rng);
+                            }
+                        });
+                    }
                     for (size_t i = 0; i < B; ++i) {
                         const int s = plain_slots[i];
                         auto& job = active[(size_t)s];
-                        const int tid = (job->temp > 0.0f)
-                            ? sample_fn(logits_out[i], job->temp, job->top_p, job->min_p, job->top_k, job->rng)
-                            : greedy_out[i];
+                        const int tid = sampled_tids[i];
                         const bool is_eos = (tid == TekkenTokenizer::ID_EOS);
                         if (!is_eos) {
                             job->gen_tokens++;
@@ -1147,11 +1536,47 @@ inline int run_openai_http_server_batched(NcEngine& eng,
                 }
             }
         }
+        drain_pipeline();
+        // B4: fail all remaining active, waiting, and pending jobs so client threads wake and exit cleanly.
+        for (int s = 0; s < n_slots; ++s) {
+            if (active[(size_t)s]) finish_slot(s, true, "server shutting down");
+        }
+        for (auto& kv : waiting_jobs) {
+            fail_unassigned(kv.second, "server shutting down");
+        }
+        waiting_jobs.clear();
+        seat_queue.clear();
+        {
+            std::lock_guard<std::mutex> lk(sched.mu);
+            while (!sched.pending.empty()) {
+                auto j = std::move(sched.pending.front());
+                sched.pending.pop_front();
+                fail_unassigned(j, "server shutting down");
+            }
+        }
     });
 
     auto handle_client = [&](nc_sock_t cli) {
+        // B1: unregister `cli` under `active_threads_mu` BEFORE closing it so shutdown can never
+        // call `::shutdown` on an FD/SOCKET number that was already closed and reused by the OS.
+        struct ClientThreadGuard {
+            Scheduler& s;
+            nc_sock_t fd;
+            ~ClientThreadGuard() {
+                {
+                    std::lock_guard<std::mutex> lk(s.active_threads_mu);
+                    s.active_client_socks.erase(fd);
+                }
+                nc_close_sock(fd);
+                // Count down and notify under the lock: once the count is 0 the server may destroy `s`.
+                std::lock_guard<std::mutex> lk(s.active_threads_mu);
+                if (--s.active_client_threads == 0) s.active_threads_cv.notify_all();
+            }
+        } thread_guard{sched, cli};
+
         int nodelay = 1;
         ::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+        nc_enable_tcp_keepalive(cli);
 #ifdef _WIN32
         DWORD rcv_to = 30000;
         ::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcv_to), sizeof(rcv_to));
@@ -1163,8 +1588,18 @@ inline int run_openai_http_server_batched(NcEngine& eng,
 #endif
 
         HttpRequest req;
-        if (!read_http_request(cli, req)) {
-            nc_close_sock(cli);
+        const HttpReadStatus rd_st = read_http_request(cli, req);
+        if (rd_st != HttpReadStatus::Ok) {
+            std::string req_origin;
+            if (auto oit = req.headers.find("origin"); oit != req.headers.end()) req_origin = oit->second;
+            const std::string err_cors = build_cors_headers(bind_loopback, req_origin);
+            if (rd_st == HttpReadStatus::PayloadTooLarge) {
+                send_json_response(cli, 413, "Payload Too Large",
+                    "{\"error\":{\"message\":\"Request body exceeds 512 MiB limit\",\"type\":\"invalid_request_error\"}}", err_cors);
+            } else if (rd_st == HttpReadStatus::BadRequest) {
+                send_json_response(cli, 400, "Bad Request",
+                    "{\"error\":{\"message\":\"Malformed HTTP request\",\"type\":\"invalid_request_error\"}}", err_cors);
+            }
             return;
         }
 
@@ -1178,7 +1613,6 @@ inline int run_openai_http_server_batched(NcEngine& eng,
                 cors_hdrs +
                 "Content-Length: 0\r\nConnection: close\r\n\r\n";
             send_str(cli, resp);
-            nc_close_sock(cli);
             return;
         }
 
@@ -1197,7 +1631,6 @@ inline int run_openai_http_server_batched(NcEngine& eng,
                 << ",\"total_experts\":" << pl.total_moe_experts
                 << ",\"requests_served\":" << sched.req_counter.load(std::memory_order_acquire) << "}";
             send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
-            nc_close_sock(cli);
             return;
         }
 
@@ -1207,7 +1640,6 @@ inline int run_openai_http_server_batched(NcEngine& eng,
                 << "},\"total_slots\":" << n_slots << ",\"arch\":\"nemochonk\",\"model_path\":\""
                 << json_escape(model_id) << "\"}";
             send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
-            nc_close_sock(cli);
             return;
         }
 
@@ -1216,28 +1648,28 @@ inline int run_openai_http_server_batched(NcEngine& eng,
             oss << "{\"object\":\"list\",\"data\":[{\"id\":\"" << json_escape(model_id)
                 << "\",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"strata-nemochonk\"}]}";
             send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
-            nc_close_sock(cli);
             return;
         }
 
         if (req.method != "POST" || (req.path != "/v1/chat/completions" && req.path != "/chat/completions")) {
             send_json_response(cli, 404, "Not Found", "{\"error\":{\"message\":\"Not found\",\"type\":\"not_found\"}}", cors_hdrs);
-            nc_close_sock(cli);
             return;
         }
 
         JVal jreq;
-        JParser parser{req.body, 0};
-        if (!parser.parse_value(jreq) || jreq.type != JVal::Obj) {
-            send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
-            nc_close_sock(cli);
-            return;
+        {
+            JParser parser{req.body, 0};
+            const bool parsed = parser.parse_value(jreq) && jreq.type == JVal::Obj;
+            std::string().swap(req.body);  // release raw HTTP body immediately after JSON parse
+            if (!parsed) {
+                send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
+                return;
+            }
         }
 
-        const JVal* jmsgs = jreq.get("messages");
+        JVal* jmsgs = jreq.get_mut("messages");
         if (!jmsgs || jmsgs->type != JVal::Arr || jmsgs->arr.empty()) {
             send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Missing messages array\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
-            nc_close_sock(cli);
             return;
         }
         if (const JVal* jrf = jreq.get("response_format"); jrf && jrf->type != JVal::Null) {
@@ -1246,36 +1678,14 @@ inline int run_openai_http_server_batched(NcEngine& eng,
                 send_json_response(cli, 400, "Bad Request",
                     "{\"error\":{\"message\":\"response_format is not supported by standalone --port; use serve.server for structured outputs\",\"type\":\"invalid_request_error\"}}",
                     cors_hdrs);
-                nc_close_sock(cli);
                 return;
             }
         }
 
         auto job = std::make_shared<HttpBatchJob>();
         std::vector<TekkenTokenizer::ChatMessage> msgs;
-        msgs.reserve(jmsgs->arr.size());
-        for (const auto& jm : jmsgs->arr) {
-            if (jm.type != JVal::Obj) continue;
-            TekkenTokenizer::ChatMessage m;
-            if (const auto* r = jm.get("role")) m.role = r->as_str("user");
-            if (const auto* c = jm.get("content")) m.content = extract_message_text(*c, &job->image_urls);
-            if (const auto* rc = jm.get("reasoning_content")) m.reasoning_content = rc->as_str();
-            if (const auto* tcs = jm.get("tool_calls"); tcs && tcs->type == JVal::Arr) {
-                for (const auto& jtc : tcs->arr) {
-                    if (jtc.type != JVal::Obj) continue;
-                    const JVal* jfn = jtc.get("function");
-                    const JVal* src = (jfn && jfn->type == JVal::Obj) ? jfn : &jtc;
-                    TekkenTokenizer::ToolCall tc;
-                    if (const auto* nm = src->get("name")) tc.name = nm->as_str();
-                    if (const auto* ar = src->get("arguments")) {
-                        tc.arguments = (ar->type == JVal::Str) ? ar->s : ar->dump();
-                    }
-                    if (tc.arguments.empty()) tc.arguments = "{}";
-                    if (!tc.name.empty()) m.tool_calls.push_back(std::move(tc));
-                }
-            }
-            msgs.push_back(std::move(m));
-        }
+        std::vector<std::string> image_urls;
+        parse_openai_chat_messages(*jmsgs, msgs, image_urls);
 
         std::string tools_json;
         const JVal* jtc_choice = jreq.get("tool_choice");
@@ -1315,11 +1725,48 @@ inline int run_openai_http_server_batched(NcEngine& eng,
                 }
             }
         }
+        jreq = JVal{};  // release parsed JSON tree immediately before image prep and seat wait
 
-        job->prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort, tools_json);
+        // F1: decode base64, SHA-256 hash, and header-probe token counts before placement
+        // (no GPU vision encode yet; data URLs are freed immediately).
+        std::vector<NcImageMeta> image_metas;
+        if (!image_urls.empty()) {
+            int img_status = 200;
+            std::string img_err;
+            if (!prepare_request_images(eng, image_urls, cli, image_metas, img_status, img_err, &sched.stop)) {
+                if (img_status == 400) {
+                    send_json_response(cli, 400, "Bad Request",
+                        "{\"error\":{\"message\":\"" + json_escape(img_err) + "\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
+                } else if (img_status == 503) {
+                    send_json_response(cli, 503, "Service Unavailable",
+                        "{\"error\":{\"message\":\"" + json_escape(img_err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                } else if (img_status == 500) {
+                    send_json_response(cli, 500, "Internal Server Error",
+                        "{\"error\":{\"message\":\"" + json_escape(img_err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                }
+                return;
+            }
+        }
+
+        std::vector<int> raw_prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort, tools_json);
+        msgs.clear();
+        msgs.shrink_to_fit();
+        std::string().swap(tools_json);
+        if (!image_metas.empty()) {
+            std::string exp_err;
+            if (!nc_expand_image_placeholders(raw_prompt_ids, TekkenTokenizer::ID_IMG, TekkenTokenizer::ID_IMG_END,
+                                              image_metas, job->prompt_ids, job->image_spans, exp_err)) {
+                send_json_response(cli, 500, "Internal Server Error",
+                    "{\"error\":{\"message\":\"" + json_escape(exp_err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                return;
+            }
+            image_metas.clear();
+            image_metas.shrink_to_fit();
+        } else {
+            job->prompt_ids = std::move(raw_prompt_ids);
+        }
         if ((int)job->prompt_ids.size() >= opts.max_ctx) {
             send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Prompt exceeds configured max_ctx\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
-            nc_close_sock(cli);
             return;
         }
         const int room = opts.max_ctx - (int)job->prompt_ids.size();
@@ -1328,17 +1775,31 @@ inline int run_openai_http_server_batched(NcEngine& eng,
         job->req_id = sched.req_counter.fetch_add(1, std::memory_order_acq_rel) + 1;
         job->created_ts = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
+        job->arrived_ms = now_ms();
         job->comp_id = "chatcmpl-nc-" + std::to_string(job->created_ts) + "-" + std::to_string(job->req_id);
         job->cors_hdrs = cors_hdrs;
 
+        // B1: check sched.stop under sched.mu so a client thread never enqueues onto an exited scheduler.
+        bool stopped_before_enqueue = false;
         {
             std::lock_guard<std::mutex> lk(sched.mu);
-            sched.pending.push_back(job);
+            if (sched.stop.load(std::memory_order_acquire)) {
+                stopped_before_enqueue = true;
+            } else {
+                sched.pending.push_back(job);
+            }
+        }
+        if (stopped_before_enqueue) {
+            send_json_response(cli, 503, "Service Unavailable",
+                "{\"error\":{\"message\":\"server shutting down\",\"type\":\"server_error\"}}", cors_hdrs);
+            return;
         }
         sched.cv.notify_one();
 
         bool client_alive = true;
+        bool sse_hdr_sent = false;
         bool sse_started = false;
+        auto t_last_sse = std::chrono::steady_clock::now();
         bool in_think = false;
         bool in_tool_call = false;
         bool in_tool_args = false;
@@ -1350,9 +1811,9 @@ inline int run_openai_http_server_batched(NcEngine& eng,
         const char* finish_reason = "length";
         bool hit_stop_seq = false;
 
-        auto ensure_sse_started = [&]() -> bool {
-            if (!job->stream || sse_started) return client_alive;
-            sse_started = true;
+        auto ensure_sse_headers = [&]() -> bool {
+            if (!job->stream || sse_hdr_sent) return client_alive;
+            sse_hdr_sent = true;
             std::string sse_hdr =
                 "HTTP/1.1 200 OK\r\n"
                 "Content-Type: text/event-stream; charset=utf-8\r\n"
@@ -1361,14 +1822,50 @@ inline int run_openai_http_server_batched(NcEngine& eng,
                 cors_hdrs +
                 "Connection: close\r\n\r\n";
             client_alive = send_str(cli, sse_hdr);
-            if (client_alive) {
-                std::ostringstream c0;
-                c0 << "data: {\"id\":\"" << job->comp_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
-                   << job->created_ts << ",\"model\":\"" << json_escape(model_id)
-                   << "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
-                client_alive = send_str(cli, c0.str());
-            }
+            if (client_alive) t_last_sse = std::chrono::steady_clock::now();
             return client_alive;
+        };
+
+        auto ensure_sse_started = [&]() -> bool {
+            if (!job->stream || sse_started) return client_alive;
+            if (!ensure_sse_headers()) return false;
+            sse_started = true;
+            std::ostringstream c0;
+            c0 << "data: {\"id\":\"" << job->comp_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
+               << job->created_ts << ",\"model\":\"" << json_escape(model_id)
+               << "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
+            client_alive = send_str(cli, c0.str());
+            if (client_alive) t_last_sse = std::chrono::steady_clock::now();
+            return client_alive;
+        };
+
+        auto wake_scheduler = [&]() {
+            {
+                std::lock_guard<std::mutex> lk(sched.mu);
+                sched.cancel_seq.fetch_add(1, std::memory_order_acq_rel);
+            }
+            sched.cv.notify_one();
+        };
+
+        auto cancel_job = [&]() {
+            bool already_done = false;
+            {
+                std::lock_guard<std::mutex> jlk(job->mu);
+                job->cancelled.store(true, std::memory_order_release);
+                already_done = job->done;
+                if (!job->encode_requested && job->slot < 0) {
+                    job->image_spans.clear();
+                    job->image_spans.shrink_to_fit();
+                } else if (job->encode_requested && !job->encode_done) {
+                    // B2: single transition out of EncodingImages when cancelled before encode runs.
+                    job->encode_done = true;
+                    job->encode_ok = false;
+                    if (!already_done) {
+                        job->phase.store(HttpBatchJob::Phase::Prefill, std::memory_order_release);
+                    }
+                }
+            }
+            if (!already_done) wake_scheduler();
         };
 
         auto flush_current_tool_call = [&]() -> bool {
@@ -1510,15 +2007,20 @@ inline int run_openai_http_server_batched(NcEngine& eng,
         };
 
         bool failed = false;
+        int fail_http_status = 500;
         std::string err_msg;
         bool stop_consuming = false;
         while (!stop_consuming) {
             std::vector<int> batch_toks;
             bool is_done = false;
+            bool need_encode = false;
+            int enc_from = 0;
             {
                 std::unique_lock<std::mutex> lk(job->mu);
                 job->cv.wait_for(lk, std::chrono::milliseconds(200), [&]() {
-                    return !job->out_tokens.empty() || job->done;
+                    return !job->out_tokens.empty() || job->done ||
+                           (job->encode_requested && !job->encode_done) ||
+                           sched.stop.load(std::memory_order_acquire);
                 });
                 while (!job->out_tokens.empty()) {
                     batch_toks.push_back(job->out_tokens.front());
@@ -1526,39 +2028,157 @@ inline int run_openai_http_server_batched(NcEngine& eng,
                 }
                 is_done = job->done;
                 failed = job->failed;
-                if (failed) err_msg = job->err_msg;
+                if (failed) {
+                    fail_http_status = job->fail_http_status;
+                    err_msg = job->err_msg;
+                }
+                if (!is_done && job->encode_requested && !job->encode_done) {
+                    need_encode = true;
+                    enc_from = job->encode_from_pos;
+                }
+            }
+            if (need_encode) {
+                std::string enc_err;
+                bool enc_cancelled = false;
+                bool enc_stopped = false;
+                bool enc_bad_input = false;
+                const bool enc_ok = nc_encode_needed_image_spans(
+                    job->image_spans,
+                    enc_from,
+                    img_cache,
+                    [&](const uint8_t* raw, size_t raw_len, std::vector<uint16_t>& bf16,
+                        int& ntok, std::string& eerr, bool& bad_in) -> bool {
+                        return eng.encode_image_bytes(raw, raw_len, bf16, ntok, eerr, &bad_in);
+                    },
+                    [&]() -> bool {
+                        if (sched.stop.load(std::memory_order_acquire)) { enc_stopped = true; return true; }
+                        if (nc_sock_peer_closed(cli)) return true;
+                        if (job->stream) {
+                            const auto idle_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t_last_sse).count();
+                            const int64_t ka_ms = sse_hdr_sent ? 10000LL : 5000LL;
+                            if (idle_ms >= ka_ms) {
+                                if (!ensure_sse_headers() || !send_str(cli, ": keep-alive\n\n")) {
+                                    client_alive = false;
+                                    return true;
+                                }
+                                t_last_sse = std::chrono::steady_clock::now();
+                            }
+                        }
+                        return false;
+                    },
+                    enc_err,
+                    enc_cancelled,
+                    enc_bad_input);
+
+                // B2: perform the single EncodingImages -> Prefill handoff under `job->mu`,
+                // and only if the scheduler has not already reclaimed the job on shutdown (`!already_done`).
+                bool already_done = false;
+                bool did_handoff = false;
+                {
+                    std::lock_guard<std::mutex> jlk(job->mu);
+                    already_done = job->done;
+                    if (!job->encode_done) {
+                        job->encode_ok = enc_ok;
+                        job->encode_done = true;
+                        job->encode_http_status = enc_bad_input ? 400 : 500;
+                        if (!enc_ok) job->encode_err = enc_stopped ? "server shutting down" : enc_err;
+                        if (enc_cancelled && !enc_stopped) {
+                            job->cancelled.store(true, std::memory_order_release);
+                        }
+                        if (!already_done) {
+                            job->phase.store(HttpBatchJob::Phase::Prefill, std::memory_order_release);
+                            did_handoff = true;
+                        }
+                    }
+                    if (already_done && job->failed) {
+                        failed = true;
+                        fail_http_status = job->fail_http_status;
+                        err_msg = job->err_msg;
+                    }
+                }
+                if (did_handoff) wake_scheduler();
+                if (enc_cancelled && !enc_stopped) {
+                    client_alive = false;
+                }
+                if (already_done) break;
+                if (enc_stopped) {
+                    failed = true;
+                    fail_http_status = 500;
+                    err_msg = "server shutting down";
+                    break;
+                }
+                if (enc_cancelled) break;
+                if (!enc_ok) {
+                    failed = true;
+                    fail_http_status = enc_bad_input ? 400 : 500;
+                    err_msg = enc_err;
+                    break;
+                }
+                continue;
             }
             if (batch_toks.empty() && !is_done) {
+                if (sched.stop.load(std::memory_order_acquire)) {
+                    failed = true;
+                    fail_http_status = 500;
+                    err_msg = "server shutting down";
+                    break;
+                }
                 if (nc_sock_peer_closed(cli)) {
                     client_alive = false;
-                    job->cancelled.store(true, std::memory_order_release);
-                    sched.cv.notify_one();
+                    cancel_job();
                     break;
+                }
+                if (job->stream) {
+                    const auto idle_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t_last_sse).count();
+                    const int64_t ka_ms = sse_hdr_sent ? 10000LL : 5000LL;
+                    if (idle_ms >= ka_ms) {
+                        if (!ensure_sse_headers() || !send_str(cli, ": keep-alive\n\n")) {
+                            client_alive = false;
+                            cancel_job();
+                            break;
+                        }
+                        t_last_sse = std::chrono::steady_clock::now();
+                    }
                 }
                 continue;
             }
             if (!batch_toks.empty() && job->stream && !sse_started) {
                 if (!ensure_sse_started()) {
-                    job->cancelled.store(true, std::memory_order_release);
-                    sched.cv.notify_one();
+                    cancel_job();
                     break;
                 }
             }
             for (int tid : batch_toks) {
                 if (!consume_token(tid)) {
                     stop_consuming = true;
-                    job->cancelled.store(true, std::memory_order_release);
-                    sched.cv.notify_one();
+                    cancel_job();
                     break;
                 }
+            }
+            if (!batch_toks.empty() && job->stream && client_alive) {
+                t_last_sse = std::chrono::steady_clock::now();
             }
             if (is_done || !client_alive) break;
         }
 
-        if (failed && !sse_started) {
-            send_json_response(cli, 500, "Internal Server Error",
-                "{\"error\":{\"message\":\"" + json_escape(err_msg) + "\",\"type\":\"server_error\"}}", cors_hdrs);
-            nc_close_sock(cli);
+        if (failed) {
+            if (client_alive) {
+                if (!sse_hdr_sent) {
+                    if (fail_http_status == 400) {
+                        send_json_response(cli, 400, "Bad Request",
+                            "{\"error\":{\"message\":\"" + json_escape(err_msg) + "\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
+                    } else {
+                        send_json_response(cli, 500, "Internal Server Error",
+                            "{\"error\":{\"message\":\"" + json_escape(err_msg) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                    }
+                } else {
+                    std::string ev = "data: {\"error\":{\"message\":\"" + json_escape(err_msg) +
+                                     "\",\"type\":\"server_error\"}}\n\ndata: [DONE]\n\n";
+                    send_str(cli, ev);
+                }
+            }
             return;
         }
 
@@ -1577,11 +2197,27 @@ inline int run_openai_http_server_batched(NcEngine& eng,
             finish_reason = "tool_calls";
         }
 
+        // B5: take a single locked snapshot of scheduler-written stats to avoid data races on cancel/stop-seq.
+        int snap_slot = -1;
+        int cache_n = 0;
+        int pp_n = 0;
+        double pp_ms = 0.0;
+        double tg_ms = 0.0;
+        double hit_pct = 0.0;
+        double mtp_pct = 0.0;
+        NcKvResidentStats kv_res_snap;
+        {
+            std::lock_guard<std::mutex> jlk(job->mu);
+            snap_slot = job->slot;
+            cache_n = job->cache_n;
+            pp_n = job->delta_n;
+            pp_ms = job->pp_ms;
+            tg_ms = job->tg_ms;
+            hit_pct = job->hit_pct;
+            mtp_pct = job->mtp_pct;
+            kv_res_snap = job->kv_res_stats;
+        }
         const int pp_total_n = (int)job->prompt_ids.size();
-        const int cache_n = job->cache_n;
-        const int pp_n = job->delta_n;
-        const double pp_ms = job->pp_ms;
-        const double tg_ms = job->tg_ms;
         const int pred_n = std::max(0, gen_cnt - 1);
         const double pp_tps = (double)pp_n / std::max(pp_ms / 1000.0, 1e-9);
         const double tg_tps = (double)pred_n / std::max(tg_ms / 1000.0, 1e-9);
@@ -1597,16 +2233,16 @@ inline int run_openai_http_server_batched(NcEngine& eng,
              << ",\"predicted_n\":" << pred_n
              << ",\"predicted_ms\":" << tg_ms
              << ",\"predicted_per_second\":" << tg_tps
-             << ",\"vram_hit_pct\":" << job->hit_pct
-             << ",\"mtp_accept_pct\":" << job->mtp_pct;
-        if (job->kv_res_stats.active) {
-            tail << ",\"kv_resident_selected\":" << job->kv_res_stats.rows_selected
-                 << ",\"kv_resident_hits\":" << job->kv_res_stats.hits
-                 << ",\"kv_resident_misses\":" << job->kv_res_stats.misses
-                 << ",\"kv_resident_bytes_copied\":" << job->kv_res_stats.bytes_copied
-                 << ",\"kv_resident_pinned_bytes\":" << job->kv_res_stats.pinned_bytes
-                 << ",\"kv_resident_total_pinned_bytes\":" << job->kv_res_stats.total_pinned_bytes
-                 << ",\"kv_resident_total_reserved_bytes\":" << job->kv_res_stats.total_reserved_bytes;
+             << ",\"vram_hit_pct\":" << hit_pct
+             << ",\"mtp_accept_pct\":" << mtp_pct;
+        if (kv_res_snap.active) {
+            tail << ",\"kv_resident_selected\":" << kv_res_snap.rows_selected
+                 << ",\"kv_resident_hits\":" << kv_res_snap.hits
+                 << ",\"kv_resident_misses\":" << kv_res_snap.misses
+                 << ",\"kv_resident_bytes_copied\":" << kv_res_snap.bytes_copied
+                 << ",\"kv_resident_pinned_bytes\":" << kv_res_snap.pinned_bytes
+                 << ",\"kv_resident_total_pinned_bytes\":" << kv_res_snap.total_pinned_bytes
+                 << ",\"kv_resident_total_reserved_bytes\":" << kv_res_snap.total_reserved_bytes;
         }
         tail << "}";
 
@@ -1642,23 +2278,22 @@ inline int run_openai_http_server_batched(NcEngine& eng,
             send_json_response(cli, 200, "OK", body.str(), cors_hdrs);
         }
 
-        if (job->kv_res_stats.active) {
-            const double kv_hp = job->kv_res_stats.rows_selected > 0
-                ? (100.0 * (double)job->kv_res_stats.hits / (double)job->kv_res_stats.rows_selected) : 0.0;
+        if (kv_res_snap.active) {
+            const double kv_hp = kv_res_snap.rows_selected > 0
+                ? (100.0 * (double)kv_res_snap.hits / (double)kv_res_snap.rows_selected) : 0.0;
             std::fprintf(stderr,
                 "[nc-http] #%llu slot=%d %s pp=%d (%.1f tok/s) tg=%d (%.2f tok/s) kv_res=%llu/%llu (%.1f%%, %.2f MiB) finish=%s\n",
-                (unsigned long long)job->req_id, job->slot, job->stream ? "SSE" : "JSON",
+                (unsigned long long)job->req_id, snap_slot, job->stream ? "SSE" : "JSON",
                 pp_n, pp_tps, gen_cnt, tg_tps,
-                (unsigned long long)job->kv_res_stats.hits, (unsigned long long)job->kv_res_stats.rows_selected,
-                kv_hp, (double)job->kv_res_stats.bytes_copied / (1024.0 * 1024.0), finish_reason);
+                (unsigned long long)kv_res_snap.hits, (unsigned long long)kv_res_snap.rows_selected,
+                kv_hp, (double)kv_res_snap.bytes_copied / (1024.0 * 1024.0), finish_reason);
         } else {
             std::fprintf(stderr,
                 "[nc-http] #%llu slot=%d %s pp=%d (%.1f tok/s) tg=%d (%.2f tok/s) finish=%s\n",
-                (unsigned long long)job->req_id, job->slot, job->stream ? "SSE" : "JSON",
+                (unsigned long long)job->req_id, snap_slot, job->stream ? "SSE" : "JSON",
                 pp_n, pp_tps, gen_cnt, tg_tps, finish_reason);
         }
         std::fflush(stderr);
-        nc_close_sock(cli);
     };
 
     for (;;) {
@@ -1670,12 +2305,32 @@ inline int run_openai_http_server_batched(NcEngine& eng,
 #endif
         nc_sock_t cli = ::accept(srv, reinterpret_cast<sockaddr*>(&cli_addr), &cli_len);
         if (cli == NC_INVALID_SOCK) continue;
+        {
+            std::lock_guard<std::mutex> lk(sched.active_threads_mu);
+            ++sched.active_client_threads;
+            sched.active_client_socks.insert(cli);
+        }
         std::thread(handle_client, cli).detach();
     }
 
-    sched.stop.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(sched.mu);
+        sched.stop.store(true, std::memory_order_release);
+    }
     sched.cv.notify_all();
+    // B1: shut down all still-registered client sockets under active_threads_mu so blocked recv/send_all
+    // unblocks immediately without ever touching a socket number that was already closed and reused.
+    {
+        std::lock_guard<std::mutex> lk(sched.active_threads_mu);
+        for (nc_sock_t cfd : sched.active_client_socks) {
+            nc_shutdown_sock(cfd);
+        }
+    }
     if (gpu_thread.joinable()) gpu_thread.join();
+    {
+        std::unique_lock<std::mutex> lk(sched.active_threads_mu);
+        sched.active_threads_cv.wait(lk, [&]() { return sched.active_client_threads == 0; });
+    }
     nc_close_sock(srv);
 #ifdef _WIN32
     WSACleanup();
@@ -1759,6 +2414,7 @@ inline int run_openai_http_server(NcEngine& eng,
     }
 
     uint64_t req_counter = 0;
+    NcImageCache img_cache;
 
     for (;;) {
         sockaddr_in cli_addr{};
@@ -1771,6 +2427,7 @@ inline int run_openai_http_server(NcEngine& eng,
         if (cli == NC_INVALID_SOCK) continue;
         int nodelay = 1;
         ::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+        nc_enable_tcp_keepalive(cli);
 #ifdef _WIN32
         DWORD rcv_to = 30000;
         ::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcv_to), sizeof(rcv_to));
@@ -1782,7 +2439,18 @@ inline int run_openai_http_server(NcEngine& eng,
 #endif
 
         HttpRequest req;
-        if (!read_http_request(cli, req)) {
+        const HttpReadStatus rd_st = read_http_request(cli, req);
+        if (rd_st != HttpReadStatus::Ok) {
+            std::string req_origin;
+            if (auto oit = req.headers.find("origin"); oit != req.headers.end()) req_origin = oit->second;
+            const std::string err_cors = build_cors_headers(bind_loopback, req_origin);
+            if (rd_st == HttpReadStatus::PayloadTooLarge) {
+                send_json_response(cli, 413, "Payload Too Large",
+                    "{\"error\":{\"message\":\"Request body exceeds 512 MiB limit\",\"type\":\"invalid_request_error\"}}", err_cors);
+            } else if (rd_st == HttpReadStatus::BadRequest) {
+                send_json_response(cli, 400, "Bad Request",
+                    "{\"error\":{\"message\":\"Malformed HTTP request\",\"type\":\"invalid_request_error\"}}", err_cors);
+            }
             nc_close_sock(cli);
             continue;
         }
@@ -1844,14 +2512,18 @@ inline int run_openai_http_server(NcEngine& eng,
         }
 
         JVal jreq;
-        JParser parser{req.body, 0};
-        if (!parser.parse_value(jreq) || jreq.type != JVal::Obj) {
-            send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
-            nc_close_sock(cli);
-            continue;
+        {
+            JParser parser{req.body, 0};
+            const bool parsed = parser.parse_value(jreq) && jreq.type == JVal::Obj;
+            std::string().swap(req.body);
+            if (!parsed) {
+                send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
+                nc_close_sock(cli);
+                continue;
+            }
         }
 
-        const JVal* jmsgs = jreq.get("messages");
+        JVal* jmsgs = jreq.get_mut("messages");
         if (!jmsgs || jmsgs->type != JVal::Arr || jmsgs->arr.empty()) {
             send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Missing messages array\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
             nc_close_sock(cli);
@@ -1870,29 +2542,7 @@ inline int run_openai_http_server(NcEngine& eng,
 
         std::vector<TekkenTokenizer::ChatMessage> msgs;
         std::vector<std::string> image_urls;
-        msgs.reserve(jmsgs->arr.size());
-        for (const auto& jm : jmsgs->arr) {
-            if (jm.type != JVal::Obj) continue;
-            TekkenTokenizer::ChatMessage m;
-            if (const auto* r = jm.get("role")) m.role = r->as_str("user");
-            if (const auto* c = jm.get("content")) m.content = extract_message_text(*c, &image_urls);
-            if (const auto* rc = jm.get("reasoning_content")) m.reasoning_content = rc->as_str();
-            if (const auto* tcs = jm.get("tool_calls"); tcs && tcs->type == JVal::Arr) {
-                for (const auto& jtc : tcs->arr) {
-                    if (jtc.type != JVal::Obj) continue;
-                    const JVal* jfn = jtc.get("function");
-                    const JVal* src = (jfn && jfn->type == JVal::Obj) ? jfn : &jtc;
-                    TekkenTokenizer::ToolCall tc;
-                    if (const auto* nm = src->get("name")) tc.name = nm->as_str();
-                    if (const auto* ar = src->get("arguments")) {
-                        tc.arguments = (ar->type == JVal::Str) ? ar->s : ar->dump();
-                    }
-                    if (tc.arguments.empty()) tc.arguments = "{}";
-                    if (!tc.name.empty()) m.tool_calls.push_back(std::move(tc));
-                }
-            }
-            msgs.push_back(std::move(m));
-        }
+        parse_openai_chat_messages(*jmsgs, msgs, image_urls);
 
         std::string tools_json;
         const JVal* jtc_choice = jreq.get("tool_choice");
@@ -1933,8 +2583,45 @@ inline int run_openai_http_server(NcEngine& eng,
                 }
             }
         }
+        jreq = JVal{};
 
-        std::vector<int> prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort, tools_json);
+        std::vector<NcImageMeta> image_metas;
+        if (!image_urls.empty()) {
+            int img_status = 200;
+            std::string img_err;
+            if (!prepare_request_images(eng, image_urls, cli, image_metas, img_status, img_err)) {
+                if (img_status == 400) {
+                    send_json_response(cli, 400, "Bad Request",
+                        "{\"error\":{\"message\":\"" + json_escape(img_err) + "\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
+                } else if (img_status == 500) {
+                    send_json_response(cli, 500, "Internal Server Error",
+                        "{\"error\":{\"message\":\"" + json_escape(img_err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                }
+                nc_close_sock(cli);
+                continue;
+            }
+        }
+
+        std::vector<int> raw_prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort, tools_json);
+        msgs.clear();
+        msgs.shrink_to_fit();
+        std::string().swap(tools_json);
+        std::vector<int> prompt_ids;
+        std::vector<NcImageSpan> image_spans;
+        if (!image_metas.empty()) {
+            std::string exp_err;
+            if (!nc_expand_image_placeholders(raw_prompt_ids, TekkenTokenizer::ID_IMG, TekkenTokenizer::ID_IMG_END,
+                                              image_metas, prompt_ids, image_spans, exp_err)) {
+                send_json_response(cli, 500, "Internal Server Error",
+                    "{\"error\":{\"message\":\"" + json_escape(exp_err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                nc_close_sock(cli);
+                continue;
+            }
+            image_metas.clear();
+            image_metas.shrink_to_fit();
+        } else {
+            prompt_ids = std::move(raw_prompt_ids);
+        }
         if ((int)prompt_ids.size() >= opts.max_ctx) {
             send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Prompt exceeds configured max_ctx\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
             nc_close_sock(cli);
@@ -1955,6 +2642,38 @@ inline int run_openai_http_server(NcEngine& eng,
             nc_close_sock(cli);
             continue;
         }
+        if (nc_has_unencoded_image_spans(image_spans, cache_n)) {
+            std::string enc_err;
+            bool enc_cancelled = false;
+            bool enc_bad_input = false;
+            const bool enc_ok = nc_encode_needed_image_spans(
+                image_spans,
+                cache_n,
+                img_cache,
+                [&](const uint8_t* raw, size_t raw_len, std::vector<uint16_t>& bf16,
+                    int& ntok, std::string& eerr, bool& bad_in) -> bool {
+                    return eng.encode_image_bytes(raw, raw_len, bf16, ntok, eerr, &bad_in);
+                },
+                [&]() -> bool { return nc_sock_peer_closed(cli); },
+                enc_err,
+                enc_cancelled,
+                enc_bad_input);
+            if (!enc_ok) {
+                if (!enc_cancelled) {
+                    if (enc_bad_input) {
+                        send_json_response(cli, 400, "Bad Request",
+                            "{\"error\":{\"message\":\"" + json_escape(enc_err) + "\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
+                    } else {
+                        send_json_response(cli, 500, "Internal Server Error",
+                            "{\"error\":{\"message\":\"" + json_escape(enc_err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                    }
+                }
+                nc_close_sock(cli);
+                continue;
+            }
+        } else {
+            nc_release_span_raw_bytes(image_spans);
+        }
         const int delta_n = (int)prompt_ids.size() - cache_n;
         eng.reset_stats();
         eng.reset_kv_resident_stats(0);
@@ -1963,58 +2682,45 @@ inline int run_openai_http_server(NcEngine& eng,
         int next_id = 0;
         auto t_pp0 = std::chrono::steady_clock::now();
 
-        // Save a prefix checkpoint at the deepest turn boundary ([/INST] or EOS) before the tail so
-        // follow-up turns and branched retries reuse the KV+GDP prefix even when Mistral v15 appends
-        // [THINK][/THINK] (reasoning_effort=none) or omits historical [THINK]...[/THINK] blocks.
+        // Save a prefix checkpoint at the deepest turn boundary ([/INST], [/TOOL_RESULTS], or EOS) before the tail
+        // so follow-up turns and branched retries reuse the KV+GDP prefix (including picture chats).
         const int split_pos = nc_prefix_split_pos(
             prompt_ids.data(), (int)prompt_ids.size(), cache_n,
-            TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END);
-        if (split_pos > cache_n && split_pos < (int)prompt_ids.size()) {
-            if (!eng.forward_tokens(prompt_ids.data() + cache_n, split_pos - cache_n, false, nullptr, nullptr, err)) {
-                send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
-                nc_close_sock(cli);
-                continue;
+            TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END,
+            TekkenTokenizer::ID_TOOL_RESULTS_END);
+        const auto slices = nc_build_prefill_slices(
+            (int)prompt_ids.size(), image_spans, cache_n, split_pos);
+        const int H = eng.config().dim;
+        bool pp_ok = true;
+        for (size_t si = 0; si < slices.size() && pp_ok; ++si) {
+            const auto& slc = slices[si];
+            const bool is_final = (si + 1 == slices.size());
+            if (slc.is_image) {
+                const bool want_logits = is_final && (temp > 0.0f);
+                pp_ok = eng.forward_embeddings_bf16(
+                    slc.img->emb_bf16.data() + (size_t)slc.img_off * (size_t)H,
+                    slc.len, want_logits, want_logits ? &logits : nullptr,
+                    is_final ? &next_id : nullptr, err,
+                    prompt_ids.data() + slc.start_pos);
+                if (pp_ok && want_logits) {
+                    next_id = sample_fn(logits, temp, top_p, min_p, top_k, rng);
+                }
+            } else if (is_final) {
+                pp_ok = eng.forward_and_sample(
+                    prompt_ids.data() + slc.start_pos, slc.len,
+                    temp, top_p, min_p, top_k, rng(), &next_id, err);
+            } else {
+                pp_ok = eng.forward_tokens(
+                    prompt_ids.data() + slc.start_pos, slc.len, false, nullptr, nullptr, err);
             }
-            eng.save_prefix_checkpoint();
-            if (!eng.forward_and_sample(prompt_ids.data() + split_pos, (int)prompt_ids.size() - split_pos,
-                                        temp, top_p, min_p, top_k, rng(), &next_id, err)) {
-                send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
-                nc_close_sock(cli);
-                continue;
+            if (pp_ok && slc.checkpoint_after && eng.cur_pos() >= 16) {
+                eng.save_prefix_checkpoint();
             }
-        } else {
-            if (!image_urls.empty() && eng.has_mmproj() && cache_n == 0) {
-                int inst_split = 1;
-                for (int i = (int)prompt_ids.size() - 1; i >= 0; --i) {
-                    if (prompt_ids[(size_t)i] == TekkenTokenizer::ID_INST) { inst_split = i + 1; break; }
-                }
-                bool img_ok = eng.forward_tokens(prompt_ids.data(), inst_split, false, nullptr, nullptr, err);
-                for (const auto& u : image_urls) {
-                    if (!img_ok) break;
-                    std::vector<uint16_t> img_bf16;
-                    int img_toks = 0;
-                    img_ok = eng.encode_image_url(u, img_bf16, img_toks, err) &&
-                             eng.forward_embeddings_bf16(img_bf16.data(), img_toks, false, nullptr, nullptr, err);
-                    if (img_ok) {
-                        const int img_end_id = 13; // [IMG_END]
-                        img_ok = eng.forward_tokens(&img_end_id, 1, false, nullptr, nullptr, err);
-                    }
-                }
-                if (img_ok) {
-                    img_ok = eng.forward_and_sample(prompt_ids.data() + inst_split, (int)prompt_ids.size() - inst_split,
-                                                    temp, top_p, min_p, top_k, rng(), &next_id, err);
-                }
-                if (!img_ok) {
-                    send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
-                    nc_close_sock(cli);
-                    continue;
-                }
-            } else if (!eng.forward_and_sample(prompt_ids.data() + cache_n, delta_n,
-                                               temp, top_p, min_p, top_k, rng(), &next_id, err)) {
-                send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
-                nc_close_sock(cli);
-                continue;
-            }
+        }
+        if (!pp_ok) {
+            send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+            nc_close_sock(cli);
+            continue;
         }
         auto t_pp1 = std::chrono::steady_clock::now();
         double pp_ms = std::chrono::duration<double, std::milli>(t_pp1 - t_pp0).count();

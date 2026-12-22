@@ -49,6 +49,12 @@ inline uint16_t rd_u16_avx2(const uint8_t* p) noexcept {
     return v;
 }
 
+inline uint32_t rd_u32_avx2(const uint8_t* p) noexcept {
+    uint32_t v;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+
 inline float e8m0_to_f32_avx2(uint8_t e) noexcept {
     if (e == 0) return 0.0f;
     uint32_t bits = static_cast<uint32_t>(e) << 23;
@@ -466,11 +472,16 @@ void nc_q8_0_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* con
 #endif
 }
 
-void nc_tq2_t_row_multi_tok_avx2_impl(const int16_t* table, const uint8_t* row,
-                                      const NcCpuActQ8_1* const* act_ptrs,
-                                      int cnt, int K, float* out_m) noexcept {
+namespace {
+
+template <int KB>
+void nc_tq_row_multi_tok_avx2_t(const int16_t* table, const uint8_t* row,
+                                const NcCpuActQ8_1* const* act_ptrs,
+                                int cnt, int K, float* out_m) noexcept {
     if (!table || !row || !act_ptrs || !out_m || cnt <= 0 || cnt > 8 || K <= 0 || (K & 127) != 0) return;
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    constexpr size_t BLK_BYTES = 2u + 4u * (size_t)KB;
+    constexpr int NB = 4 * KB;
     const int nb = K >> 7;
     auto ld_row = [&](uint32_t s) noexcept -> long long {
         long long w;
@@ -480,23 +491,37 @@ void nc_tq2_t_row_multi_tok_avx2_impl(const int16_t* table, const uint8_t* row,
     auto rows4 = [&](uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3) noexcept -> __m256i {
         return _mm256_set_epi64x(ld_row(s3), ld_row(s2), ld_row(s1), ld_row(s0));
     };
-    auto tq_st = [](const uint8_t* qs, int t) noexcept -> uint32_t {
-        return (((uint32_t)qs[(t + 31) & 31] << 8) | (uint32_t)qs[t]) & 0x7FFFu;
+    auto tq_st = [](const uint8_t* qs, uint64_t wrap, int t) noexcept -> uint32_t {
+        if constexpr (KB == 8) {
+            (void)wrap;
+            return (((uint32_t)qs[(t + 31) & 31] << 8) | (uint32_t)qs[t]) & 0x7FFFu;
+        } else {
+            const int off = (31 - t) * KB;
+            const int b = off >> 3;
+            const uint32_t v = (b + 4 <= NB)
+                ? (rd_u32_avx2(qs + b) >> (off & 7))
+                : (uint32_t)(wrap >> (off - 8 * (NB - 4)));
+            return v & 0x7FFFu;
+        }
     };
 
     __m128 acc[8];
     for (int m = 0; m < cnt; ++m) acc[m] = _mm_setzero_ps();
 
     for (int i = 0; i < nb; ++i) {
-        const uint8_t* blk = row + (size_t)i * 34u;
+        const uint8_t* blk = row + (size_t)i * BLK_BYTES;
         const uint8_t* qs = blk + 2;
+        uint64_t wrap = 0;
+        if constexpr (KB != 8) {
+            wrap = (uint64_t)rd_u32_avx2(qs + NB - 4) | ((uint64_t)rd_u32_avx2(qs) << 32);
+        }
         __m256i wv[8];
 #if defined(__GNUC__)
 #pragma GCC unroll 8
 #endif
         for (int g = 0; g < 8; ++g) {
-            wv[g] = rows4(tq_st(qs, 4 * g + 0), tq_st(qs, 4 * g + 1),
-                          tq_st(qs, 4 * g + 2), tq_st(qs, 4 * g + 3));
+            wv[g] = rows4(tq_st(qs, wrap, 4 * g + 0), tq_st(qs, wrap, 4 * g + 1),
+                          tq_st(qs, wrap, 4 * g + 2), tq_st(qs, wrap, 4 * g + 3));
         }
         const __m128 dx = _mm_set1_ps(fp16_u16_to_f32_avx2(rd_u16_avx2(blk)));
         for (int m = 0; m < cnt; ++m) {
@@ -528,8 +553,34 @@ void nc_tq2_t_row_multi_tok_avx2_impl(const int16_t* table, const uint8_t* row,
     }
 #else
     (void)table;
-    nc_tq2_t_row_multi_tok_scalar(row, act_ptrs, cnt, K, out_m);
+    nc_tq_row_multi_tok_scalar(KB, row, act_ptrs, cnt, K, out_m);
 #endif
+}
+
+}  // namespace
+
+void nc_tq_row_multi_tok_avx2_k6(const int16_t* table, const uint8_t* row,
+                                 const NcCpuActQ8_1* const* act_ptrs,
+                                 int cnt, int K, float* out_m) noexcept {
+    nc_tq_row_multi_tok_avx2_t<6>(table, row, act_ptrs, cnt, K, out_m);
+}
+
+void nc_tq_row_multi_tok_avx2_k7(const int16_t* table, const uint8_t* row,
+                                 const NcCpuActQ8_1* const* act_ptrs,
+                                 int cnt, int K, float* out_m) noexcept {
+    nc_tq_row_multi_tok_avx2_t<7>(table, row, act_ptrs, cnt, K, out_m);
+}
+
+void nc_tq_row_multi_tok_avx2_k8(const int16_t* table, const uint8_t* row,
+                                 const NcCpuActQ8_1* const* act_ptrs,
+                                 int cnt, int K, float* out_m) noexcept {
+    nc_tq_row_multi_tok_avx2_t<8>(table, row, act_ptrs, cnt, K, out_m);
+}
+
+void nc_tq2_t_row_multi_tok_avx2_impl(const int16_t* table, const uint8_t* row,
+                                      const NcCpuActQ8_1* const* act_ptrs,
+                                      int cnt, int K, float* out_m) noexcept {
+    nc_tq_row_multi_tok_avx2_t<8>(table, row, act_ptrs, cnt, K, out_m);
 }
 
 void nc_f32_to_bf16_avx2_impl(const float* src, uint16_t* dst, size_t n) noexcept {

@@ -104,6 +104,7 @@ set(_nc_core_srcs
   nc_kv_stream.cu
   ${_engine_root}/src/kernels/cuda/kv_kvarn.cu
   nc_engine.cu
+  nc_mmproj.cu
 )
 if(_nc_is_x86)
   # Isolate AVX2+FMA+F16C strictly to runtime-dispatched x86 TUs (never compile baseline TUs or sk_codecs.cpp unconditionally with AVX2)
@@ -128,7 +129,7 @@ target_include_directories(nemochonk_core PUBLIC
 )
 if(NEMOCHONK_HIP)
   set(_nc_hip_compat "${_engine_root}/include/strata/hip_compat")
-  set_source_files_properties(nc_kernels.cu nc_kquant_kernels.cu nc_tq_kernels.cu nc_kvarn.cu nc_kv_stream.cu ${_engine_root}/src/kernels/cuda/kv_kvarn.cu nc_engine.cu nc_main.cpp nc_unit_test.cpp PROPERTIES LANGUAGE HIP)
+  set_source_files_properties(nc_kernels.cu nc_kquant_kernels.cu nc_tq_kernels.cu nc_kvarn.cu nc_kv_stream.cu ${_engine_root}/src/kernels/cuda/kv_kvarn.cu nc_engine.cu nc_mmproj.cu nc_main.cpp nc_unit_test.cpp PROPERTIES LANGUAGE HIP)
   target_include_directories(nemochonk_core BEFORE PUBLIC "${_nc_hip_compat}")
   target_compile_definitions(nemochonk_core PUBLIC STRATA_USE_HIP=1)
   # The shim renames the CUDA runtime to HIP; force-include it into every host and device source, as the main engine does.
@@ -214,9 +215,14 @@ endif()
 if(MSVC)
   set_target_properties(nc_batch_test PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
 endif()
+add_executable(nc_seats_test nc_seats_test.cpp)
+target_include_directories(nc_seats_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(nc_seats_test PRIVATE cxx_std_20)
+target_link_libraries(nc_seats_test PRIVATE Threads::Threads)
 if(_nc_standalone OR STRATA_BUILD_TESTS)
   add_test(NAME nc_unit_test COMMAND nc_unit_test)
   add_test(NAME nc_batch_test COMMAND nc_batch_test)
+  add_test(NAME nc_seats_test COMMAND nc_seats_test)
 endif()
 
 # ---- ncx: .strata v3.1 pack runtime (nc-cuda lane): PR kernels + codec-aware routed experts ----

@@ -7,6 +7,7 @@
 #include "nc_kernels.cuh"
 #include "nc_safetensors.hpp"
 #include "nc_sampling.hpp"
+#include "nc_slot_router.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -15,6 +16,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <random>
 #include <string>
@@ -45,15 +47,39 @@ struct NcEngineOpts {
     bool mtp_adaptive = true;           // --mtp-adaptive 0|1: dynamically adapt draft depth to acceptance EMA
     bool mtp_sample = true;             // also draft for temperature > 0 (exact speculative sampling, step_mtp_sample)
     std::string mtp_draft_vocab_path;   // --mtp-draft-vocab FILE: optional int32 LE shortlist for MTP draft head
+    float mtp_draft_p_min = 0.0f;       // --mtp-draft-p-min P: stop drafting when draft softmax prob < P (0 = off)
+    int mtp_draft_n_min = 0;            // --mtp-draft-n-min N: minimum draft tokens kept before p-min cutoff applies
+    float mtp_draft_temp = 0.0f;        // --mtp-draft-temp T: opt-in draft sampling temperature (0 = argmax drafts)
+    int mtp_draft_top_k = 0;            // --mtp-draft-top-k K: opt-in draft sampling top-k (0 = off)
+    float mtp_draft_top_p = 1.0f;       // --mtp-draft-top-p P: opt-in draft sampling top-p (1.0 = off)
+    float mtp_draft_min_p = 0.0f;       // --mtp-draft-min-p P: opt-in draft sampling min-p (0 = off)
+
+    bool mtp_draft_sampling_enabled() const {
+        return mtp_draft_temp > 0.0f || mtp_draft_top_k > 0 ||
+               (mtp_draft_top_p > 0.0f && mtp_draft_top_p < 1.0f) ||
+               (mtp_draft_min_p > 0.0f && mtp_draft_min_p < 1.0f);
+    }
+    NcSamplingParams mtp_draft_sampling_params() const {
+        NcSamplingParams dsp;
+        dsp.temp = (mtp_draft_temp > 0.0f) ? mtp_draft_temp : 1.0f;
+        dsp.top_p = mtp_draft_top_p;
+        dsp.min_p = mtp_draft_min_p;
+        dsp.top_k = mtp_draft_top_k;
+        return dsp;
+    }
     int lookup_min_match = 0;           // --lookup N: suffix-lookup min match (0 = off, 3 = recommended)
     int lookup_max_t = 5;               // --lookup-max-t N: max suffix-lookup draft tokens (1..5)
     bool elastic = false;               // --elastic: CUDA VMM dynamic KV <-> experts borrowing
+    bool pipeline = false;              // --pipeline 0|1: two-stage 2-GPU decode pipeline (default 0)
     int kv_init_tokens = 4096;          // --kv-init: initial mapped KV tokens when elastic=true
     int kv_resident = 0;                // --kv-resident N: VRAM resident rows per DSA layer per slot (0 = off)
     bool kv_resident_lazy = true;       // --kv-resident-lazy 0|1: reserve VA at load, pin host chunks per slot on demand (Linux)
     int kv_resident_chunk = 4096;       // --kv-resident-chunk N: rows per lazily pinned host chunk (page-aligned)
     bool kv_resident_stats = false;     // --kv-resident-stats: print per-layer/slot resident KV stats to stderr
     NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0 | kvarn5 | kvarn65 | kvarn56)
+    NcIdxKvType idx_kv_type = NcIdxKvType::BF16; // --kv-idx: DSA indexer K cache format (bf16 | q8)
+    std::vector<NcKvType> kv_type_layers;        // --kv-layers CSV: optional per-DSA-layer K/V override (MTP last)
+    std::vector<NcIdxKvType> idx_kv_type_layers; // --kv-idx-layers CSV: optional per-DSA-layer indexer K override (MTP last)
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     bool quiet = false;
@@ -64,6 +90,7 @@ struct NcStats {
     uint64_t vram_expert_hits = 0;
     uint64_t peer_expert_hits = 0;
     uint64_t cpu_expert_misses = 0;
+    uint64_t pcie_cold_experts = 0;  // part of the misses: experts uploaded from RAM and computed on the GPU
     uint64_t lru_promotions = 0;
     uint64_t mtp_drafted = 0;
     uint64_t mtp_accepted = 0;
@@ -75,7 +102,7 @@ struct NcStats {
     uint64_t elastic_returns = 0;
 
     void reset() {
-        total_expert_lookups = vram_expert_hits = peer_expert_hits = cpu_expert_misses = lru_promotions = 0;
+        total_expert_lookups = vram_expert_hits = peer_expert_hits = cpu_expert_misses = pcie_cold_experts = lru_promotions = 0;
         mtp_drafted = mtp_accepted = mtp_steps = 0;
         lookup_drafted = lookup_accepted = lookup_steps = 0;
         elastic_borrows = elastic_returns = 0;
@@ -91,6 +118,9 @@ struct NcKvResidentLayerStats {
     uint64_t bytes_copied = 0;
     uint64_t calls = 0;
     uint32_t overflow_count = 0;
+    uint64_t prefill_scratch_rows = 0;
+    uint64_t prefill_scratch_bytes = 0;
+    uint64_t prefill_scratch_calls = 0;
 };
 
 struct NcKvResidentStats {
@@ -105,6 +135,9 @@ struct NcKvResidentStats {
     uint64_t bytes_copied = 0;
     uint64_t calls = 0;
     uint32_t overflow_count = 0;
+    uint64_t prefill_scratch_rows = 0;
+    uint64_t prefill_scratch_bytes = 0;
+    uint64_t prefill_scratch_calls = 0;
     uint64_t pinned_bytes = 0;          // currently pinned host bytes for this slot (all DSA + MTP layers)
     uint64_t reserved_bytes = 0;        // reserved host bytes for this slot (all DSA + MTP layers)
     uint64_t total_pinned_bytes = 0;    // currently pinned host bytes across all slots
@@ -122,11 +155,15 @@ inline void nc_print_kv_resident_stats(const NcKvResidentStats& ks, const char* 
     const double tot_pin_mib = (double)ks.total_pinned_bytes / (1024.0 * 1024.0);
     const double tot_res_mib = (double)ks.total_reserved_bytes / (1024.0 * 1024.0);
     std::fprintf(stderr,
-                 "%s kv-resident slot=%d pool=%d | total: selected=%llu hits=%llu (%.1f%%) misses=%llu copied=%.2f MiB (%llu B) calls=%llu | host pinned=%.2f/%.2f MiB (all=%.2f/%.2f MiB)\n",
+                 "%s kv-resident slot=%d pool=%d | total: selected=%llu hits=%llu (%.1f%%) misses=%llu copied=%.2f MiB (%llu B) calls=%llu | prefill-scratch: rows=%llu (%.2f MiB, calls=%llu) | host pinned=%.2f/%.2f MiB (all=%.2f/%.2f MiB)\n",
                  prefix, ks.slot, ks.resident_rows,
                  (unsigned long long)ks.rows_selected, (unsigned long long)ks.hits, hit_pct,
                  (unsigned long long)ks.misses, mib, (unsigned long long)ks.bytes_copied,
-                 (unsigned long long)ks.calls, pin_mib, res_mib, tot_pin_mib, tot_res_mib);
+                 (unsigned long long)ks.calls,
+                 (unsigned long long)ks.prefill_scratch_rows,
+                 (double)ks.prefill_scratch_bytes / (1024.0 * 1024.0),
+                 (unsigned long long)ks.prefill_scratch_calls,
+                 pin_mib, res_mib, tot_pin_mib, tot_res_mib);
     for (const auto& l : ks.layers) {
         const double l_pct = l.rows_selected > 0
             ? (100.0 * (double)l.hits / (double)l.rows_selected) : 0.0;
@@ -170,151 +207,19 @@ struct NcPlacementSummary {
     bool eprof_loaded = false;
     int max_slots = 1;
     double slot_kv_state_mib = 0.0;     // per-slot KV + indexer + GDP + MTP state footprint
+    double slot_idx_cache_mib = 0.0;    // per-slot indexer K cache VRAM footprint (all DSA + MTP layers)
+    double total_idx_cache_gib = 0.0;   // total indexer K cache VRAM footprint across all slots (GiB)
     int kv_resident_rows = 0;           // active VRAM resident rows per DSA layer (0 = off / fits in N)
     bool kv_resident_lazy = false;      // true when lazy per-slot host pinning is active
     int kv_resident_chunk = 0;          // active lazy host chunk size in rows (0 when eager)
     double kv_host_ram_gib = 0.0;       // reserved (or eagerly pinned) host RAM GiB for --kv-resident (all slots)
     double kv_host_pinned_gib = 0.0;    // host RAM GiB pinned at load (0.0 when lazy, == kv_host_ram_gib when eager)
+    double kv_prefill_scratch_mib = 0.0; // total per-GPU VRAM prefill KV scratch MiB (0 if off or skipped)
+    int kv_prefill_scratch_rows = 0;     // min allocated prefill scratch rows across GPUs with DSA layers (0 if off/skipped)
 };
 
 
-// Tracks exact token IDs physically resident in trunk DSA KV caches and MTP KV cache so
-// prefix checkpoints are provably invalidated whenever physical KV slots are overwritten.
-struct NcPrefixKvTracker {
-    std::vector<int> kv_tokens;
-    std::vector<int> mtp_kv_tokens;
-
-    void clear() {
-        kv_tokens.clear();
-        mtp_kv_tokens.clear();
-    }
-
-    template <typename CheckpointVec>
-    void on_trunk_write(int write_pos, const int* token_ids, int T, CheckpointVec& checkpoints) {
-        if (T <= 0 || write_pos < 0) return;
-        const size_t w0 = (size_t)write_pos;
-        const size_t w1 = w0 + (size_t)T;
-        const size_t old_sz = kv_tokens.size();
-
-        bool diverged = false;
-        if (w0 > old_sz) {
-            kv_tokens.resize(w0, -1);
-            diverged = true;
-        }
-        const size_t overlap_end = std::min(w1, kv_tokens.size());
-        for (size_t i = w0; i < overlap_end; ++i) {
-            const int new_tok = token_ids ? token_ids[i - w0] : -1;
-            if (new_tok < 0 || kv_tokens[i] != new_tok) {
-                diverged = true;
-                break;
-            }
-        }
-
-        checkpoints.erase(
-            std::remove_if(checkpoints.begin(), checkpoints.end(), [&](const auto& c) {
-                if (c.pos <= write_pos) return false;
-                if (diverged) return true;
-                const size_t chk_end = std::min(w1, (size_t)c.pos);
-                for (size_t i = w0; i < chk_end; ++i) {
-                    const int new_tok = token_ids ? token_ids[i - w0] : -1;
-                    if (new_tok < 0 || i >= c.tokens.size() || c.tokens[i] != new_tok) return true;
-                }
-                return false;
-            }),
-            checkpoints.end());
-
-        if (diverged || kv_tokens.size() < w1) {
-            kv_tokens.resize(w1, -1);
-        }
-        for (int j = 0; j < T; ++j) {
-            kv_tokens[w0 + (size_t)j] = token_ids ? token_ids[j] : -1;
-        }
-    }
-
-    template <typename CheckpointVec>
-    void on_mtp_write(int mtp_write_pos, const int* tok_ids, int T, bool is_speculative_draft,
-                      CheckpointVec& checkpoints) {
-        if (T <= 0 || mtp_write_pos < 0) return;
-        const size_t w0 = (size_t)mtp_write_pos;
-        const size_t w1 = w0 + (size_t)T;
-        const size_t old_sz = mtp_kv_tokens.size();
-
-        auto encode_tag = [&](int raw_tok) -> int {
-            if (raw_tok < 0) return -1;
-            return is_speculative_draft ? -(raw_tok + 2) : raw_tok;
-        };
-
-        bool diverged = false;
-        if (w0 > old_sz) {
-            mtp_kv_tokens.resize(w0, -1);
-            diverged = true;
-        }
-        const size_t overlap_end = std::min(w1, mtp_kv_tokens.size());
-        for (size_t i = w0; i < overlap_end; ++i) {
-            const int tag = encode_tag(tok_ids ? tok_ids[i - w0] : -1);
-            if (tag == -1 || mtp_kv_tokens[i] != tag) {
-                diverged = true;
-                break;
-            }
-        }
-
-        checkpoints.erase(
-            std::remove_if(checkpoints.begin(), checkpoints.end(), [&](const auto& c) {
-                if (c.mtp_pos <= mtp_write_pos) return false;
-                if (diverged) return true;
-                const size_t chk_end = std::min(w1, (size_t)c.mtp_pos);
-                for (size_t i = w0; i < chk_end; ++i) {
-                    const int tag = encode_tag(tok_ids ? tok_ids[i - w0] : -1);
-                    if (tag == -1 || i >= c.mtp_tokens.size() || c.mtp_tokens[i] != tag) return true;
-                }
-                return false;
-            }),
-            checkpoints.end());
-
-        if (diverged || mtp_kv_tokens.size() < w1) {
-            mtp_kv_tokens.resize(w1, -1);
-        }
-        for (int j = 0; j < T; ++j) {
-            mtp_kv_tokens[w0 + (size_t)j] = encode_tag(tok_ids ? tok_ids[j] : -1);
-        }
-    }
-
-    template <typename Checkpoint>
-    bool checkpoint_valid(const Checkpoint& cp, bool mtp_loaded) const {
-        if (cp.pos <= 0 || (int)cp.tokens.size() != cp.pos) return false;
-        if ((int)kv_tokens.size() < cp.pos) return false;
-        for (int i = 0; i < cp.pos; ++i) {
-            if (cp.tokens[(size_t)i] < 0 || kv_tokens[(size_t)i] != cp.tokens[(size_t)i]) return false;
-        }
-        if (mtp_loaded) {
-            if (cp.mtp_pos < 0 || (int)cp.mtp_tokens.size() != cp.mtp_pos) return false;
-            if ((int)mtp_kv_tokens.size() < cp.mtp_pos) return false;
-            if (!std::equal(cp.mtp_tokens.begin(), cp.mtp_tokens.end(), mtp_kv_tokens.begin())) return false;
-        }
-        return true;
-    }
-
-    template <typename CheckpointVec>
-    int find_best_checkpoint_idx(const int* token_ids, int max_match, bool mtp_loaded,
-                                 const CheckpointVec& checkpoints) const {
-        int best_idx = -1;
-        int best_pos = 0;
-        for (size_t idx = 0; idx < checkpoints.size(); ++idx) {
-            const auto& cp = checkpoints[idx];
-            if (cp.pos <= best_pos || cp.pos > max_match) continue;
-            if (!checkpoint_valid(cp, mtp_loaded)) continue;
-            bool match = true;
-            for (int i = 0; i < cp.pos; ++i) {
-                if (cp.tokens[(size_t)i] != token_ids[i]) { match = false; break; }
-            }
-            if (match) {
-                best_idx = (int)idx;
-                best_pos = cp.pos;
-            }
-        }
-        return best_idx;
-    }
-};
+// NcPrefixKvTracker is defined in nc_slot_router.hpp (CUDA-free header).
 
 // Host <-> GPU link of one CUDA device: a pinned 64 MiB H2D copy (median of 3) and a 4 KiB D2H round trip (median
 // of 21, host clock, what a per-layer routing read pays). Used by --peer-auto (nc_main.cpp). Leaves `dev` current.
@@ -359,6 +264,9 @@ struct NcBatchItem {
     bool need_full_logits = false;        // if true, populate out_last_logits for the last token of this item
     std::vector<float>* out_last_logits = nullptr;
     int* out_greedy_id = nullptr;         // if non-null, GPU argmax token ID for the last token of this item
+    float sample_temp = 0.0f;             // >0 with sample_min_p in (0,1) enables GPU candidate filter in pipeline
+    float sample_min_p = 0.0f;
+    std::vector<std::pair<float, int>>* out_filtered_cands = nullptr; // populated on GPU-filter hit; empty -> use out_last_logits
 };
 
 // One slot's inputs/outputs for a batched MTP / prompt-lookup speculative step.
@@ -369,6 +277,8 @@ struct NcMtpBatchSlot {
     const NcSamplingParams* sp = nullptr; // nullptr = exact greedy verification; non-null = speculative sampling
     std::mt19937_64* rng = nullptr;       // required when sp != nullptr
     std::vector<int> out_tokens;          // accepted draft tokens + bonus/corrected token
+    int drafted = 0;                      // number of draft tokens kept for this slot in this step
+    int accepted = 0;                     // number of draft tokens accepted for this slot in this step
 };
 
 class NcEngine {
@@ -402,6 +312,13 @@ public:
                         int* out_greedy_id,
                         std::string& err);
 
+    // Teacher-forced prefill over token_ids[0..T-1] using the exact same chunking as forward_tokens,
+    // computing FP32 logits for positions [score_begin, score_end) and calling cb(pos, logits, vocab_size).
+    bool forward_tokens_scored(const int* token_ids, int T,
+                               int score_begin, int score_end,
+                               const std::function<bool(int pos, const float* logits, int vocab_size)>& cb,
+                               std::string& err);
+
     // GPU-side sampling path (eliminates 1 MiB/token D2H logits copy when temp > 0).
     bool forward_and_sample(const int* token_ids, int T,
                             float temp, float top_p, float min_p, int top_k,
@@ -409,13 +326,18 @@ public:
 
     // Process a batch of pre-projected BF16 embeddings (T * config().dim uint16_t elements, e.g. from
     // an external vision projector) without touching the token embedding table.
+    // Optional `token_ids` (length T, negative picture hash IDs <= -2) tags positions for KV prefix reuse.
     bool forward_embeddings_bf16(const uint16_t* emb_bf16, int T,
                                  bool need_full_logits,
                                  std::vector<float>* out_last_logits,
                                  int* out_greedy_id,
-                                 std::string& err);
+                                 std::string& err,
+                                 const int* token_ids = nullptr);
 
     bool has_mmproj() const;
+    bool probe_image_bytes(const uint8_t* raw, size_t raw_len, int& out_tokens, std::string& err) const;
+    bool encode_image_bytes(const uint8_t* raw, size_t raw_len, std::vector<uint16_t>& out_bf16,
+                            int& out_tokens, std::string& err, bool* out_bad_input = nullptr) const;
     bool encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
                            int& out_tokens, std::string& err) const;
     bool encode_image_url(const std::string& url, std::vector<uint16_t>& out_bf16,
@@ -457,7 +379,8 @@ public:
                                       bool need_full_logits,
                                       std::vector<float>* out_last_logits,
                                       int* out_greedy_id,
-                                      std::string& err);
+                                      std::string& err,
+                                      const int* token_ids = nullptr);
 
     // Run ONE forward pass over all active slots in `items` (dense weights, LM head, and shared routed
     // experts are read once per step; DSA attention, indexer top-k, and GDP recurrence run per slot).
@@ -465,6 +388,30 @@ public:
 
     // Batched speculative decode (MTP and/or per-slot SuffixDrafter) across active slots in one verify pass.
     bool step_mtp_batch(std::vector<NcMtpBatchSlot>& batch, std::string& err);
+
+    // ---- Two-stage 2-GPU decode pipeline (--pipeline 1) ----
+    // Active only when --pipeline 1 is set and all static requirements hold (2 GPU stages, no --elastic,
+    // no MTP/lookup drafting, no peer offload, all MoE experts in VRAM).
+    bool pipeline_active() const;
+    int pipeline_max_rows() const;
+    int pipeline_prefill_piece() const;
+    uint64_t pipeline_prefill_overlap_ticks() const;
+    void pipeline_note_fallback_once(const char* reason);
+    void pipeline_inject_stage_error_once(int stage);  // test hook: fail stage 0 or 1 after running blocks
+
+    // Stage 0 (GPU0, blocks 0..split-1 + handoff to GPU1) for 1-token plain decode items into handoff buffer `buf` (0 or 1).
+    // Validates, pins lazy host KV, stages embeddings on the caller thread, then launches Stage 0 on stage0 worker.
+    bool pipeline_launch_stage0(const std::vector<NcBatchItem>& items, int buf, std::string& err);
+
+    // Stage 1 (GPU1, blocks split..N-1 + readout + lm_head + async D2H) for `items` previously run through Stage 0 into `buf`.
+    // Launches Stage 1 on stage1 worker and returns immediately so caller can overlap CPU sampling of the prior group.
+    bool pipeline_launch_stage1(const std::vector<NcBatchItem>& items, int buf, std::string& err);
+
+    // Waits for any launched Stage 0 and/or Stage 1 workers, merges stats, and advances sl.cur_pos for a succeeded Stage 1.
+    void pipeline_wait_stages(bool& s0_ok, std::string& s0_err, bool& s1_ok, std::string& s1_err);
+
+    // Waits for the async D2H of Stage 1 buffer `buf` and populates `items` outputs (out_last_logits / out_greedy_id).
+    bool pipeline_collect_logits(const std::vector<NcBatchItem>& items, int buf, std::string& err);
 
     const NcConfig& config() const { return cfg_; }
     const NcPlacementSummary& placement() const { return placement_; }
@@ -477,9 +424,12 @@ public:
     uint64_t debug_kv_pinned_bytes(int slot) const;
     int debug_slot_mtp_pos(int slot) const;  // -1 for a bad slot
     void debug_set_kv_register_fail_pos(int slot, int fail_pos, int fail_layer = -1);
+    bool debug_quantize_output_head_q8_0(std::string& err);
+    bool debug_quantize_all_q8_0(std::string& err);
     int cur_pos() const { return cur_pos_; }
     int max_ctx() const { return opts_.max_ctx; }
     int max_chunk() const { return opts_.max_chunk; }
+    const NcEngineOpts& options() const { return opts_; }
 
 private:
     bool step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
@@ -488,10 +438,30 @@ private:
                             bool need_full_logits,
                             std::vector<float>* out_last_logits,
                             int* out_greedy_id,
-                            std::string& err);
+                            std::string& err,
+                            int score_begin = 0,
+                            int score_end = 0,
+                            const std::function<bool(int pos, const float* logits, int vocab_size)>& logits_cb = {},
+                            float sample_temp = 0.0f,
+                            float sample_min_p = 0.0f,
+                            std::vector<std::pair<float, int>>* out_filtered_cands = nullptr);
     bool forward_batch_impl(const std::vector<NcBatchItem>& items,
                             bool suppress_mtp_catchup,
                             std::string& err);
+    bool forward_input_pipelined(int slot, const int* token_ids, const uint16_t* emb_bf16, int T,
+                                 bool need_full_logits,
+                                 std::vector<float>* out_last_logits,
+                                 int* out_greedy_id,
+                                 std::string& err,
+                                 float sample_temp = 0.0f,
+                                 float sample_min_p = 0.0f,
+                                 std::vector<std::pair<float, int>>* out_filtered_cands = nullptr);
+    bool run_stage_blocks(int gi, float* d_streams_buf,
+                          const std::vector<int>& slot_ids,
+                          const std::vector<int>& row_offs,
+                          const std::vector<int>& row_cnts,
+                          int T_total, NcStats& stage_stats, std::string& err,
+                          const std::vector<int>* pos_override = nullptr);
 
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -507,11 +477,14 @@ private:
 // Find the deepest turn boundary (EOS or [/INST]) strictly between `reused` and `prompt_len - 1`
 // so multi-turn chats reuse the KV+GDP prefix when trailing tokens follow [/INST] (e.g. [THINK][/THINK]
 // for reasoning_effort=none) or when history omits previous [THINK]...[/THINK] blocks.
-inline int nc_prefix_split_pos(const int* ids, int prompt_len, int reused, int id_eos, int id_inst_end) {
+inline int nc_prefix_split_pos(const int* ids, int prompt_len, int reused, int id_eos, int id_inst_end,
+                               int id_tool_results_end = -1) {
     if (!ids || prompt_len < 3) return 0;
     for (int i = prompt_len - 2; i > reused; --i) {
         const int tok = ids[i];
-        if (tok == id_inst_end || tok == id_eos) return i + 1;
+        if (tok == id_inst_end || tok == id_eos || (id_tool_results_end >= 0 && tok == id_tool_results_end)) {
+            return i + 1;
+        }
     }
     return 0;
 }

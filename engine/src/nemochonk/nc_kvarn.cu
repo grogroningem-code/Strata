@@ -3,8 +3,11 @@
 // Targets sm_75 (RTX 2080 Ti: <= 48 KiB static smem, no BF16 tensor cores, no cp.async), sm_89+, and STRATA_USE_HIP.
 #include "nc_kvarn.cuh"
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <float.h>
 
@@ -64,6 +67,28 @@ __device__ __forceinline__ float kv_warp_reduce_sum(float v) {
         v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
     }
     return v;
+}
+
+__device__ __forceinline__ float kv_warp_reduce_max(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+    }
+    return v;
+}
+
+__device__ __forceinline__ void kv_mma_m16n8k8_f32_f16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t b0) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && !defined(STRATA_USE_HIP)
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+        : "r"(a0), "r"(a1), "r"(b0), "f"(d0), "f"(d1), "f"(d2), "f"(d3));
+#else
+    (void)d0; (void)d1; (void)d2; (void)d3; (void)a0; (void)a1; (void)b0;
+#endif
 }
 
 // Orthonormal 256-point Walsh-Hadamard transform (H_256 / 16) across 32 lanes x 8 contiguous dims/lane.
@@ -169,7 +194,8 @@ k_mqa_attn_kvarn_mqa16(const __nv_bfloat16* __restrict__ q,
                        float* __restrict__ partial_out,
                        float* __restrict__ partial_ml,
                        int pos_start, int n_heads, int n_splits,
-                       const int32_t* __restrict__ page_table) {
+                       const int32_t* __restrict__ page_table,
+                       float* __restrict__ direct_out_f32 = nullptr) {
     const int n_hg = (n_heads + 15) >> 4;  // 1 for Nano-95B (16h), 2 for Flash-422B (32h)
     const int t    = (int)blockIdx.x / n_hg;
     const int hg   = (int)blockIdx.x % n_hg;
@@ -273,6 +299,11 @@ k_mqa_attn_kvarn_mqa16(const __nv_bfloat16* __restrict__ q,
         #pragma unroll
         for (int j = 0; j < 8; ++j) acc[j] *= inv_l;
         d_warp_fwht256_8(acc, lane);
+        if (direct_out_f32 != nullptr) {
+            float4* o4 = reinterpret_cast<float4*>(direct_out_f32 + (int64_t)th * 256 + lane * 8);
+            o4[0] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+            o4[1] = make_float4(acc[4], acc[5], acc[6], acc[7]);
+        }
         uint4 ob;
         ob.x = kv_f32x2_to_bf162_bits(acc[0], acc[1]);
         ob.y = kv_f32x2_to_bf162_bits(acc[2], acc[3]);
@@ -290,6 +321,332 @@ k_mqa_attn_kvarn_mqa16(const __nv_bfloat16* __restrict__ q,
         }
     }
 }
+
+#if !defined(STRATA_USE_HIP)
+// FP16 Tensor-Core MQA FlashAttention for KVarN prefill (T > 16, n_splits == 1, sm_75+).
+// 8 warps (256 threads), 16 Q heads x 32 KV rows per tile, head_dim = 256.
+// Uses mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 with FP32 accumulation, per-head Q max-abs scaling,
+// and tile-local online softmax (p_local = exp(s - tile_max) scaled by 256 into FP16 normal range).
+// Static shared memory: 31,428 B (30.7 KiB -> 2 blocks/SM = 16 warps/SM on sm_75 with 64 KiB carveout).
+// Extra VRAM: 0 bytes.
+__global__ void __launch_bounds__(256, 2)
+k_mqa_attn_kvarn_mqa16_tc(const __nv_bfloat16* __restrict__ q,
+                          const strata::kernels::KvarnAttnPool* __restrict__ kp_desc,
+                          const int32_t* __restrict__ sparse_idx,
+                          int topk,
+                          __nv_bfloat16* __restrict__ direct_out,
+                          float* __restrict__ direct_out_f32,
+                          int pos_start, int n_heads,
+                          const int32_t* __restrict__ page_table) {
+    const int n_hg   = (n_heads + 15) >> 4;
+    const int t      = (int)blockIdx.x / n_hg;
+    const int hg     = (int)blockIdx.x % n_hg;
+    const int h_base = hg * 16;
+    const int tid    = (int)threadIdx.x;  // 0..255
+    const int wid    = tid >> 5;          // 0..7
+    const int lane   = tid & 31;          // 0..31
+    const int g      = lane >> 2;         // 0..7  (m16n8k8 groupID)
+    const int tg     = lane & 3;          // 0..3  (m16n8k8 threadID_in_group)
+    const int r0     = g;
+    const int r1     = g + 8;
+    const int c0     = tg * 2;
+    const int c1     = c0 + 1;
+
+    const int kv_len = sparse_idx ? topk : (pos_start + t + 1);
+    const strata::kernels::KvarnAttnPool kp = *kp_desc;
+    const int32_t* sp_row = sparse_idx ? (sparse_idx + (int64_t)t * topk) : nullptr;
+
+    union SMemKvOut {
+        uint16_t kv[32][264];   // 16,896 B (stride 264 halves: 16B aligned, 0 bank conflicts)
+        float    out[16][256];  // 16,384 B (reused in epilogue for inverse FWHT-256)
+    };
+    alignas(16) __shared__ SMemKvOut s_buf;
+    alignas(16) __shared__ uint16_t s_q[16][264];     // 8,448 B
+    __shared__ float    s_scores[2][16][32];          // 4,096 B (split-K=2 partial QK^T sums)
+    alignas(16) __shared__ uint16_t s_p[16][40];      // 1,280 B (stride 40 halves: 0 bank conflicts)
+    __shared__ float    s_qscale[16];
+    __shared__ float    s_alpha[16];
+    __shared__ float    s_beta[16];
+    __shared__ float    s_m[16];
+    __shared__ float    s_l[16];
+    __shared__ int32_t  s_pos[32];
+    __shared__ int32_t  s_phys[32];
+    __shared__ int32_t  s_stg[32];
+    __shared__ int32_t  s_tile_any_valid;
+
+    // 1. Load Q [16, 256], apply 1/sqrt(256) + FWHT-256, max-abs normalize per head into FP16 s_q.
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int h_loc = wid * 2 + i;
+        const int h = h_base + h_loc;
+        if (h < n_heads) {
+            const float scale = 1.0f / 16.0f;
+            const int64_t th = (int64_t)t * n_heads + h;
+            const uint4 qb = __ldg(reinterpret_cast<const uint4*>(q + th * 256) + lane);
+            const float2 q01 = kv_bf162_to_f32x2(qb.x);
+            const float2 q23 = kv_bf162_to_f32x2(qb.y);
+            const float2 q45 = kv_bf162_to_f32x2(qb.z);
+            const float2 q67 = kv_bf162_to_f32x2(qb.w);
+            float qv[8] = {
+                q01.x * scale, q01.y * scale, q23.x * scale, q23.y * scale,
+                q45.x * scale, q45.y * scale, q67.x * scale, q67.y * scale
+            };
+            d_warp_fwht256_8(qv, lane);
+
+            bool has_nan = false;
+            float amax = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                has_nan = has_nan || (qv[j] != qv[j]);
+                amax = fmaxf(amax, fabsf(qv[j]));
+            }
+            const bool head_nan = (__ballot_sync(0xFFFFFFFFu, has_nan) != 0u);
+            amax = kv_warp_reduce_max(amax);
+            const float qnan = __uint_as_float(0x7FC00000u);
+            const float q_sc = head_nan ? qnan : ((amax >= 1e-30f) ? amax : 0.0f);
+            const float inv_q = head_nan ? qnan : ((amax >= 1e-30f) ? (1.0f / amax) : 0.0f);
+
+            uint4 qh;
+            qh.x = strata::kernels::kv_kvarn_f32x2_to_h2_bits(qv[0] * inv_q, qv[1] * inv_q);
+            qh.y = strata::kernels::kv_kvarn_f32x2_to_h2_bits(qv[2] * inv_q, qv[3] * inv_q);
+            qh.z = strata::kernels::kv_kvarn_f32x2_to_h2_bits(qv[4] * inv_q, qv[5] * inv_q);
+            qh.w = strata::kernels::kv_kvarn_f32x2_to_h2_bits(qv[6] * inv_q, qv[7] * inv_q);
+            reinterpret_cast<uint4*>(s_q[h_loc])[lane] = qh;
+            if (lane == 0) {
+                s_qscale[h_loc] = q_sc;
+                s_m[h_loc] = -FLT_MAX;
+                s_l[h_loc] = 0.0f;
+            }
+        } else {
+            reinterpret_cast<uint4*>(s_q[h_loc])[lane] = make_uint4(0u, 0u, 0u, 0u);
+            if (lane == 0) {
+                s_qscale[h_loc] = 0.0f;
+                s_m[h_loc] = -FLT_MAX;
+                s_l[h_loc] = 0.0f;
+            }
+        }
+    }
+
+    // Running FP32 output accumulators: each warp owns 4 N=8 tiles (32 dims) across all 16 Q heads.
+    float acc[4][4];
+    #pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+        acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;
+    }
+    __syncthreads();
+
+    const int wid_n   = wid & 3;       // 0..3 -> KV rows [wid_n*8 .. wid_n*8+7] in QK^T
+    const int wid_k   = wid >> 2;      // 0..1 -> K-dim half [0..127] or [128..255] in QK^T
+    const int n_base  = wid_n * 8;
+    const int k_start = wid_k * 128;
+    const int d_warp  = wid * 32;      // output D columns [d_warp .. d_warp+31] in PV
+
+    for (int base = 0; base < kv_len; base += 32) {
+        const int cnt = min(32, kv_len - base);
+
+        // 2a. Resolve row indices, page_table, and exact-stage slot once per KV row (warp 0).
+        if (tid < 32) {
+            const int pos = (tid < cnt) ? (sp_row ? __ldg(sp_row + base + tid) : (base + tid)) : -1;
+            int phys = -1;
+            int stg  = -1;
+            if (pos >= 0) {
+                phys = page_table ? __ldg(page_table + pos) : pos;
+                int slot = -1;
+                if (strata::kernels::kv_kvarn_is_exact(kp.kvarn_meta, pos >> 7, slot)) {
+                    stg = slot;
+                }
+            }
+            s_pos[tid]  = pos;
+            s_phys[tid] = phys;
+            s_stg[tid]  = stg;
+            const unsigned valid_mask = __ballot_sync(0xFFFFFFFFu, pos >= 0);
+            if (tid == 0) s_tile_any_valid = (valid_mask != 0u) ? 1 : 0;
+        }
+        __syncthreads();
+        if (s_tile_any_valid == 0) {
+            __syncthreads();
+            continue;
+        }
+
+        // 2b. Decode K for 32 rows directly into FP16 s_buf.kv[32][264] (4 rows/warp).
+        const int d0 = lane * 8;
+        #pragma unroll
+        for (int rr = 0; rr < 4; ++rr) {
+            const int r = wid * 4 + rr;
+            const int pos = s_pos[r];
+            const uint4 kh = (pos >= 0)
+                ? strata::kernels::kv_kvarn_decode8_h2(kp, false, 256, pos, s_phys[r], 0, d0, s_stg[r])
+                : make_uint4(0u, 0u, 0u, 0u);
+            reinterpret_cast<uint4*>(s_buf.kv[r])[lane] = kh;
+        }
+        __syncthreads();
+
+        // 2c. S = Q @ K^T [16, 32] via m16n8k8 (split-K=2 across 8 warps, 16 MMAs/warp).
+        float sc0 = 0.0f, sc1 = 0.0f, sc2 = 0.0f, sc3 = 0.0f;
+        #pragma unroll
+        for (int k = k_start; k < k_start + 128; k += 8) {
+            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(s_q[r0] + k + c0);
+            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(s_q[r1] + k + c0);
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(s_buf.kv[n_base + g] + k + c0);
+            kv_mma_m16n8k8_f32_f16(sc0, sc1, sc2, sc3, a0, a1, b0);
+        }
+        s_scores[wid_k][r0][n_base + c0] = sc0;
+        s_scores[wid_k][r0][n_base + c1] = sc1;
+        s_scores[wid_k][r1][n_base + c0] = sc2;
+        s_scores[wid_k][r1][n_base + c1] = sc3;
+        __syncthreads();
+
+        // 2d. Tile-wise online softmax (8 warps x 2 heads; 32 lanes = 32 KV rows).
+        // s_buf.kv is unused here, so V decode follows immediately without an extra barrier.
+        const bool valid_lane = (s_pos[lane] >= 0);
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int h_loc = wid * 2 + i;
+            const float qsc = s_qscale[h_loc];
+            const float score = valid_lane
+                ? ((s_scores[0][h_loc][lane] + s_scores[1][h_loc][lane]) * qsc)
+                : -FLT_MAX;
+            const bool tile_nan = (__ballot_sync(0xFFFFFFFFu, valid_lane && (score != score)) != 0u);
+            const float qnan    = __uint_as_float(0x7FC00000u);
+            const float tile_max = tile_nan ? qnan : kv_warp_reduce_max(score);
+            const float prev_m   = s_m[h_loc];
+            const float new_max  = (tile_nan || (prev_m != prev_m)) ? qnan : fmaxf(prev_m, tile_max);
+            const float alpha    = (prev_m == -FLT_MAX) ? 0.0f : __expf(prev_m - new_max);
+            const float p_loc    = valid_lane ? __expf(score - tile_max) : 0.0f;
+            const float tile_l   = kv_warp_reduce_sum(p_loc);
+            const float tile_sc  = __expf(tile_max - new_max);
+
+            // Scale p_local in [0, 1] by 256 so weights down to 2^-22 stay full-precision FP16 normals.
+            s_p[h_loc][lane] = __half_as_ushort(__float2half_rn(p_loc * 256.0f));
+            if (lane == 0) {
+                s_m[h_loc]     = new_max;
+                s_l[h_loc]     = fmaf(s_l[h_loc], alpha, tile_l * tile_sc);
+                s_alpha[h_loc] = alpha;
+                s_beta[h_loc]  = tile_sc * (1.0f / 256.0f);
+            }
+        }
+
+        // 2e. Decode V for 32 rows directly into FP16 s_buf.kv[32][264] (reusing K buffer).
+        #pragma unroll
+        for (int rr = 0; rr < 4; ++rr) {
+            const int r = wid * 4 + rr;
+            const int pos = s_pos[r];
+            const uint4 vh = (pos >= 0)
+                ? strata::kernels::kv_kvarn_decode8_h2(kp, true, 256, pos, s_phys[r], 0, d0, s_stg[r])
+                : make_uint4(0u, 0u, 0u, 0u);
+            reinterpret_cast<uint4*>(s_buf.kv[r])[lane] = vh;
+        }
+        __syncthreads();
+
+        // 2f. O = alpha * O + beta * (P_scaled @ V) [16, 256] via m16n8k8 (16 MMAs/warp).
+        const float a_r0 = s_alpha[r0], a_r1 = s_alpha[r1];
+        const float b_r0 = s_beta[r0],  b_r1 = s_beta[r1];
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int d_col = d_warp + nt * 8 + g;
+            float ot0 = 0.0f, ot1 = 0.0f, ot2 = 0.0f, ot3 = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 32; k += 8) {
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(s_p[r0] + k + c0);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(s_p[r1] + k + c0);
+                const uint16_t v_lo = s_buf.kv[k + c0][d_col];
+                const uint16_t v_hi = s_buf.kv[k + c1][d_col];
+                const uint32_t b0 = static_cast<uint32_t>(v_lo) | (static_cast<uint32_t>(v_hi) << 16);
+                kv_mma_m16n8k8_f32_f16(ot0, ot1, ot2, ot3, a0, a1, b0);
+            }
+            acc[nt][0] = fmaf(acc[nt][0], a_r0, ot0 * b_r0);
+            acc[nt][1] = fmaf(acc[nt][1], a_r0, ot1 * b_r0);
+            acc[nt][2] = fmaf(acc[nt][2], a_r1, ot2 * b_r1);
+            acc[nt][3] = fmaf(acc[nt][3], a_r1, ot3 * b_r1);
+        }
+        __syncthreads();
+    }
+
+    // 3. Normalize into s_buf.out[16][256], apply inverse FWHT-256, and store BF16 (+ optional FP32).
+    const float inv_l0 = (s_l[r0] != s_l[r0]) ? s_l[r0] : ((s_l[r0] > 0.0f) ? (1.0f / s_l[r0]) : 0.0f);
+    const float inv_l1 = (s_l[r1] != s_l[r1]) ? s_l[r1] : ((s_l[r1] > 0.0f) ? (1.0f / s_l[r1]) : 0.0f);
+    #pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+        const int dc = d_warp + nt * 8;
+        s_buf.out[r0][dc + c0] = acc[nt][0] * inv_l0;
+        s_buf.out[r0][dc + c1] = acc[nt][1] * inv_l0;
+        s_buf.out[r1][dc + c0] = acc[nt][2] * inv_l1;
+        s_buf.out[r1][dc + c1] = acc[nt][3] * inv_l1;
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int h_loc = wid * 2 + i;
+        const int h = h_base + h_loc;
+        if (h < n_heads) {
+            const float4* src4 = reinterpret_cast<const float4*>(s_buf.out[h_loc] + lane * 8);
+            const float4 v03 = src4[0];
+            const float4 v47 = src4[1];
+            float ov[8] = { v03.x, v03.y, v03.z, v03.w, v47.x, v47.y, v47.z, v47.w };
+            d_warp_fwht256_8(ov, lane);
+
+            const int64_t th = (int64_t)t * n_heads + h;
+            if (direct_out_f32 != nullptr) {
+                float4* o4 = reinterpret_cast<float4*>(direct_out_f32 + th * 256 + lane * 8);
+                o4[0] = make_float4(ov[0], ov[1], ov[2], ov[3]);
+                o4[1] = make_float4(ov[4], ov[5], ov[6], ov[7]);
+            }
+            uint4 ob;
+            ob.x = kv_f32x2_to_bf162_bits(ov[0], ov[1]);
+            ob.y = kv_f32x2_to_bf162_bits(ov[2], ov[3]);
+            ob.z = kv_f32x2_to_bf162_bits(ov[4], ov[5]);
+            ob.w = kv_f32x2_to_bf162_bits(ov[6], ov[7]);
+            reinterpret_cast<uint4*>(direct_out + th * 256)[lane] = ob;
+        }
+    }
+}
+
+bool nc_kvarn_tc_ready(cudaStream_t stream) {
+    // 0 = unchecked, 1 = unavailable (fallback to SIMT), 2 = ready.
+    static std::atomic<uint8_t>  s_tc_state[32];
+    static std::atomic<uint32_t> s_carveout_done{0u};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) return false;
+
+    uint8_t st = s_tc_state[dev].load(std::memory_order_relaxed);
+    if (st == 0u) {
+        bool ok = false;
+        if (nc_device_sm_version(dev) >= 75) {
+            cudaFuncAttributes attr{};
+            if (cudaFuncGetAttributes(&attr, k_mqa_attn_kvarn_mqa16_tc) == cudaSuccess) {
+                // Ensure both loaded binary and compiled PTX target >= sm_75 so the MMA body is present
+                // (catches compute_70 PTX JIT-compiled on an sm_75+ device).
+                const bool bin_ok = (attr.binaryVersion >= 75) || (attr.binaryVersion == 0);
+                const bool ptx_ok = (attr.ptxVersion >= 75) || (attr.ptxVersion == 0 && attr.binaryVersion >= 75);
+                ok = bin_ok && ptx_ok && (attr.binaryVersion >= 75 || attr.ptxVersion >= 75);
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
+        st = ok ? 2u : 1u;
+        s_tc_state[dev].store(st, std::memory_order_relaxed);
+    }
+    if (st != 2u) return false;
+
+    const uint32_t bit = 1u << (unsigned)dev;
+    if ((s_carveout_done.load(std::memory_order_relaxed) & bit) == 0u) {
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        const bool capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+                                cap_status != cudaStreamCaptureStatusNone);
+        if (!capturing) {
+            if (cudaFuncSetAttribute(k_mqa_attn_kvarn_mqa16_tc,
+                                     cudaFuncAttributePreferredSharedMemoryCarveout,
+                                     cudaSharedmemCarveoutMaxShared) == cudaSuccess) {
+                s_carveout_done.fetch_or(bit, std::memory_order_relaxed);
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
+    }
+    return true;
+}
+#endif
 
 // Split-K merge + inverse FWHT-256 + BF16 store (and optional fused Q8_1 activation store for T == 1).
 // Grid: T * n_heads; Block: 256 threads; Shared memory: 1 KiB.
@@ -410,6 +767,92 @@ void nc_kvarn_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
         st.k_bits, st.v_bits, s, (void*)stream, host);
 }
 
+void nc_kvarn_write_scratch_desc(const NcKvarnState& st,
+                                 strata::kernels::KvarnAttnPool* scratch_desc,
+                                 uint8_t* scratch_k, uint8_t* scratch_v, uint16_t* scratch_tok_meta,
+                                 cudaStream_t stream) {
+    if (!st.active() || scratch_desc == nullptr) return;
+    strata::kernels::KvarnAttnPool kp{};
+    kp.k_kvarn        = scratch_k;
+    kp.v_kvarn        = scratch_v;
+    kp.kvarn_tok_meta = scratch_tok_meta;
+    kp.kvarn_grp_meta = st.grp_meta;
+    kp.k_kvarn_stage  = st.k_stage;
+    kp.v_kvarn_stage  = st.v_stage;
+    kp.kvarn_meta     = st.meta;
+    kp.k_bits         = (uint8_t)st.k_bits;
+    kp.v_bits         = (uint8_t)st.v_bits;
+    kp.n_head_kv      = 1;
+    kp.page_size      = 1;
+    strata::kernels::kv_kvarn_write_desc(scratch_desc, kp, (void*)stream);
+}
+
+namespace {
+void nc_mqa_attention_kvarn_impl(const __nv_bfloat16* q,
+                                 const NcKvarnState& st,
+                                 const int32_t* sparse_idx, int topk,
+                                 __nv_bfloat16* out,
+                                 float* split_out_scratch, float* split_ml_scratch,
+                                 int pos_start, int T, int n_heads,
+                                 cudaStream_t stream,
+                                 uint8_t* out_act_q8,
+                                 bool use_host_direct,
+                                 const strata::kernels::KvarnAttnPool* desc_override,
+                                 float* out_f32,
+                                 bool allow_tc) {
+    if (T <= 0 || !st.active()) return;
+    const int max_kv = sparse_idx ? topk : (pos_start + T);
+    const int K_tot  = n_heads * st.head_dim;
+
+    int n_splits = 1;
+    if (T <= 8) n_splits = 32;  // row-invariant split count for T=1 decode and T=2..6 MTP verify
+    else if (T <= 16 && max_kv >= 512) n_splits = 4;
+    if (out_f32 != nullptr && n_splits > 1) {
+        std::fprintf(stderr, "[nc] FATAL: nc_mqa_attention_kvarn out_f32 is unsupported when n_splits > 1 (T=%d, n_splits=%d)\n",
+                     T, n_splits);
+        std::fflush(stderr);
+        std::abort();
+    }
+
+    const int n_hg = (n_heads + 15) >> 4;
+    const strata::kernels::KvarnAttnPool* active_desc =
+        desc_override ? desc_override
+                      : ((use_host_direct && st.host_desc != nullptr) ? st.host_desc : st.desc);
+    const int32_t* active_pt = (use_host_direct || desc_override != nullptr) ? nullptr : st.page_table;
+
+#if !defined(STRATA_USE_HIP)
+    // T <= 16 stays byte-identical on the legacy SIMT path.
+    if (allow_tc && T > 16 && n_splits == 1 && st.head_dim == 256 && nc_kvarn_tc_ready(stream)) {
+        k_mqa_attn_kvarn_mqa16_tc<<<(unsigned)(T * n_hg), 256, 0, stream>>>(
+            q, active_desc, sparse_idx, topk,
+            out, out_f32, pos_start, n_heads, active_pt);
+        if (out_act_q8 != nullptr) {
+            nc_require_act_q8(false, "nc_mqa_attention_kvarn", T, K_tot);
+        }
+        return;
+    }
+#else
+    (void)allow_tc;
+#endif
+
+    dim3 grid((unsigned)(T * n_hg), (unsigned)n_splits);
+    k_mqa_attn_kvarn_mqa16<<<grid, 512, 0, stream>>>(
+        q, active_desc, sparse_idx, topk,
+        out, split_out_scratch, split_ml_scratch,
+        pos_start, n_heads, n_splits, active_pt, out_f32);
+
+    if (n_splits > 1) {
+        const bool fuse_q8 = (out_act_q8 != nullptr && T == 1);
+        if (out_act_q8 != nullptr) nc_require_act_q8(fuse_q8, "nc_mqa_attention_kvarn", T, K_tot);
+        k_mqa_attn_kvarn_merge<<<(unsigned)(T * n_heads), 256, 0, stream>>>(
+            split_out_scratch, split_ml_scratch, out, n_splits,
+            fuse_q8 ? out_act_q8 : nullptr, K_tot, fuse_q8 ? nc_act_img_dsz(K_tot) : 0);
+    } else if (out_act_q8 != nullptr) {
+        nc_require_act_q8(false, "nc_mqa_attention_kvarn", T, K_tot);
+    }
+}
+}  // namespace
+
 void nc_mqa_attention_kvarn(const __nv_bfloat16* q,
                             const NcKvarnState& st,
                             const int32_t* sparse_idx, int topk,
@@ -418,31 +861,28 @@ void nc_mqa_attention_kvarn(const __nv_bfloat16* q,
                             int pos_start, int T, int n_heads,
                             cudaStream_t stream,
                             uint8_t* out_act_q8,
-                            bool use_host_direct) {
-    if (T <= 0 || !st.active()) return;
-    const int max_kv = sparse_idx ? topk : (pos_start + T);
-    const int K_tot  = n_heads * st.head_dim;
+                            bool use_host_direct,
+                            const strata::kernels::KvarnAttnPool* desc_override,
+                            float* out_f32) {
+    nc_mqa_attention_kvarn_impl(
+        q, st, sparse_idx, topk, out, split_out_scratch, split_ml_scratch,
+        pos_start, T, n_heads, stream, out_act_q8, use_host_direct, desc_override, out_f32, true);
+}
 
-    int n_splits = 1;
-    if (T <= 8) n_splits = 32;  // row-invariant split count for T=1 decode and T=2..6 MTP verify
-    else if (T <= 16 && max_kv >= 512) n_splits = 4;
-
-    const int n_hg = (n_heads + 15) >> 4;
-    dim3 grid((unsigned)(T * n_hg), (unsigned)n_splits);
-    const strata::kernels::KvarnAttnPool* active_desc =
-        (use_host_direct && st.host_desc != nullptr) ? st.host_desc : st.desc;
-    const int32_t* active_pt = use_host_direct ? nullptr : st.page_table;
-    k_mqa_attn_kvarn_mqa16<<<grid, 512, 0, stream>>>(
-        q, active_desc, sparse_idx, topk,
-        out, split_out_scratch, split_ml_scratch,
-        pos_start, n_heads, n_splits, active_pt);
-
-    if (n_splits > 1) {
-        const bool fuse_q8 = (out_act_q8 != nullptr && T == 1);
-        k_mqa_attn_kvarn_merge<<<(unsigned)(T * n_heads), 256, 0, stream>>>(
-            split_out_scratch, split_ml_scratch, out, n_splits,
-            fuse_q8 ? out_act_q8 : nullptr, K_tot, fuse_q8 ? nc_act_img_dsz(K_tot) : 0);
-    }
+void nc_mqa_attention_kvarn_ref(const __nv_bfloat16* q,
+                                const NcKvarnState& st,
+                                const int32_t* sparse_idx, int topk,
+                                __nv_bfloat16* out,
+                                float* split_out_scratch, float* split_ml_scratch,
+                                int pos_start, int T, int n_heads,
+                                cudaStream_t stream,
+                                uint8_t* out_act_q8,
+                                bool use_host_direct,
+                                const strata::kernels::KvarnAttnPool* desc_override,
+                                float* out_f32) {
+    nc_mqa_attention_kvarn_impl(
+        q, st, sparse_idx, topk, out, split_out_scratch, split_ml_scratch,
+        pos_start, T, n_heads, stream, out_act_q8, use_host_direct, desc_override, out_f32, false);
 }
 
 }  // namespace strata::nemochonk

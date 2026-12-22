@@ -51,8 +51,16 @@ void nc_kvarn_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
                      float* k_rot_scratch, float* v_rot_scratch,
                      int pos_start, int T, cudaStream_t stream);
 
+// Update a per-GPU device KvarnAttnPool descriptor to read sealed codes / tok_meta from flat VRAM
+// scratch pointers while reusing `st`'s VRAM grp_meta, sink/tail FP16 stage, and meta.
+void nc_kvarn_write_scratch_desc(const NcKvarnState& st,
+                                 strata::kernels::KvarnAttnPool* scratch_desc,
+                                 uint8_t* scratch_k, uint8_t* scratch_v, uint16_t* scratch_tok_meta,
+                                 cudaStream_t stream);
+
 // Sparse/full MQA attention (NoPE, n_kv=1, d=256) reading directly from KVarN sink/tail FP16 stage + sealed codes.
 // Rotates Q in registers (FWHT-256), attends in rotated space, and applies inverse FWHT-256 to output.
+// Optional `out_f32` writes pre-BF16 FP32 output and is supported only when n_splits == 1.
 void nc_mqa_attention_kvarn(const __nv_bfloat16* q,
                             const NcKvarnState& st,
                             const int32_t* sparse_idx, int topk,
@@ -61,6 +69,21 @@ void nc_mqa_attention_kvarn(const __nv_bfloat16* q,
                             int pos_start, int T, int n_heads,
                             cudaStream_t stream,
                             uint8_t* out_act_q8 = nullptr,
-                            bool use_host_direct = false);
+                            bool use_host_direct = false,
+                            const strata::kernels::KvarnAttnPool* desc_override = nullptr,
+                            float* out_f32 = nullptr);
+
+// Reference FP32 SIMT KVarN attention entrypoint (old kernel, used by tests).
+void nc_mqa_attention_kvarn_ref(const __nv_bfloat16* q,
+                                const NcKvarnState& st,
+                                const int32_t* sparse_idx, int topk,
+                                __nv_bfloat16* out,
+                                float* split_out_scratch, float* split_ml_scratch,
+                                int pos_start, int T, int n_heads,
+                                cudaStream_t stream,
+                                uint8_t* out_act_q8 = nullptr,
+                                bool use_host_direct = false,
+                                const strata::kernels::KvarnAttnPool* desc_override = nullptr,
+                                float* out_f32 = nullptr);
 
 }  // namespace strata::nemochonk

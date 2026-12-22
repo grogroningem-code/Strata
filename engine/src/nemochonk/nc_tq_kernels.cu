@@ -3,7 +3,9 @@
 #include "nc_tq_kernels.cuh"
 #include "nc_tq_device.cuh"
 
+#include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace strata::nemochonk {
@@ -14,7 +16,8 @@ namespace {
 // 4. Grouped (Prefill / Multi-token) TQ2_T MoE Kernels
 //    Decodes each TQ2_T weight block once across up to 8 tokens per expert group.
 // ============================================================================
-__global__ void __launch_bounds__(256, 2)
+template <int KB>
+__global__ void __launch_bounds__(256, 3)
 k_tq_moe_w1_grouped(const uint8_t* __restrict__ latent_img,
                     const GpuExpertGroup* __restrict__ groups,
                     const int32_t* __restrict__ group_tok_ids,
@@ -37,9 +40,10 @@ k_tq_moe_w1_grouped(const uint8_t* __restrict__ latent_img,
         __ldg(reinterpret_cast<const uint4*>(tq_lut_i8) + threadIdx.x);
     __syncthreads();
 
+    constexpr size_t BLK_BYTES = 2u + 4u * (size_t)KB;
     const int warp_id = threadIdx.x >> 5;  // 0..7
     const int lane    = threadIdx.x & 31;
-    const size_t rb = (size_t)(L >> 7) * 34u;
+    const size_t rb = (size_t)(L >> 7) * BLK_BYTES;
     uint8_t* s_xb = reinterpret_cast<uint8_t*>(s_xb_u4);
 
     for (int g = blockIdx.y; g < n_groups; g += gridDim.y) {
@@ -47,58 +51,79 @@ k_tq_moe_w1_grouped(const uint8_t* __restrict__ latent_img,
 
         for (int off = 0; off < grp.count; off += 8) {
             const int nc = (grp.count - off < 8) ? (grp.count - off) : 8;
-            const size_t tot_bytes = (size_t)nc * l_cs;
-            const bool use_smem = (tot_bytes <= 8192u) && ((l_cs & 15u) == 0u);
-            const uint8_t* xb_g = nullptr;
-            if (use_smem) {
-                if (group_tok_ids != nullptr) {
-                    const int row_u4 = (int)(l_cs >> 4);
-                    const int n_u4 = nc * row_u4;
-                    for (int idx = threadIdx.x; idx < n_u4; idx += 256) {
-                        const int j = idx / row_u4;
-                        const int u = idx - j * row_u4;
-                        const int tok = __ldg(group_tok_ids + grp.tok_offset + off + j);
-                        const uint4* src_u4 = reinterpret_cast<const uint4*>(latent_img + (size_t)tok * l_cs);
-                        s_xb_u4[idx] = __ldg(src_u4 + u);
-                    }
-                } else {
-                    xb_g = latent_img + (size_t)(grp.tok_offset + off) * l_cs;
-                    const int n_u4 = (int)(tot_bytes >> 4);
-                    const uint4* src_u4 = reinterpret_cast<const uint4*>(xb_g);
-                    for (int idx = threadIdx.x; idx < n_u4; idx += 256) {
-                        s_xb_u4[idx] = __ldg(src_u4 + idx);
+            if (nc == 1) {
+                // Fast 1-token path: skip s_xb_u4 staging + barrier, run R=2 (enables L=768 packed tail).
+                const int tok = (group_tok_ids != nullptr)
+                    ? __ldg(group_tok_ids + grp.tok_offset + off)
+                    : (grp.tok_offset + off);
+                const uint8_t* xc = latent_img + (size_t)tok * l_cs;
+                #pragma unroll 1
+                for (int ri = 0; ri < 8; ++ri) {
+                    const int local_r0 = ri * 16 + warp_id * 2;
+                    const int r0 = row_base + local_r0;
+                    const int r1 = r0 + 1;
+                    const uint8_t* wr[2] = {
+                        grp.w1_packed + (size_t)((r0 < I) ? r0 : (I - 1)) * rb,
+                        grp.w1_packed + (size_t)((r1 < I) ? r1 : (I - 1)) * rb
+                    };
+                    float acc[2][1] = {{0.0f}, {0.0f}};
+                    warp_dot_tq<KB, 1, 2, false>(wr, L, s_lut, xc, l_cs, 1, lane, acc);
+                    const float s0 = tq_warp_sum(acc[0][0]);
+                    const float s1 = tq_warp_sum(acc[1][0]);
+                    if (lane == 0) {
+                        s_rel[0][local_r0 + 0] = (r0 < I) ? tq_clamped_relu2(s0, clamp_scale) : 0.0f;
+                        s_rel[0][local_r0 + 1] = (r1 < I) ? tq_clamped_relu2(s1, clamp_scale) : 0.0f;
                     }
                 }
-                __syncthreads();
             } else {
-                xb_g = latent_img + (size_t)(grp.tok_offset + off) * l_cs;
-            }
-
-            #pragma unroll 1
-            for (int ri = 0; ri < 16; ++ri) {
-                const int local_r = ri * 8 + warp_id;
-                const int row = row_base + local_r;
-                if (row < I) {
-                    const uint8_t* wr[1] = { grp.w1_packed + (size_t)row * rb };
-                    float acc[1][8] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
-                    if (use_smem) {
-                        warp_dot_tq2_t<8, 1, true>(wr, L, s_lut, s_xb, l_cs, nc, lane, acc);
+                const size_t tot_bytes = (size_t)nc * l_cs;
+                const bool use_smem = (tot_bytes <= 8192u) && ((l_cs & 15u) == 0u);
+                const uint8_t* xb_g = nullptr;
+                if (use_smem) {
+                    if (group_tok_ids != nullptr) {
+                        const int row_u4 = (int)(l_cs >> 4);
+                        const int n_u4 = nc * row_u4;
+                        for (int idx = threadIdx.x; idx < n_u4; idx += 256) {
+                            const int j = idx / row_u4;
+                            const int u = idx - j * row_u4;
+                            const int tok = __ldg(group_tok_ids + grp.tok_offset + off + j);
+                            const uint4* src_u4 = reinterpret_cast<const uint4*>(latent_img + (size_t)tok * l_cs);
+                            s_xb_u4[idx] = __ldg(src_u4 + u);
+                        }
                     } else {
-                        warp_dot_tq2_t<8, 1, false>(wr, L, s_lut, xb_g, l_cs, nc, lane, acc);
-                    }
-                    #pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        if (j < nc) {
-                            const float s = tq_warp_sum(acc[0][j]);
-                            if (lane == 0) {
-                                s_rel[j][local_r] = tq_clamped_relu2(s, clamp_scale);
-                            }
+                        xb_g = latent_img + (size_t)(grp.tok_offset + off) * l_cs;
+                        const int n_u4 = (int)(tot_bytes >> 4);
+                        const uint4* src_u4 = reinterpret_cast<const uint4*>(xb_g);
+                        for (int idx = threadIdx.x; idx < n_u4; idx += 256) {
+                            s_xb_u4[idx] = __ldg(src_u4 + idx);
                         }
                     }
-                } else if (lane == 0) {
-                    #pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        if (j < nc) s_rel[j][local_r] = 0.0f;
+                    __syncthreads();
+                } else {
+                    xb_g = latent_img + (size_t)(grp.tok_offset + off) * l_cs;
+                }
+
+                #pragma unroll 1
+                for (int ri = 0; ri < 16; ++ri) {
+                    const int local_r = ri * 8 + warp_id;
+                    const int row = row_base + local_r;
+                    if (row < I) {
+                        const uint8_t* wr[1] = { grp.w1_packed + (size_t)row * rb };
+                        float acc[1][8] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
+                        if (use_smem) warp_dot_tq<KB, 8, 1, true>(wr, L, s_lut, s_xb, l_cs, nc, lane, acc);
+                        else          warp_dot_tq<KB, 8, 1, false>(wr, L, s_lut, xb_g, l_cs, nc, lane, acc);
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            if (j < nc) {
+                                const float s = tq_warp_sum(acc[0][j]);
+                                if (lane == 0) s_rel[j][local_r] = tq_clamped_relu2(s, clamp_scale);
+                            }
+                        }
+                    } else if (lane == 0) {
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            if (j < nc) s_rel[j][local_r] = 0.0f;
+                        }
                     }
                 }
             }
@@ -130,7 +155,66 @@ k_tq_moe_w1_grouped(const uint8_t* __restrict__ latent_img,
     }
 }
 
-__global__ void __launch_bounds__(256, 2)
+template <int KB, int NC>
+__device__ __forceinline__ void tq_w2_tiled_chunk(const uint8_t* xb_g, const uint8_t* row_base_ptr,
+                                                  uint8_t* s_tile, const uint16_t* __restrict__ s_lut,
+                                                  const int32_t* __restrict__ group_tok_ids,
+                                                  const float* __restrict__ group_weights,
+                                                  float* __restrict__ latent_accum,
+                                                  int tok_base, int nc, int row, int L, int I,
+                                                  size_t i_cs, int lane) {
+    float acc[1][NC];
+    #pragma unroll
+    for (int j = 0; j < NC; ++j) acc[0][j] = 0.0f;
+
+    for (int k0 = 0; k0 < I; k0 += 1024) {
+        const int k_tile = (I - k0 < 1024) ? (I - k0) : 1024;
+        const int q_u4 = k_tile >> 4;
+        const int d_f  = k_tile >> 5;
+        constexpr size_t tile_cs = 1152u;
+
+        const int tot_q_u4 = nc * q_u4;
+        for (int idx = threadIdx.x; idx < tot_q_u4; idx += 256) {
+            const int j = idx / q_u4;
+            const int u = idx - j * q_u4;
+            const uint4* src = reinterpret_cast<const uint4*>(xb_g + (size_t)j * i_cs + k0);
+            reinterpret_cast<uint4*>(s_tile + (size_t)j * tile_cs)[u] = __ldg(src + u);
+        }
+        const int tot_df = nc * d_f;
+        for (int idx = threadIdx.x; idx < tot_df; idx += 256) {
+            const int j = idx / d_f;
+            const int f = idx - j * d_f;
+            const uint8_t* xc = xb_g + (size_t)j * i_cs;
+            const int blk_off = (k0 >> 5) + f;
+            reinterpret_cast<float*>(s_tile + (size_t)j * tile_cs + k_tile)[f] =
+                __ldg(reinterpret_cast<const float*>(xc + I) + blk_off);
+        }
+        __syncthreads();
+
+        if (row < L) {
+            constexpr size_t BLK_BYTES = 2u + 4u * (size_t)KB;
+            const uint8_t* wr[1] = { row_base_ptr + (size_t)(k0 >> 7) * BLK_BYTES };
+            warp_dot_tq<KB, NC, 1, true>(wr, k_tile, s_lut, s_tile, tile_cs, nc, lane, acc);
+        }
+        __syncthreads();
+    }
+
+    if (row < L) {
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            if (j < nc) {
+                const float s = tq_warp_sum(acc[0][j]);
+                if (lane == 0) {
+                    const int idx = tok_base + j;
+                    atomicAdd(&latent_accum[(int64_t)group_tok_ids[idx] * L + row], group_weights[idx] * s);
+                }
+            }
+        }
+    }
+}
+
+template <int KB>
+__global__ void __launch_bounds__(256, 3)
 k_tq_moe_w2_grouped(const uint8_t* __restrict__ inter_act_img,
                     const GpuExpertGroup* __restrict__ groups,
                     int n_groups,
@@ -152,8 +236,9 @@ k_tq_moe_w2_grouped(const uint8_t* __restrict__ inter_act_img,
 
     const int warp_id = threadIdx.x >> 5;  // 0..7
     const int lane    = threadIdx.x & 31;
+    constexpr size_t BLK_BYTES = 2u + 4u * (size_t)KB;
     const int row     = block_row0 + warp_id;
-    const size_t rb = (size_t)(I >> 7) * 34u;
+    const size_t rb = (size_t)(I >> 7) * BLK_BYTES;
     uint8_t* s_tile = reinterpret_cast<uint8_t*>(s_tile_u4);
 
     for (int g = blockIdx.y; g < n_groups; g += gridDim.y) {
@@ -163,54 +248,816 @@ k_tq_moe_w2_grouped(const uint8_t* __restrict__ inter_act_img,
         for (int off = 0; off < grp.count; off += 8) {
             const int nc = (grp.count - off < 8) ? (grp.count - off) : 8;
             const uint8_t* xb_g = inter_act_img + (size_t)(grp.tok_offset + off) * i_cs;
-            float acc[1][8] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
-
-            for (int k0 = 0; k0 < I; k0 += 1024) {
-                const int k_tile = (I - k0 < 1024) ? (I - k0) : 1024;
-                const int q_u4 = k_tile >> 4;
-                const int d_f  = k_tile >> 5;
-                constexpr size_t tile_cs = 1152u;
-
-                const int tot_q_u4 = nc * q_u4;
-                for (int idx = threadIdx.x; idx < tot_q_u4; idx += 256) {
-                    const int j = idx / q_u4;
-                    const int u = idx - j * q_u4;
-                    const uint4* src = reinterpret_cast<const uint4*>(xb_g + (size_t)j * i_cs + k0);
-                    reinterpret_cast<uint4*>(s_tile + (size_t)j * tile_cs)[u] = __ldg(src + u);
-                }
-                const int tot_df = nc * d_f;
-                for (int idx = threadIdx.x; idx < tot_df; idx += 256) {
-                    const int j = idx / d_f;
-                    const int f = idx - j * d_f;
-                    const uint8_t* xc = xb_g + (size_t)j * i_cs;
-                    const int blk_off = (k0 >> 5) + f;
-                    reinterpret_cast<float*>(s_tile + (size_t)j * tile_cs + k_tile)[f] =
-                        __ldg(reinterpret_cast<const float*>(xc + I) + blk_off);
-                }
-                __syncthreads();
-
+            if (nc == 1) {
+                // Fast 1-token path: skip 1024-elem smem tiling and all per-tile __syncthreads().
                 if (row < L) {
-                    const uint8_t* wr[1] = { row_base_ptr + (size_t)(k0 >> 7) * 34u };
-                    warp_dot_tq2_t<8, 1, true>(wr, k_tile, s_lut, s_tile, tile_cs, nc, lane, acc);
+                    const uint8_t* wr[1] = { row_base_ptr };
+                    float acc1[1][1] = {{0.0f}};
+                    warp_dot_tq<KB, 1, 1, false>(wr, I, s_lut, xb_g, i_cs, 1, lane, acc1);
+                    const float s = tq_warp_sum(acc1[0][0]);
+                    if (lane == 0) {
+                        const int idx = grp.tok_offset + off;
+                        atomicAdd(&latent_accum[(int64_t)group_tok_ids[idx] * L + row], group_weights[idx] * s);
+                    }
                 }
-                __syncthreads();
+            } else if (nc <= 4) {
+                tq_w2_tiled_chunk<KB, 4>(xb_g, row_base_ptr, s_tile, s_lut, group_tok_ids, group_weights,
+                                         latent_accum, grp.tok_offset + off, nc, row, L, I, i_cs, lane);
+            } else {
+                tq_w2_tiled_chunk<KB, 8>(xb_g, row_base_ptr, s_tile, s_lut, group_tok_ids, group_weights,
+                                         latent_accum, grp.tok_offset + off, nc, row, L, I, i_cs, lane);
             }
+        }
+    }
+}
 
-            if (row < L) {
+
+// ============================================================================
+// 4a. Fast bit-exact decode TQ2_T / TQK6 / TQK7 kernels (STRATA_NC_TQ_FAST!=0)
+//     1-token fast kernels drop unused multi-token SMEM buffers to hit 100%
+//     occupancy (32 warps/SM on sm_75), cut W2 LUT-load CTAs in half via R=2,
+//     and use warp_dot_tq_r2_fast (shared qa/da + overlapped 2-row loads).
+// ============================================================================
+template <int KB>
+__global__ void __launch_bounds__(128, 8)
+k_tq_moe_w1_grouped_1tok(const uint8_t* __restrict__ latent_img,
+                         const GpuExpertGroup* __restrict__ groups,
+                         const int32_t* __restrict__ group_tok_ids,
+                         int n_groups,
+                         uint8_t* __restrict__ inter_act_img,
+                         int L, int I,
+                         size_t l_cs,
+                         size_t i_cs, size_t i_dsz,
+                         float clamp_scale,
+                         bool had_w2,
+                         const float* __restrict__ had_w2_signs) {
+    const int row_base = blockIdx.x * 128;
+    if (row_base >= I) return;
+
+    __shared__ alignas(16) uint16_t s_lut[2048];
+    __shared__ float s_rel[128];
+
+    reinterpret_cast<uint4*>(s_lut)[threadIdx.x]       = __ldg(reinterpret_cast<const uint4*>(tq_lut_i8) + threadIdx.x);
+    reinterpret_cast<uint4*>(s_lut)[threadIdx.x + 128] = __ldg(reinterpret_cast<const uint4*>(tq_lut_i8) + threadIdx.x + 128);
+    __syncthreads();
+
+    constexpr size_t BLK_BYTES = 2u + 4u * (size_t)KB;
+    const int warp_id = threadIdx.x >> 5;  // 0..3
+    const int lane    = threadIdx.x & 31;
+    const size_t rb   = (size_t)(L >> 7) * BLK_BYTES;
+
+    for (int g = blockIdx.y; g < n_groups; g += gridDim.y) {
+        const GpuExpertGroup grp = groups[g];
+        for (int off = 0; off < grp.count; ++off) {
+            const int tok = (group_tok_ids != nullptr)
+                ? __ldg(group_tok_ids + grp.tok_offset + off)
+                : (grp.tok_offset + off);
+            const uint8_t* xc = latent_img + (size_t)tok * l_cs;
+
+            #pragma unroll 1
+            for (int ri = 0; ri < 16; ++ri) {
+                const int local_r0 = ri * 8 + warp_id * 2;
+                const int r0 = row_base + local_r0;
+                const int r1 = r0 + 1;
+                const uint8_t* w0 = grp.w1_packed + (size_t)((r0 < I) ? r0 : (I - 1)) * rb;
+                const uint8_t* w1 = grp.w1_packed + (size_t)((r1 < I) ? r1 : (I - 1)) * rb;
+                float acc[2] = {0.0f, 0.0f};
+                warp_dot_tq_r2_fast<KB>(w0, w1, L, s_lut, xc, lane, acc);
+                const float s0 = tq_warp_sum(acc[0]);
+                const float s1 = tq_warp_sum(acc[1]);
+                if (lane == 0) {
+                    s_rel[local_r0 + 0] = (r0 < I) ? tq_clamped_relu2(s0, clamp_scale) : 0.0f;
+                    s_rel[local_r0 + 1] = (r1 < I) ? tq_clamped_relu2(s1, clamp_scale) : 0.0f;
+                }
+            }
+            __syncthreads();
+
+            if (warp_id == 0) {
+                float v[4];
                 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    if (j < nc) {
-                        const float s = tq_warp_sum(acc[0][j]);
-                        if (lane == 0) {
-                            const int idx = grp.tok_offset + off + j;
-                            atomicAdd(&latent_accum[(int64_t)group_tok_ids[idx] * L + row], group_weights[idx] * s);
+                for (int k = 0; k < 4; ++k) v[k] = s_rel[(k << 5) + lane];
+                if (had_w2) {
+                    if (had_w2_signs != nullptr) {
+                        #pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            v[k] *= __ldg(had_w2_signs + row_base + (k << 5) + lane);
                         }
                     }
+                    tq_fwht128_warp(v, lane);
+                }
+                const int task = grp.tok_offset + off;
+                uint8_t* dst = inter_act_img + (size_t)task * i_cs;
+                const int qblk0 = row_base >> 5;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    tq_store_q8_block_32(v[k], qblk0 + k, lane, dst, I, i_dsz);
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+template <int KB>
+__global__ void __launch_bounds__(256, 4)
+k_tq_moe_w2_grouped_1tok(const uint8_t* __restrict__ inter_act_img,
+                         const GpuExpertGroup* __restrict__ groups,
+                         int n_groups,
+                         const int32_t* __restrict__ group_tok_ids,
+                         const float* __restrict__ group_weights,
+                         float* __restrict__ latent_accum,
+                         int L, int I,
+                         size_t i_cs) {
+    const int block_row0 = blockIdx.x * 16;
+    if (block_row0 >= L) return;
+
+    __shared__ alignas(16) uint16_t s_lut[2048];
+    reinterpret_cast<uint4*>(s_lut)[threadIdx.x] =
+        __ldg(reinterpret_cast<const uint4*>(tq_lut_i8) + threadIdx.x);
+    __syncthreads();
+
+    const int warp_id = threadIdx.x >> 5;  // 0..7
+    const int lane    = threadIdx.x & 31;
+    const int row0    = block_row0 + warp_id * 2;
+    if (row0 >= L) return;
+
+    constexpr size_t BLK_BYTES = 2u + 4u * (size_t)KB;
+    const size_t rb = (size_t)(I >> 7) * BLK_BYTES;
+    const int r1 = (row0 + 1 < L) ? (row0 + 1) : (L - 1);
+
+    for (int g = blockIdx.y; g < n_groups; g += gridDim.y) {
+        const GpuExpertGroup grp = groups[g];
+        const uint8_t* w0 = grp.w2_packed + (size_t)row0 * rb;
+        const uint8_t* w1 = grp.w2_packed + (size_t)r1 * rb;
+        for (int off = 0; off < grp.count; ++off) {
+            const int idx = grp.tok_offset + off;
+            const int tok = __ldg(group_tok_ids + idx);
+            const float wt = __ldg(group_weights + idx);
+            const uint8_t* xb_g = inter_act_img + (size_t)idx * i_cs;
+            float acc[2] = {0.0f, 0.0f};
+            warp_dot_tq_r2_fast<KB>(w0, w1, I, s_lut, xb_g, lane, acc);
+            const float s0 = tq_warp_sum(acc[0]);
+            const float s1 = tq_warp_sum(acc[1]);
+            if (lane == 0) {
+                atomicAdd(&latent_accum[(int64_t)tok * L + row0], wt * s0);
+                if (row0 + 1 < L) {
+                    atomicAdd(&latent_accum[(int64_t)tok * L + row0 + 1], wt * s1);
                 }
             }
         }
     }
 }
+
+template <int KB>
+__global__ void __launch_bounds__(256, 3)
+k_tq_moe_w1_grouped_fast(const uint8_t* __restrict__ latent_img,
+                         const GpuExpertGroup* __restrict__ groups,
+                         const int32_t* __restrict__ group_tok_ids,
+                         int n_groups,
+                         uint8_t* __restrict__ inter_act_img,
+                         int L, int I,
+                         size_t l_cs,
+                         size_t i_cs, size_t i_dsz,
+                         float clamp_scale,
+                         bool had_w2,
+                         const float* __restrict__ had_w2_signs) {
+    const int row_base = blockIdx.x * 128;
+    if (row_base >= I) return;
+
+    __shared__ alignas(16) uint16_t s_lut[2048];
+    __shared__ uint4 s_xb_u4[512];
+    __shared__ float s_rel[8][128];
+
+    reinterpret_cast<uint4*>(s_lut)[threadIdx.x] =
+        __ldg(reinterpret_cast<const uint4*>(tq_lut_i8) + threadIdx.x);
+    __syncthreads();
+
+    constexpr size_t BLK_BYTES = 2u + 4u * (size_t)KB;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const size_t rb = (size_t)(L >> 7) * BLK_BYTES;
+    uint8_t* s_xb = reinterpret_cast<uint8_t*>(s_xb_u4);
+
+    for (int g = blockIdx.y; g < n_groups; g += gridDim.y) {
+        const GpuExpertGroup grp = groups[g];
+
+        for (int off = 0; off < grp.count; off += 8) {
+            const int nc = (grp.count - off < 8) ? (grp.count - off) : 8;
+            if (nc == 1) {
+                const int tok = (group_tok_ids != nullptr)
+                    ? __ldg(group_tok_ids + grp.tok_offset + off)
+                    : (grp.tok_offset + off);
+                const uint8_t* xc = latent_img + (size_t)tok * l_cs;
+                #pragma unroll 1
+                for (int ri = 0; ri < 8; ++ri) {
+                    const int local_r0 = ri * 16 + warp_id * 2;
+                    const int r0 = row_base + local_r0;
+                    const int r1 = r0 + 1;
+                    const uint8_t* w0 = grp.w1_packed + (size_t)((r0 < I) ? r0 : (I - 1)) * rb;
+                    const uint8_t* w1 = grp.w1_packed + (size_t)((r1 < I) ? r1 : (I - 1)) * rb;
+                    float acc[2] = {0.0f, 0.0f};
+                    warp_dot_tq_r2_fast<KB>(w0, w1, L, s_lut, xc, lane, acc);
+                    const float s0 = tq_warp_sum(acc[0]);
+                    const float s1 = tq_warp_sum(acc[1]);
+                    if (lane == 0) {
+                        s_rel[0][local_r0 + 0] = (r0 < I) ? tq_clamped_relu2(s0, clamp_scale) : 0.0f;
+                        s_rel[0][local_r0 + 1] = (r1 < I) ? tq_clamped_relu2(s1, clamp_scale) : 0.0f;
+                    }
+                }
+            } else {
+                const size_t tot_bytes = (size_t)nc * l_cs;
+                const bool use_smem = (tot_bytes <= 8192u) && ((l_cs & 15u) == 0u);
+                const uint8_t* xb_g = nullptr;
+                if (use_smem) {
+                    if (group_tok_ids != nullptr) {
+                        const int row_u4 = (int)(l_cs >> 4);
+                        const int n_u4 = nc * row_u4;
+                        for (int idx = threadIdx.x; idx < n_u4; idx += 256) {
+                            const int j = idx / row_u4;
+                            const int u = idx - j * row_u4;
+                            const int tok = __ldg(group_tok_ids + grp.tok_offset + off + j);
+                            const uint4* src_u4 = reinterpret_cast<const uint4*>(latent_img + (size_t)tok * l_cs);
+                            s_xb_u4[idx] = __ldg(src_u4 + u);
+                        }
+                    } else {
+                        xb_g = latent_img + (size_t)(grp.tok_offset + off) * l_cs;
+                        const int n_u4 = (int)(tot_bytes >> 4);
+                        const uint4* src_u4 = reinterpret_cast<const uint4*>(xb_g);
+                        for (int idx = threadIdx.x; idx < n_u4; idx += 256) {
+                            s_xb_u4[idx] = __ldg(src_u4 + idx);
+                        }
+                    }
+                    __syncthreads();
+                } else {
+                    xb_g = latent_img + (size_t)(grp.tok_offset + off) * l_cs;
+                }
+
+                #pragma unroll 1
+                for (int ri = 0; ri < 16; ++ri) {
+                    const int local_r = ri * 8 + warp_id;
+                    const int row = row_base + local_r;
+                    if (row < I) {
+                        const uint8_t* wr[1] = { grp.w1_packed + (size_t)row * rb };
+                        float acc[1][8] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
+                        if (use_smem) warp_dot_tq<KB, 8, 1, true>(wr, L, s_lut, s_xb, l_cs, nc, lane, acc);
+                        else          warp_dot_tq<KB, 8, 1, false>(wr, L, s_lut, xb_g, l_cs, nc, lane, acc);
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            if (j < nc) {
+                                const float s = tq_warp_sum(acc[0][j]);
+                                if (lane == 0) s_rel[j][local_r] = tq_clamped_relu2(s, clamp_scale);
+                            }
+                        }
+                    } else if (lane == 0) {
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            if (j < nc) s_rel[j][local_r] = 0.0f;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+
+            if (warp_id < nc) {
+                float v[4];
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) v[k] = s_rel[warp_id][(k << 5) + lane];
+                if (had_w2) {
+                    if (had_w2_signs != nullptr) {
+                        #pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            v[k] *= __ldg(had_w2_signs + row_base + (k << 5) + lane);
+                        }
+                    }
+                    tq_fwht128_warp(v, lane);
+                }
+                const int task = grp.tok_offset + off + warp_id;
+                uint8_t* dst = inter_act_img + (size_t)task * i_cs;
+                const int qblk0 = row_base >> 5;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    tq_store_q8_block_32(v[k], qblk0 + k, lane, dst, I, i_dsz);
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+#if !defined(STRATA_USE_HIP)
+// ============================================================================
+// 4b. Grouped Prefill INT8 Tensor Core (sm_75+ IMMA m8n8k16) TQ2_T MoE Kernels
+//     Decodes 16 rows x 128 weights on the fly into m8n8k16 A registers and
+//     reuses them across up to 32 tokens (4x N=8 tiles) per chunk.
+//     Activations are tiled in K_TILE=256 (8 KiB) with XOR-swizzled uint4 loads
+//     for conflict-free LDS.32 reads; zero extra VRAM required.
+// ============================================================================
+__device__ __forceinline__ void tq_mma_m8n8k16_s8(int (&d)[2], int a, int b) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+    asm volatile(
+        "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n"
+        : "+r"(d[0]), "+r"(d[1])
+        : "r"(a), "r"(b));
+#else
+    (void)d; (void)a; (void)b;
+    __trap();
+#endif
+}
+
+template <int NH>
+__device__ __forceinline__ uint64_t tq_imma_fetch_h(uint32_t p01, uint32_t p23, int lbase, int h_raw) {
+    const int h = (h_raw < NH) ? h_raw : (h_raw - NH);
+    const uint32_t pv = __shfl_sync(0xFFFFFFFFu, (h < 8) ? p01 : p23, lbase + (h & 3));
+    return (uint64_t)(((h & 4) == 0) ? (pv & 0xFFFFu) : (pv >> 16));
+}
+
+template <int KB, int N_BLK>
+__device__ __forceinline__ void tq_imma_tile_16xN(const uint8_t* const (&w_row)[2],
+                                                  int blk0,
+                                                  int nblk_tile,
+                                                  const uint16_t* __restrict__ s_lut,
+                                                  const uint4 (&s_act_q)[32][16],
+                                                  const float (&s_act_d)[8][32],
+                                                  int lane,
+                                                  float (&acc)[2][N_BLK][2]) {
+    constexpr size_t BLK_BYTES = 2u + 4u * (size_t)KB;
+    const int g     = lane >> 2;
+    const int t     = lane & 3;
+    const int lbase = lane & ~3;
+    const uint32_t sh = (uint32_t)(t << 3);
+
+    #pragma unroll 1
+    for (int kb = 0; kb < nblk_tile; ++kb) {
+        const size_t blk_off = (size_t)(blk0 + kb) * BLK_BYTES;
+        const uint8_t* blk0_p = w_row[0] + blk_off;
+        const uint8_t* blk1_p = w_row[1] + blk_off;
+
+        float dw[2];
+        dw[0] = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(blk0_p)))) * TQ_LUT_I8_SCALE;
+        dw[1] = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(blk1_p)))) * TQ_LUT_I8_SCALE;
+
+        const uint16_t* qs16[2] = {
+            reinterpret_cast<const uint16_t*>(blk0_p + 2),
+            reinterpret_cast<const uint16_t*>(blk1_p + 2)
+        };
+
+        uint32_t prev_q[2] = {0u, 0u};
+        uint32_t p01[2] = {0u, 0u}, p23[2] = {0u, 0u};
+        if constexpr (KB == 8) {
+            prev_q[0] = (uint32_t)__ldg(blk0_p + 33);
+            prev_q[1] = (uint32_t)__ldg(blk1_p + 33);
+        } else {
+            #pragma unroll
+            for (int m = 0; m < 2; ++m) {
+                const uint32_t u0 = (uint32_t)__ldg(qs16[m] + 0 + t);
+                const uint32_t u1 = (uint32_t)__ldg(qs16[m] + 4 + t);
+                const uint32_t u2 = (uint32_t)__ldg(qs16[m] + 8 + t);
+                uint32_t u3 = 0u;
+                if constexpr (KB == 7) {
+                    if (t < 2) u3 = (uint32_t)__ldg(qs16[m] + 12 + t);
+                }
+                p01[m] = u0 | (u1 << 16);
+                p23[m] = u2 | (u3 << 16);
+            }
+        }
+
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            int a_lo[2], a_hi[2];
+            #pragma unroll
+            for (int m = 0; m < 2; ++m) {
+                uint32_t st0, st1;
+                if constexpr (KB == 8) {
+                    const uint32_t uq = (uint32_t)__ldg(qs16[m] + (q << 2) + t);
+                    const uint32_t p0 = __shfl_sync(0xFFFFFFFFu, uq, lbase + 0);
+                    const uint32_t p1 = __shfl_sync(0xFFFFFFFFu, uq, lbase + 1);
+                    const uint32_t p2 = __shfl_sync(0xFFFFFFFFu, uq, lbase + 2);
+                    const uint32_t p3 = __shfl_sync(0xFFFFFFFFu, uq, lbase + 3);
+                    const uint32_t w_lo = p0 | (p1 << 16);
+                    const uint32_t w_hi = p2 | (p3 << 16);
+
+                    const uint32_t w_lo_prev = (w_lo << 8) | prev_q[m];
+                    const uint32_t w_hi_prev = (w_hi << 8) | (w_lo >> 24);
+                    prev_q[m] = w_hi >> 24;
+
+                    st0 = ((((w_lo_prev >> sh) & 0xFFu) << 8) | ((w_lo >> sh) & 0xFFu)) & 0x7FFFu;
+                    st1 = ((((w_hi_prev >> sh) & 0xFFu) << 8) | ((w_hi >> sh) & 0xFFu)) & 0x7FFFu;
+                } else {
+                    constexpr int NH = 2 * KB;
+                    const int off_lo_q = (24 - 8 * q) * KB;
+                    const int h_base = off_lo_q >> 4;
+                    const int bit0   = off_lo_q & 15;
+                    const uint64_t w0 = tq_imma_fetch_h<NH>(p01[m], p23[m], lbase, h_base + 0);
+                    const uint64_t w1 = tq_imma_fetch_h<NH>(p01[m], p23[m], lbase, h_base + 1);
+                    const uint64_t w2 = tq_imma_fetch_h<NH>(p01[m], p23[m], lbase, h_base + 2);
+                    const uint64_t w3 = tq_imma_fetch_h<NH>(p01[m], p23[m], lbase, h_base + 3);
+                    if constexpr (KB == 6) {
+                        const uint64_t w64 = w0 | (w1 << 16) | (w2 << 32) | (w3 << 48);
+                        st0 = (uint32_t)(w64 >> ((7 - t) * 6)) & 0x7FFFu;
+                        st1 = (uint32_t)(w64 >> ((3 - t) * 6)) & 0x7FFFu;
+                    } else {
+                        const uint64_t w4 = tq_imma_fetch_h<NH>(p01[m], p23[m], lbase, h_base + 4);
+                        const uint64_t w_lo64 = w0 | (w1 << 16) | (w2 << 32) | (w3 << 48);
+                        const uint64_t w_hi64 = w1 | (w2 << 16) | (w3 << 32) | (w4 << 48);
+                        st0 = (uint32_t)(w_hi64 >> (bit0 + (7 - t) * 7 - 16)) & 0x7FFFu;
+                        st1 = (uint32_t)(w_lo64 >> (bit0 + (3 - t) * 7)) & 0x7FFFu;
+                    }
+                }
+
+                const uint32_t x0 = st0 * 0x9e3779b1u;
+                a_lo[m] = (int)((uint32_t)s_lut[x0 >> 21] | ((uint32_t)s_lut[(x0 >> 10) & 2047u] << 16));
+                const uint32_t x1 = st1 * 0x9e3779b1u;
+                a_hi[m] = (int)((uint32_t)s_lut[x1 >> 21] | ((uint32_t)s_lut[(x1 >> 10) & 2047u] << 16));
+            }
+
+            const int u0 = (kb << 3) + (q << 1);
+            const int u1 = u0 + 1;
+            const int d_row = (kb << 2) + q;
+            int b_lo[N_BLK], b_hi[N_BLK];
+            float2 da2[N_BLK];
+            #pragma unroll
+            for (int nb = 0; nb < N_BLK; ++nb) {
+                const int n = (nb << 3) + g;
+                const int swz0 = (u0 & ~7) | ((u0 ^ n) & 7);
+                const int swz1 = (u1 & ~7) | ((u1 ^ n) & 7);
+                b_lo[nb] = static_cast<int>(reinterpret_cast<const uint32_t*>(&s_act_q[n][swz0])[t]);
+                b_hi[nb] = static_cast<int>(reinterpret_cast<const uint32_t*>(&s_act_q[n][swz1])[t]);
+                da2[nb]  = *reinterpret_cast<const float2*>(&s_act_d[d_row][(nb << 3) + (t << 1)]);
+            }
+
+            #pragma unroll
+            for (int m = 0; m < 2; ++m) {
+                #pragma unroll
+                for (int nb = 0; nb < N_BLK; ++nb) {
+                    int c[2] = {0, 0};
+                    tq_mma_m8n8k16_s8(c, a_lo[m], b_lo[nb]);
+                    tq_mma_m8n8k16_s8(c, a_hi[m], b_hi[nb]);
+                    acc[m][nb][0] = fmaf(dw[m] * da2[nb].x, (float)c[0], acc[m][nb][0]);
+                    acc[m][nb][1] = fmaf(dw[m] * da2[nb].y, (float)c[1], acc[m][nb][1]);
+                }
+            }
+        }
+    }
+}
+
+template <int KB, int N_BLK>
+__device__ __forceinline__ void tq_w1_imma_chunk(const uint8_t* __restrict__ latent_img,
+                                                 const uint8_t* __restrict__ w1_packed,
+                                                 const int32_t* __restrict__ s_tok_id,
+                                                 const uint16_t* __restrict__ s_lut,
+                                                 uint4 (&s_act_q)[32][16],
+                                                 float (&s_act_d)[8][32],
+                                                 float (&s_rel)[32][128],
+                                                 int row_base, int nc, int L, int I,
+                                                 size_t l_cs, size_t rb,
+                                                 float clamp_scale,
+                                                 int warp_id, int lane) {
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int r0 = row_base + warp_id * 16 + g;
+    const int r1 = r0 + 8;
+    const uint8_t* w_row[2] = {
+        w1_packed + (size_t)((r0 < I) ? r0 : (I - 1)) * rb,
+        w1_packed + (size_t)((r1 < I) ? r1 : (I - 1)) * rb
+    };
+
+    float acc[2][N_BLK][2];
+    #pragma unroll
+    for (int m = 0; m < 2; ++m)
+        #pragma unroll
+        for (int nb = 0; nb < N_BLK; ++nb) {
+            acc[m][nb][0] = 0.0f;
+            acc[m][nb][1] = 0.0f;
+        }
+
+    for (int k0 = 0; k0 < L; k0 += 256) {
+        const int k_tile    = (L - k0 < 256) ? (L - k0) : 256;
+        const int nblk_tile = k_tile >> 7;
+        const int q_u4      = k_tile >> 4;
+        const int d_f       = k_tile >> 5;
+        const int q_shift   = (k_tile == 256) ? 4 : 3;
+        const int d_shift   = (k_tile == 256) ? 3 : 2;
+
+        const int tot_q = nc * q_u4;
+        for (int idx = threadIdx.x; idx < tot_q; idx += 256) {
+            const int j   = idx >> q_shift;
+            const int u   = idx & (q_u4 - 1);
+            const int tok = s_tok_id[j];
+            const uint4* src = reinterpret_cast<const uint4*>(latent_img + (size_t)tok * l_cs + k0);
+            const int swz_u  = (u & ~7) | ((u ^ j) & 7);
+            s_act_q[j][swz_u] = __ldg(src + u);
+        }
+        const int tot_d = nc * d_f;
+        for (int idx = threadIdx.x; idx < tot_d; idx += 256) {
+            const int j   = idx >> d_shift;
+            const int f   = idx & (d_f - 1);
+            const int tok = s_tok_id[j];
+            const float* src_d = reinterpret_cast<const float*>(latent_img + (size_t)tok * l_cs + L);
+            s_act_d[f][j] = __ldg(src_d + (k0 >> 5) + f);
+        }
+        __syncthreads();
+
+        tq_imma_tile_16xN<KB, N_BLK>(w_row, k0 >> 7, nblk_tile, s_lut, s_act_q, s_act_d, lane, acc);
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int m = 0; m < 2; ++m) {
+        const int local_r = warp_id * 16 + m * 8 + g;
+        const int row     = row_base + local_r;
+        #pragma unroll
+        for (int nb = 0; nb < N_BLK; ++nb) {
+            const int j0 = (nb << 3) + (t << 1);
+            if (j0 < nc) {
+                s_rel[j0][local_r] = (row < I) ? tq_clamped_relu2(acc[m][nb][0], clamp_scale) : 0.0f;
+            }
+            if (j0 + 1 < nc) {
+                s_rel[j0 + 1][local_r] = (row < I) ? tq_clamped_relu2(acc[m][nb][1], clamp_scale) : 0.0f;
+            }
+        }
+    }
+}
+
+template <int KB>
+__global__ void __launch_bounds__(256, 2)
+k_tq_moe_w1_grouped_imma(const uint8_t* __restrict__ latent_img,
+                         const GpuExpertGroup* __restrict__ groups,
+                         const int32_t* __restrict__ group_tok_ids,
+                         int n_groups,
+                         uint8_t* __restrict__ inter_act_img,
+                         int L, int I,
+                         size_t l_cs,
+                         size_t i_cs, size_t i_dsz,
+                         float clamp_scale,
+                         bool had_w2,
+                         const float* __restrict__ had_w2_signs) {
+    const int row_base = blockIdx.x * 128;
+    if (row_base >= I) return;
+
+    __shared__ alignas(16) uint16_t s_lut[2048];
+    __shared__ int32_t s_tok_id[32];
+    union W1ImmaSmem {
+        struct {
+            uint4 q[32][16];   // 8 KiB (32 tokens x 256 int8)
+            float d[8][32];    // 1 KiB (8 Q8_1 scales x 32 tokens)
+        } act;
+        float rel[32][128];    // 16 KiB epilogue buffer
+    };
+    __shared__ alignas(16) W1ImmaSmem smem;
+
+    reinterpret_cast<uint4*>(s_lut)[threadIdx.x] =
+        __ldg(reinterpret_cast<const uint4*>(tq_lut_i8) + threadIdx.x);
+    __syncthreads();
+
+    constexpr size_t BLK_BYTES = 2u + 4u * (size_t)KB;
+    const int warp_id = threadIdx.x >> 5;  // 0..7
+    const int lane    = threadIdx.x & 31;
+    const size_t rb   = (size_t)(L >> 7) * BLK_BYTES;
+
+    for (int g = blockIdx.y; g < n_groups; g += gridDim.y) {
+        const GpuExpertGroup grp = groups[g];
+
+        for (int off = 0; off < grp.count; off += 32) {
+            const int nc = (grp.count - off < 32) ? (grp.count - off) : 32;
+            if (nc == 1) {
+                const int tok = (group_tok_ids != nullptr)
+                    ? __ldg(group_tok_ids + grp.tok_offset + off)
+                    : (grp.tok_offset + off);
+                const uint8_t* xc = latent_img + (size_t)tok * l_cs;
+                #pragma unroll 1
+                for (int ri = 0; ri < 8; ++ri) {
+                    const int local_r0 = ri * 16 + warp_id * 2;
+                    const int r0 = row_base + local_r0;
+                    const int r1 = r0 + 1;
+                    const uint8_t* wr[2] = {
+                        grp.w1_packed + (size_t)((r0 < I) ? r0 : (I - 1)) * rb,
+                        grp.w1_packed + (size_t)((r1 < I) ? r1 : (I - 1)) * rb
+                    };
+                    float acc[2][1] = {{0.0f}, {0.0f}};
+                    warp_dot_tq<KB, 1, 2, false>(wr, L, s_lut, xc, l_cs, 1, lane, acc);
+                    const float s0 = tq_warp_sum(acc[0][0]);
+                    const float s1 = tq_warp_sum(acc[1][0]);
+                    if (lane == 0) {
+                        smem.rel[0][local_r0 + 0] = (r0 < I) ? tq_clamped_relu2(s0, clamp_scale) : 0.0f;
+                        smem.rel[0][local_r0 + 1] = (r1 < I) ? tq_clamped_relu2(s1, clamp_scale) : 0.0f;
+                    }
+                }
+            } else {
+                if (threadIdx.x < nc) {
+                    s_tok_id[threadIdx.x] = (group_tok_ids != nullptr)
+                        ? __ldg(group_tok_ids + grp.tok_offset + off + threadIdx.x)
+                        : (grp.tok_offset + off + threadIdx.x);
+                }
+                __syncthreads();
+
+                if (nc <= 8) {
+                    tq_w1_imma_chunk<KB, 1>(latent_img, grp.w1_packed, s_tok_id, s_lut,
+                                            smem.act.q, smem.act.d, smem.rel,
+                                            row_base, nc, L, I, l_cs, rb, clamp_scale, warp_id, lane);
+                } else if (nc <= 16) {
+                    tq_w1_imma_chunk<KB, 2>(latent_img, grp.w1_packed, s_tok_id, s_lut,
+                                            smem.act.q, smem.act.d, smem.rel,
+                                            row_base, nc, L, I, l_cs, rb, clamp_scale, warp_id, lane);
+                } else if (nc <= 24) {
+                    tq_w1_imma_chunk<KB, 3>(latent_img, grp.w1_packed, s_tok_id, s_lut,
+                                            smem.act.q, smem.act.d, smem.rel,
+                                            row_base, nc, L, I, l_cs, rb, clamp_scale, warp_id, lane);
+                } else {
+                    tq_w1_imma_chunk<KB, 4>(latent_img, grp.w1_packed, s_tok_id, s_lut,
+                                            smem.act.q, smem.act.d, smem.rel,
+                                            row_base, nc, L, I, l_cs, rb, clamp_scale, warp_id, lane);
+                }
+            }
+            __syncthreads();
+
+            for (int j = warp_id; j < nc; j += 8) {
+                float v[4];
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) v[k] = smem.rel[j][(k << 5) + lane];
+                if (had_w2) {
+                    if (had_w2_signs != nullptr) {
+                        #pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            v[k] *= __ldg(had_w2_signs + row_base + (k << 5) + lane);
+                        }
+                    }
+                    tq_fwht128_warp(v, lane);
+                }
+                const int task = grp.tok_offset + off + j;
+                uint8_t* dst = inter_act_img + (size_t)task * i_cs;
+                const int qblk0 = row_base >> 5;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    tq_store_q8_block_32(v[k], qblk0 + k, lane, dst, I, i_dsz);
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+template <int KB, int N_BLK>
+__device__ __forceinline__ void tq_w2_imma_chunk(const uint8_t* __restrict__ xb_g,
+                                                 const uint8_t* __restrict__ w2_packed,
+                                                 const int32_t* __restrict__ s_tok_id,
+                                                 const float* __restrict__ s_tok_wt,
+                                                 const uint16_t* __restrict__ s_lut,
+                                                 uint4 (&s_act_q)[32][16],
+                                                 float (&s_act_d)[8][32],
+                                                 float* __restrict__ latent_accum,
+                                                 int block_row0, int nc, int L, int I,
+                                                 size_t i_cs, size_t rb,
+                                                 int warp_id, int lane) {
+    const int g  = lane >> 2;
+    const int t  = lane & 3;
+    const int r0 = block_row0 + warp_id * 16 + g;
+    const int r1 = r0 + 8;
+    const uint8_t* w_row[2] = {
+        w2_packed + (size_t)((r0 < L) ? r0 : (L - 1)) * rb,
+        w2_packed + (size_t)((r1 < L) ? r1 : (L - 1)) * rb
+    };
+
+    float acc[2][N_BLK][2];
+    #pragma unroll
+    for (int m = 0; m < 2; ++m)
+        #pragma unroll
+        for (int nb = 0; nb < N_BLK; ++nb) {
+            acc[m][nb][0] = 0.0f;
+            acc[m][nb][1] = 0.0f;
+        }
+
+    for (int k0 = 0; k0 < I; k0 += 256) {
+        const int k_tile    = (I - k0 < 256) ? (I - k0) : 256;
+        const int nblk_tile = k_tile >> 7;
+        const int q_u4      = k_tile >> 4;
+        const int d_f       = k_tile >> 5;
+        const int q_shift   = (k_tile == 256) ? 4 : 3;
+        const int d_shift   = (k_tile == 256) ? 3 : 2;
+
+        const int tot_q = nc * q_u4;
+        for (int idx = threadIdx.x; idx < tot_q; idx += 128) {
+            const int j = idx >> q_shift;
+            const int u = idx & (q_u4 - 1);
+            const uint4* src = reinterpret_cast<const uint4*>(xb_g + (size_t)j * i_cs + k0);
+            const int swz_u  = (u & ~7) | ((u ^ j) & 7);
+            s_act_q[j][swz_u] = __ldg(src + u);
+        }
+        const int tot_d = nc * d_f;
+        for (int idx = threadIdx.x; idx < tot_d; idx += 128) {
+            const int j = idx >> d_shift;
+            const int f = idx & (d_f - 1);
+            const float* src_d = reinterpret_cast<const float*>(xb_g + (size_t)j * i_cs + I);
+            s_act_d[f][j] = __ldg(src_d + (k0 >> 5) + f);
+        }
+        __syncthreads();
+
+        tq_imma_tile_16xN<KB, N_BLK>(w_row, k0 >> 7, nblk_tile, s_lut, s_act_q, s_act_d, lane, acc);
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int m = 0; m < 2; ++m) {
+        const int row = block_row0 + warp_id * 16 + m * 8 + g;
+        if (row < L) {
+            #pragma unroll
+            for (int nb = 0; nb < N_BLK; ++nb) {
+                const int j0 = (nb << 3) + (t << 1);
+                if (j0 < nc) {
+                    atomicAdd(&latent_accum[(int64_t)s_tok_id[j0] * L + row], s_tok_wt[j0] * acc[m][nb][0]);
+                }
+                if (j0 + 1 < nc) {
+                    atomicAdd(&latent_accum[(int64_t)s_tok_id[j0 + 1] * L + row], s_tok_wt[j0 + 1] * acc[m][nb][1]);
+                }
+            }
+        }
+    }
+    __syncthreads();
+}
+
+template <int KB>
+__global__ void __launch_bounds__(128, 4)
+k_tq_moe_w2_grouped_imma(const uint8_t* __restrict__ inter_act_img,
+                         const GpuExpertGroup* __restrict__ groups,
+                         int n_groups,
+                         const int32_t* __restrict__ group_tok_ids,
+                         const float* __restrict__ group_weights,
+                         float* __restrict__ latent_accum,
+                         int L, int I,
+                         size_t i_cs) {
+    const int block_row0 = blockIdx.x * 64;
+    if (block_row0 >= L) return;
+
+    __shared__ alignas(16) uint16_t s_lut[2048];
+    __shared__ alignas(16) uint4 s_act_q[32][16];  // 8 KiB
+    __shared__ alignas(16) float s_act_d[8][32];   // 1 KiB
+    __shared__ int32_t s_tok_id[32];
+    __shared__ float   s_tok_wt[32];
+
+    reinterpret_cast<uint4*>(s_lut)[threadIdx.x]       = __ldg(reinterpret_cast<const uint4*>(tq_lut_i8) + threadIdx.x);
+    reinterpret_cast<uint4*>(s_lut)[threadIdx.x + 128] = __ldg(reinterpret_cast<const uint4*>(tq_lut_i8) + threadIdx.x + 128);
+    __syncthreads();
+
+    constexpr size_t BLK_BYTES = 2u + 4u * (size_t)KB;
+    const int warp_id = threadIdx.x >> 5;  // 0..3
+    const int lane    = threadIdx.x & 31;
+    const size_t rb   = (size_t)(I >> 7) * BLK_BYTES;
+
+    for (int g = blockIdx.y; g < n_groups; g += gridDim.y) {
+        const GpuExpertGroup grp = groups[g];
+
+        for (int off = 0; off < grp.count; off += 32) {
+            const int nc = (grp.count - off < 32) ? (grp.count - off) : 32;
+            const uint8_t* xb_g = inter_act_img + (size_t)(grp.tok_offset + off) * i_cs;
+            if (nc == 1) {
+                const int idx = grp.tok_offset + off;
+                const int tok = __ldg(group_tok_ids + idx);
+                const float wt = __ldg(group_weights + idx);
+                #pragma unroll 1
+                for (int ri = 0; ri < 8; ++ri) {
+                    const int r0 = block_row0 + warp_id * 16 + ri * 2;
+                    if (r0 >= L) break;
+                    const int r1 = (r0 + 1 < L) ? (r0 + 1) : (L - 1);
+                    const uint8_t* wr[2] = {
+                        grp.w2_packed + (size_t)r0 * rb,
+                        grp.w2_packed + (size_t)r1 * rb
+                    };
+                    float acc1[2][1] = {{0.0f}, {0.0f}};
+                    warp_dot_tq<KB, 1, 2, false>(wr, I, s_lut, xb_g, i_cs, 1, lane, acc1);
+                    const float s0 = tq_warp_sum(acc1[0][0]);
+                    const float s1 = tq_warp_sum(acc1[1][0]);
+                    if (lane == 0) {
+                        atomicAdd(&latent_accum[(int64_t)tok * L + r0], wt * s0);
+                        if (r0 + 1 < L) {
+                            atomicAdd(&latent_accum[(int64_t)tok * L + r0 + 1], wt * s1);
+                        }
+                    }
+                }
+            } else {
+                if (threadIdx.x < nc) {
+                    const int idx = grp.tok_offset + off + threadIdx.x;
+                    s_tok_id[threadIdx.x] = __ldg(group_tok_ids + idx);
+                    s_tok_wt[threadIdx.x] = __ldg(group_weights + idx);
+                }
+                __syncthreads();
+
+                if (nc <= 8) {
+                    tq_w2_imma_chunk<KB, 1>(xb_g, grp.w2_packed, s_tok_id, s_tok_wt, s_lut, s_act_q, s_act_d,
+                                            latent_accum, block_row0, nc, L, I, i_cs, rb, warp_id, lane);
+                } else if (nc <= 16) {
+                    tq_w2_imma_chunk<KB, 2>(xb_g, grp.w2_packed, s_tok_id, s_tok_wt, s_lut, s_act_q, s_act_d,
+                                            latent_accum, block_row0, nc, L, I, i_cs, rb, warp_id, lane);
+                } else if (nc <= 24) {
+                    tq_w2_imma_chunk<KB, 3>(xb_g, grp.w2_packed, s_tok_id, s_tok_wt, s_lut, s_act_q, s_act_d,
+                                            latent_accum, block_row0, nc, L, I, i_cs, rb, warp_id, lane);
+                } else {
+                    tq_w2_imma_chunk<KB, 4>(xb_g, grp.w2_packed, s_tok_id, s_tok_wt, s_lut, s_act_q, s_act_d,
+                                            latent_accum, block_row0, nc, L, I, i_cs, rb, warp_id, lane);
+                }
+            }
+        }
+    }
+}
+#endif
 
 }  // namespace
 
@@ -230,7 +1077,10 @@ void nc_tq_quant_bf16_to_act_img(const __nv_bfloat16* x, uint8_t* act_img,
     k_tq_quant_bf16_to_act_img<<<grid, 128, 0, stream>>>(x, act_img, M, K, cs, dsz, had_rotate, d_signs);
 }
 
-void nc_tq_experts_gpu_batched(
+namespace {
+
+template <int KB1, int KB2>
+void nc_tq_experts_gpu_batched_impl(
     const __nv_bfloat16* latent_in, int n_tokens,
     const uint8_t* const* d_w1_ptrs,
     const uint8_t* const* d_w2_ptrs,
@@ -260,17 +1110,120 @@ void nc_tq_experts_gpu_batched(
     const unsigned gy  = (unsigned)((n_tasks > 65535) ? 65535 : n_tasks);
 
     dim3 g1((unsigned)(inter_dim >> 7), gy);
-    k_tq_moe_w1_batched<<<g1, 256, 0, stream>>>(
+    k_tq_moe_w1_batched<KB1, false><<<g1, 256, 0, stream>>>(
         latent_act_scratch, d_w1_ptrs, d_tok_idx, inter_act_scratch,
         n_tasks, latent_dim, inter_dim, l_cs, i_cs, i_dsz, clamp_scale, had_w2, d_had_w2_signs);
 
     dim3 g2((unsigned)((latent_dim + 7) / 8), gy);
-    k_tq_moe_w2_batched<<<g2, 128, 0, stream>>>(
+    k_tq_moe_w2_batched<KB2, false><<<g2, 128, 0, stream>>>(
         inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum,
         n_tasks, latent_dim, inter_dim, i_cs);
 }
 
-void nc_tq_experts_gpu_grouped(
+std::atomic<uint64_t> s_tq_fast_launches{0};
+
+template <int KB1, int KB2>
+void nc_tq_experts_gpu_grouped_dp4a_impl(
+    const __nv_bfloat16* latent_in, int n_tokens,
+    const GpuExpertGroup* d_groups, int n_groups, int total_tasks,
+    const int32_t* d_group_tok_ids,
+    const float* d_group_weights,
+    uint8_t* latent_act_scratch,
+    uint8_t* grouped_latent_scratch,
+    uint8_t* inter_act_scratch,
+    float* latent_accum,
+    int latent_dim, int inter_dim, float clamp_scale,
+    bool had_w1, const float* d_had_w1_signs,
+    bool had_w2, const float* d_had_w2_signs,
+    cudaStream_t stream,
+    bool force_ref = false) {
+    if (latent_in != nullptr) {
+        nc_tq_quant_bf16_to_act_img(latent_in, latent_act_scratch, n_tokens, latent_dim,
+                                    had_w1, d_had_w1_signs, stream);
+    }
+    const size_t l_cs = nc_act_img_col_bytes(latent_dim);
+    const bool direct_gather = ((size_t)8 * l_cs <= 8192u) && ((l_cs & 15u) == 0u);
+    const uint8_t* w1_lat_img = direct_gather ? latent_act_scratch : grouped_latent_scratch;
+    const int32_t* w1_tok_ids = direct_gather ? d_group_tok_ids : nullptr;
+    if (!direct_gather) {
+        const unsigned gy_gather = (unsigned)((total_tasks > 65535) ? 65535 : total_tasks);
+        dim3 gg((unsigned)((l_cs / 16 + 127) / 128), gy_gather);
+        k_tq_gather_act_img<<<gg, 128, 0, stream>>>(latent_act_scratch, d_group_tok_ids, grouped_latent_scratch, total_tasks, l_cs);
+    }
+
+    const size_t i_dsz = nc_act_img_dsz(inter_dim);
+    const size_t i_cs  = nc_act_img_col_bytes(inter_dim);
+    const unsigned gy_grp = (unsigned)((n_groups > 65535) ? 65535 : n_groups);
+
+    static const bool tq_fast_on = []() {
+        const char* v = std::getenv("STRATA_NC_TQ_FAST");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    if (tq_fast_on && !force_ref) {
+        s_tq_fast_launches.fetch_add(1, std::memory_order_relaxed);
+        if (total_tasks == n_groups) {
+            dim3 g1((unsigned)(inter_dim >> 7), gy_grp);
+            k_tq_moe_w1_grouped_1tok<KB1><<<g1, 128, 0, stream>>>(
+                w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_act_scratch,
+                latent_dim, inter_dim, l_cs, i_cs, i_dsz, clamp_scale, had_w2, d_had_w2_signs);
+
+            dim3 g2((unsigned)((latent_dim + 15) / 16), gy_grp);
+            k_tq_moe_w2_grouped_1tok<KB2><<<g2, 256, 0, stream>>>(
+                inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum,
+                latent_dim, inter_dim, i_cs);
+            return;
+        }
+        dim3 g1((unsigned)(inter_dim >> 7), gy_grp);
+        k_tq_moe_w1_grouped_fast<KB1><<<g1, 256, 0, stream>>>(
+            w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_act_scratch,
+            latent_dim, inter_dim, l_cs, i_cs, i_dsz, clamp_scale, had_w2, d_had_w2_signs);
+
+        dim3 g2((unsigned)((latent_dim + 7) / 8), gy_grp);
+        k_tq_moe_w2_grouped<KB2><<<g2, 256, 0, stream>>>(
+            inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum,
+            latent_dim, inter_dim, i_cs);
+        return;
+    }
+
+    dim3 g1((unsigned)(inter_dim >> 7), gy_grp);
+    k_tq_moe_w1_grouped<KB1><<<g1, 256, 0, stream>>>(
+        w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_act_scratch,
+        latent_dim, inter_dim, l_cs, i_cs, i_dsz, clamp_scale, had_w2, d_had_w2_signs);
+
+    dim3 g2((unsigned)((latent_dim + 7) / 8), gy_grp);
+    k_tq_moe_w2_grouped<KB2><<<g2, 256, 0, stream>>>(
+        inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum,
+        latent_dim, inter_dim, i_cs);
+}
+
+std::atomic<uint64_t> s_tq_imma_launches{0};
+
+#if !defined(STRATA_USE_HIP)
+template <int KB1, int KB2>
+bool nc_tq_imma_bin_ok_impl(int dev) noexcept {
+    static std::atomic<int8_t> s_imma_bin_ok[32];
+    if (dev < 0 || dev >= 32 || nc_device_sm_version(dev) < 75) return false;
+    int8_t bin_ok = s_imma_bin_ok[dev].load(std::memory_order_relaxed);
+    if (bin_ok == 0) {
+        cudaFuncAttributes a1{}, a2{};
+        const cudaError_t q1 = cudaFuncGetAttributes(&a1, k_tq_moe_w1_grouped_imma<KB1>);
+        const cudaError_t q2 = cudaFuncGetAttributes(&a2, k_tq_moe_w2_grouped_imma<KB2>);
+        if (q1 == cudaSuccess && q2 == cudaSuccess &&
+            a1.binaryVersion >= 75 && a2.binaryVersion >= 75 &&
+            a1.ptxVersion >= 75 && a2.ptxVersion >= 75) {
+            bin_ok = 1;
+        } else {
+            if (q1 != cudaSuccess || q2 != cudaSuccess) (void)cudaGetLastError();
+            bin_ok = -1;
+        }
+        s_imma_bin_ok[dev].store(bin_ok, std::memory_order_relaxed);
+    }
+    return bin_ok > 0;
+}
+#endif
+
+template <int KB1, int KB2>
+void nc_tq_experts_gpu_grouped_impl(
     const __nv_bfloat16* latent_in, int n_tokens,
     const GpuExpertGroup* d_groups, int n_groups, int total_tasks,
     const int32_t* d_group_tok_ids,
@@ -290,33 +1243,254 @@ void nc_tq_experts_gpu_grouped(
         return;
     }
 
+#if !defined(STRATA_USE_HIP)
+    // Prefer 64 KiB shared memory carveout on sm_75+ for both DP4A and IMMA grouped kernels.
+    static std::atomic<uint32_t> s_carveout_done{0u};
+    int dev = 0;
+    bool use_imma = false;
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 32) {
+        const uint32_t bit = 1u << (unsigned)dev;
+        if ((s_carveout_done.load(std::memory_order_relaxed) & bit) == 0u) {
+            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+            const bool capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+                                    cap_status != cudaStreamCaptureStatusNone);
+            if (!capturing) {
+                const cudaError_t e1 = cudaFuncSetAttribute(
+                    k_tq_moe_w1_grouped<KB1>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                    cudaSharedmemCarveoutMaxShared);
+                const cudaError_t e2 = cudaFuncSetAttribute(
+                    k_tq_moe_w2_grouped<KB2>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                    cudaSharedmemCarveoutMaxShared);
+                const cudaError_t e3 = cudaFuncSetAttribute(
+                    k_tq_moe_w1_grouped_imma<KB1>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                    cudaSharedmemCarveoutMaxShared);
+                const cudaError_t e4 = cudaFuncSetAttribute(
+                    k_tq_moe_w2_grouped_imma<KB2>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                    cudaSharedmemCarveoutMaxShared);
+                const cudaError_t e5 = cudaFuncSetAttribute(
+                    k_tq_moe_w1_grouped_1tok<KB1>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                    cudaSharedmemCarveoutMaxShared);
+                const cudaError_t e6 = cudaFuncSetAttribute(
+                    k_tq_moe_w2_grouped_1tok<KB2>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                    cudaSharedmemCarveoutMaxShared);
+                const cudaError_t e7 = cudaFuncSetAttribute(
+                    k_tq_moe_w1_grouped_fast<KB1>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                    cudaSharedmemCarveoutMaxShared);
+                if (e1 == cudaSuccess && e2 == cudaSuccess && e3 == cudaSuccess && e4 == cudaSuccess &&
+                    e5 == cudaSuccess && e6 == cudaSuccess && e7 == cudaSuccess) {
+                    s_carveout_done.fetch_or(bit, std::memory_order_relaxed);
+                } else {
+                    (void)cudaGetLastError();
+                }
+            }
+        }
+        if (n_tokens > 8) {
+            use_imma = nc_tq_imma_bin_ok_impl<KB1, KB2>(dev);
+        }
+    }
+
+    if (use_imma) {
+        if (latent_in != nullptr) {
+            nc_tq_quant_bf16_to_act_img(latent_in, latent_act_scratch, n_tokens, latent_dim,
+                                        had_w1, d_had_w1_signs, stream);
+        }
+        const size_t l_cs   = nc_act_img_col_bytes(latent_dim);
+        const size_t i_dsz  = nc_act_img_dsz(inter_dim);
+        const size_t i_cs   = nc_act_img_col_bytes(inter_dim);
+        const unsigned gy_grp = (unsigned)((n_groups > 65535) ? 65535 : n_groups);
+
+        dim3 g1((unsigned)(inter_dim >> 7), gy_grp);
+        k_tq_moe_w1_grouped_imma<KB1><<<g1, 256, 0, stream>>>(
+            latent_act_scratch, d_groups, d_group_tok_ids, n_groups, inter_act_scratch,
+            latent_dim, inter_dim, l_cs, i_cs, i_dsz, clamp_scale, had_w2, d_had_w2_signs);
+
+        dim3 g2((unsigned)((latent_dim + 63) / 64), gy_grp);
+        k_tq_moe_w2_grouped_imma<KB2><<<g2, 128, 0, stream>>>(
+            inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum,
+            latent_dim, inter_dim, i_cs);
+        s_tq_imma_launches.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+#endif
+
+    nc_tq_experts_gpu_grouped_dp4a_impl<KB1, KB2>(
+        latent_in, n_tokens, d_groups, n_groups, total_tasks,
+        d_group_tok_ids, d_group_weights,
+        latent_act_scratch, grouped_latent_scratch, inter_act_scratch, latent_accum,
+        latent_dim, inter_dim, clamp_scale,
+        had_w1, d_had_w1_signs, had_w2, d_had_w2_signs, stream);
+}
+
+template <int KB1, int KB2>
+constexpr NcTqDispatch make_tq_dispatch() noexcept {
+    return NcTqDispatch{
+        &nc_tq_experts_gpu_batched_impl<KB1, KB2>,
+        &nc_tq_experts_gpu_grouped_impl<KB1, KB2>
+    };
+}
+
+}  // namespace
+
+NcTqDispatch nc_tq_resolve_dispatch(NcQuantType w1_qtype, NcQuantType w2_qtype) noexcept {
+    const int k1 = nc_qtype_tq_kbits(w1_qtype);
+    const int k2 = nc_qtype_tq_kbits(w2_qtype);
+#if defined(STRATA_USE_HIP)
+    if (k1 == 8 && k2 == 8) return make_tq_dispatch<8, 8>();
+    return NcTqDispatch{};
+#else
+    switch ((k1 << 4) | k2) {
+        case (6 << 4) | 6: return make_tq_dispatch<6, 6>();
+        case (6 << 4) | 7: return make_tq_dispatch<6, 7>();
+        case (6 << 4) | 8: return make_tq_dispatch<6, 8>();
+        case (7 << 4) | 6: return make_tq_dispatch<7, 6>();
+        case (7 << 4) | 7: return make_tq_dispatch<7, 7>();
+        case (7 << 4) | 8: return make_tq_dispatch<7, 8>();
+        case (8 << 4) | 6: return make_tq_dispatch<8, 6>();
+        case (8 << 4) | 7: return make_tq_dispatch<8, 7>();
+        case (8 << 4) | 8: return make_tq_dispatch<8, 8>();
+        default:           return NcTqDispatch{};
+    }
+#endif
+}
+
+uint64_t nc_tq_imma_launches() noexcept { return s_tq_imma_launches.load(std::memory_order_relaxed); }
+uint64_t nc_tq_fast_launches() noexcept { return s_tq_fast_launches.load(std::memory_order_relaxed); }
+
+void nc_tq_experts_gpu_batched(
+    const __nv_bfloat16* latent_in, int n_tokens,
+    const uint8_t* const* d_w1_ptrs,
+    const uint8_t* const* d_w2_ptrs,
+    const int32_t* d_tok_idx,
+    const float* d_weights,
+    uint8_t* latent_act_scratch,
+    uint8_t* inter_act_scratch,
+    float* latent_accum,
+    int n_tasks, int latent_dim, int inter_dim, float clamp_scale,
+    bool had_w1, const float* d_had_w1_signs,
+    bool had_w2, const float* d_had_w2_signs,
+    cudaStream_t stream,
+    NcQuantType w1_qtype,
+    NcQuantType w2_qtype) {
+    const NcTqDispatch disp = nc_tq_resolve_dispatch(w1_qtype, w2_qtype);
+    if (!disp.valid()) {
+        std::fprintf(stderr, "[nc] ERROR: unsupported GPU trellis pair (%s, %s)\n",
+                     nc_qtype_name(w1_qtype), nc_qtype_name(w2_qtype));
+        return;
+    }
+    disp.batched(latent_in, n_tokens, d_w1_ptrs, d_w2_ptrs, d_tok_idx, d_weights,
+                 latent_act_scratch, inter_act_scratch, latent_accum,
+                 n_tasks, latent_dim, inter_dim, clamp_scale,
+                 had_w1, d_had_w1_signs, had_w2, d_had_w2_signs, stream);
+}
+
+void nc_tq_experts_gpu_grouped(
+    const __nv_bfloat16* latent_in, int n_tokens,
+    const GpuExpertGroup* d_groups, int n_groups, int total_tasks,
+    const int32_t* d_group_tok_ids,
+    const float* d_group_weights,
+    uint8_t* latent_act_scratch,
+    uint8_t* grouped_latent_scratch,
+    uint8_t* inter_act_scratch,
+    float* latent_accum,
+    int latent_dim, int inter_dim, float clamp_scale,
+    bool had_w1, const float* d_had_w1_signs,
+    bool had_w2, const float* d_had_w2_signs,
+    cudaStream_t stream,
+    NcQuantType w1_qtype,
+    NcQuantType w2_qtype) {
+    const NcTqDispatch disp = nc_tq_resolve_dispatch(w1_qtype, w2_qtype);
+    if (!disp.valid()) {
+        std::fprintf(stderr, "[nc] ERROR: unsupported GPU trellis pair (%s, %s)\n",
+                     nc_qtype_name(w1_qtype), nc_qtype_name(w2_qtype));
+        return;
+    }
+    disp.grouped(latent_in, n_tokens, d_groups, n_groups, total_tasks,
+                 d_group_tok_ids, d_group_weights,
+                 latent_act_scratch, grouped_latent_scratch, inter_act_scratch, latent_accum,
+                 latent_dim, inter_dim, clamp_scale,
+                 had_w1, d_had_w1_signs, had_w2, d_had_w2_signs, stream);
+}
+
+void nc_tq_experts_gpu_grouped_ref(
+    const __nv_bfloat16* latent_in, int n_tokens,
+    const GpuExpertGroup* d_groups, int n_groups, int total_tasks,
+    const int32_t* d_group_tok_ids,
+    const float* d_group_weights,
+    uint8_t* latent_act_scratch,
+    uint8_t* grouped_latent_scratch,
+    uint8_t* inter_act_scratch,
+    float* latent_accum,
+    int latent_dim, int inter_dim, float clamp_scale,
+    bool had_w1, const float* d_had_w1_signs,
+    bool had_w2, const float* d_had_w2_signs,
+    cudaStream_t stream,
+    NcQuantType w1_qtype,
+    NcQuantType w2_qtype) {
+    if (n_groups <= 0 || total_tasks <= 0) return;
+    if (latent_dim <= 0 || inter_dim <= 0 || (latent_dim & 127) != 0 || (inter_dim & 127) != 0) return;
+    const int k1 = nc_qtype_tq_kbits(w1_qtype);
+    const int k2 = nc_qtype_tq_kbits(w2_qtype);
+#if defined(STRATA_USE_HIP)
+    if (k1 == 8 && k2 == 8) {
+        nc_tq_experts_gpu_grouped_dp4a_impl<8, 8>(
+            latent_in, n_tokens, d_groups, n_groups, total_tasks,
+            d_group_tok_ids, d_group_weights,
+            latent_act_scratch, grouped_latent_scratch, inter_act_scratch, latent_accum,
+            latent_dim, inter_dim, clamp_scale,
+            had_w1, d_had_w1_signs, had_w2, d_had_w2_signs, stream, true);
+    }
+    return;
+#else
+    auto call = [&](auto fn) {
+        fn(latent_in, n_tokens, d_groups, n_groups, total_tasks,
+           d_group_tok_ids, d_group_weights,
+           latent_act_scratch, grouped_latent_scratch, inter_act_scratch, latent_accum,
+           latent_dim, inter_dim, clamp_scale,
+           had_w1, d_had_w1_signs, had_w2, d_had_w2_signs, stream, true);
+    };
+    switch ((k1 << 4) | k2) {
+        case (6 << 4) | 6: call(&nc_tq_experts_gpu_grouped_dp4a_impl<6, 6>); return;
+        case (6 << 4) | 7: call(&nc_tq_experts_gpu_grouped_dp4a_impl<6, 7>); return;
+        case (6 << 4) | 8: call(&nc_tq_experts_gpu_grouped_dp4a_impl<6, 8>); return;
+        case (7 << 4) | 6: call(&nc_tq_experts_gpu_grouped_dp4a_impl<7, 6>); return;
+        case (7 << 4) | 7: call(&nc_tq_experts_gpu_grouped_dp4a_impl<7, 7>); return;
+        case (7 << 4) | 8: call(&nc_tq_experts_gpu_grouped_dp4a_impl<7, 8>); return;
+        case (8 << 4) | 6: call(&nc_tq_experts_gpu_grouped_dp4a_impl<8, 6>); return;
+        case (8 << 4) | 7: call(&nc_tq_experts_gpu_grouped_dp4a_impl<8, 7>); return;
+        case (8 << 4) | 8: call(&nc_tq_experts_gpu_grouped_dp4a_impl<8, 8>); return;
+        default:
+            std::fprintf(stderr, "[nc] ERROR: unsupported GPU trellis pair (%s, %s)\n",
+                         nc_qtype_name(w1_qtype), nc_qtype_name(w2_qtype));
+            return;
+    }
+#endif
+}
+
+void nc_tq_experts_gpu_batched_ref(
+    const __nv_bfloat16* latent_in, int n_tokens,
+    const uint8_t* const* d_w1_ptrs, const uint8_t* const* d_w2_ptrs,
+    const int32_t* d_tok_idx, const float* d_weights,
+    uint8_t* latent_act_scratch, uint8_t* inter_act_scratch, float* latent_accum,
+    int n_tasks, int latent_dim, int inter_dim, float clamp_scale,
+    bool had_w1, const float* d_had_w1_signs,
+    bool had_w2, const float* d_had_w2_signs, cudaStream_t stream) {
+    if (n_tasks <= 0 || latent_dim <= 0 || inter_dim <= 0 || (latent_dim & 127) != 0 || (inter_dim & 127) != 0) return;
     if (latent_in != nullptr) {
         nc_tq_quant_bf16_to_act_img(latent_in, latent_act_scratch, n_tokens, latent_dim,
                                     had_w1, d_had_w1_signs, stream);
     }
-    const size_t l_cs = nc_act_img_col_bytes(latent_dim);
-    const bool direct_gather = ((size_t)8 * l_cs <= 8192u) && ((l_cs & 15u) == 0u);
-    const uint8_t* w1_lat_img = direct_gather ? latent_act_scratch : grouped_latent_scratch;
-    const int32_t* w1_tok_ids = direct_gather ? d_group_tok_ids : nullptr;
-    if (!direct_gather) {
-        const unsigned gy_gather = (unsigned)((total_tasks > 65535) ? 65535 : total_tasks);
-        dim3 gg((unsigned)((l_cs / 16 + 127) / 128), gy_gather);
-        k_tq_gather_act_img<<<gg, 128, 0, stream>>>(latent_act_scratch, d_group_tok_ids, grouped_latent_scratch, total_tasks, l_cs);
-    }
-
+    const size_t l_cs  = nc_act_img_col_bytes(latent_dim);
     const size_t i_dsz = nc_act_img_dsz(inter_dim);
     const size_t i_cs  = nc_act_img_col_bytes(inter_dim);
-    const unsigned gy_grp = (unsigned)((n_groups > 65535) ? 65535 : n_groups);
-
-    dim3 g1((unsigned)(inter_dim >> 7), gy_grp);
-    k_tq_moe_w1_grouped<<<g1, 256, 0, stream>>>(
-        w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_act_scratch,
-        latent_dim, inter_dim, l_cs, i_cs, i_dsz, clamp_scale, had_w2, d_had_w2_signs);
-
-    dim3 g2((unsigned)((latent_dim + 7) / 8), gy_grp);
-    k_tq_moe_w2_grouped<<<g2, 256, 0, stream>>>(
-        inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum,
-        latent_dim, inter_dim, i_cs);
+    const unsigned gy  = (unsigned)((n_tasks > 65535) ? 65535 : n_tasks);
+    dim3 g1((unsigned)(inter_dim >> 7), gy);
+    k_tq_moe_w1_batched<8, true><<<g1, 256, 0, stream>>>(
+        latent_act_scratch, d_w1_ptrs, d_tok_idx, inter_act_scratch,
+        n_tasks, latent_dim, inter_dim, l_cs, i_cs, i_dsz, clamp_scale, had_w2, d_had_w2_signs);
+    dim3 g2((unsigned)((latent_dim + 7) / 8), gy);
+    k_tq_moe_w2_batched<8, true><<<g2, 128, 0, stream>>>(
+        inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum,
+        n_tasks, latent_dim, inter_dim, i_cs);
 }
 
 }  // namespace strata::nemochonk

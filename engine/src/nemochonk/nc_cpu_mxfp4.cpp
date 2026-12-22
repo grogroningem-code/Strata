@@ -552,21 +552,67 @@ float nc_kquant_dot_q8_1_cpu(NcQuantType qt, const uint8_t* row, const NcCpuActQ
     return out;
 }
 
-namespace nc_dq {
+namespace {
 
-void dequant_tq2_t_block(const uint8_t* b, float* out) noexcept {
-    const float d = fp16_to_f32(rd_u16(b));
-    const uint8_t* qs = b + 2;
+template <int KB>
+inline void tq_extract_states(const uint8_t* qs, uint32_t (&st)[32]) noexcept {
+    if constexpr (KB == 8) {
+        st[0] = (((uint32_t)qs[31] << 8) | (uint32_t)qs[0]) & TQ_STATE_MASK;
+#if defined(__GNUC__)
+#pragma GCC unroll 31
+#endif
+        for (int t = 1; t < 32; ++t) {
+            st[t] = (((uint32_t)qs[t - 1] << 8) | (uint32_t)qs[t]) & TQ_STATE_MASK;
+        }
+    } else {
+        constexpr int NB = 4 * KB;
+        const uint64_t wrap = (uint64_t)nc_dq::rd_u32(qs + NB - 4)
+                            | ((uint64_t)nc_dq::rd_u32(qs) << 32);
+#if defined(__GNUC__)
+#pragma GCC unroll 32
+#endif
+        for (int t = 0; t < 32; ++t) {
+            const int off = (31 - t) * KB;
+            const int b = off >> 3;
+            const uint32_t v = (b + 4 <= NB)
+                ? (nc_dq::rd_u32(qs + b) >> (off & 7))
+                : (uint32_t)(wrap >> (off - 8 * (NB - 4)));
+            st[t] = v & TQ_STATE_MASK;
+        }
+    }
+}
+
+template <int KB>
+inline void dequant_tq_block_t(const uint8_t* b, float* out) noexcept {
+    const float d = nc_dq::fp16_to_f32(nc_dq::rd_u16(b));
+    uint32_t st[32];
+    tq_extract_states<KB>(b + 2, st);
     for (int t = 0; t < 32; ++t) {
-        const uint32_t s = (((uint32_t)qs[(t + 31) & 31] << 8) | (uint32_t)qs[t]) & TQ_STATE_MASK;
-        const uint32_t x = s * 0x9e3779b1u;
+        const uint32_t x = st[t] * 0x9e3779b1u;
         const uint32_t p0 = x >> 21;
         const uint32_t p1 = (x >> 10) & 2047u;
-        out[4 * t + 0] = d * fp16_to_f32(tq_lut_f16[2 * p0 + 0]);
-        out[4 * t + 1] = d * fp16_to_f32(tq_lut_f16[2 * p0 + 1]);
-        out[4 * t + 2] = d * fp16_to_f32(tq_lut_f16[2 * p1 + 0]);
-        out[4 * t + 3] = d * fp16_to_f32(tq_lut_f16[2 * p1 + 1]);
+        out[4 * t + 0] = d * nc_dq::fp16_to_f32(tq_lut_f16[2 * p0 + 0]);
+        out[4 * t + 1] = d * nc_dq::fp16_to_f32(tq_lut_f16[2 * p0 + 1]);
+        out[4 * t + 2] = d * nc_dq::fp16_to_f32(tq_lut_f16[2 * p1 + 0]);
+        out[4 * t + 3] = d * nc_dq::fp16_to_f32(tq_lut_f16[2 * p1 + 1]);
     }
+}
+
+}  // namespace
+
+namespace nc_dq {
+
+void dequant_tq_block(int kb, const uint8_t* b, float* out) noexcept {
+    switch (kb) {
+        case 6: dequant_tq_block_t<6>(b, out); return;
+        case 7: dequant_tq_block_t<7>(b, out); return;
+        case 8: dequant_tq_block_t<8>(b, out); return;
+        default: return;
+    }
+}
+
+void dequant_tq2_t_block(const uint8_t* b, float* out) noexcept {
+    dequant_tq_block_t<8>(b, out);
 }
 
 }  // namespace nc_dq
@@ -618,21 +664,21 @@ void nc_hadamard_rotate_128_cpu(float* x, int n, const float* signs) noexcept {
     }
 }
 
-void nc_tq2_t_row_multi_tok_scalar(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
-                                   int cnt, int K, float* out_m) noexcept {
+namespace {
+
+template <int KB>
+void nc_tq_row_multi_tok_scalar_t(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                  int cnt, int K, float* out_m) noexcept {
     if (!row || !act_ptrs || !out_m || cnt <= 0 || cnt > 8 || K <= 0 || (K & 127) != 0) return;
+    constexpr size_t BLK_BYTES = 2u + 4u * (size_t)KB;
     const int nb = K >> 7;
     const int16_t* tab = nc_tq_state_table();
     float acc[8][4] = {};
     for (int i = 0; i < nb; ++i) {
-        const uint8_t* blk = row + (size_t)i * 34u;
+        const uint8_t* blk = row + (size_t)i * BLK_BYTES;
         const float dx = nc_dq::fp16_to_f32(nc_dq::rd_u16(blk));
-        const uint8_t* qs = blk + 2;
         uint32_t st[32];
-        st[0] = (((uint32_t)qs[31] << 8) | (uint32_t)qs[0]) & TQ_STATE_MASK;
-        for (int t = 1; t < 32; ++t) {
-            st[t] = (((uint32_t)qs[t - 1] << 8) | (uint32_t)qs[t]) & TQ_STATE_MASK;
-        }
+        tq_extract_states<KB>(blk + 2, st);
         for (int m = 0; m < cnt; ++m) {
             const NcCpuActQ8_1* a = act_ptrs[m] + 4 * i;
             for (int k = 0; k < 4; ++k) {
@@ -654,16 +700,77 @@ void nc_tq2_t_row_multi_tok_scalar(const uint8_t* row, const NcCpuActQ8_1* const
     }
 }
 
-void nc_tq2_t_row_multi_tok_cpu(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+#if defined(NC_HAVE_AVX2_TU)
+void nc_tq_row_avx2_wrap_k6(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                            int cnt, int K, float* out_m) noexcept {
+    nc_tq_row_multi_tok_avx2_k6(nc_tq_state_table(), row, act_ptrs, cnt, K, out_m);
+}
+void nc_tq_row_avx2_wrap_k7(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                            int cnt, int K, float* out_m) noexcept {
+    nc_tq_row_multi_tok_avx2_k7(nc_tq_state_table(), row, act_ptrs, cnt, K, out_m);
+}
+void nc_tq_row_avx2_wrap_k8(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                            int cnt, int K, float* out_m) noexcept {
+    nc_tq_row_multi_tok_avx2_k8(nc_tq_state_table(), row, act_ptrs, cnt, K, out_m);
+}
+#endif
+
+}  // namespace
+
+void nc_tq_row_multi_tok_scalar(int kb, const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                 int cnt, int K, float* out_m) noexcept {
+    switch (kb) {
+        case 6: nc_tq_row_multi_tok_scalar_t<6>(row, act_ptrs, cnt, K, out_m); return;
+        case 7: nc_tq_row_multi_tok_scalar_t<7>(row, act_ptrs, cnt, K, out_m); return;
+        case 8: nc_tq_row_multi_tok_scalar_t<8>(row, act_ptrs, cnt, K, out_m); return;
+        default: return;
+    }
+}
+
+NcTqRowFn nc_tq_resolve_cpu_row_fn(NcQuantType qt) noexcept {
+    const int kb = nc_qtype_tq_kbits(qt);
+#if defined(NC_HAVE_AVX2_TU)
+    if (nc_cpu_has_avx2()) {
+        switch (kb) {
+            case 6: return &nc_tq_row_avx2_wrap_k6;
+            case 7: return &nc_tq_row_avx2_wrap_k7;
+            case 8: return &nc_tq_row_avx2_wrap_k8;
+            default: return nullptr;
+        }
+    }
+#endif
+    switch (kb) {
+        case 6: return &nc_tq_row_multi_tok_scalar_t<6>;
+        case 7: return &nc_tq_row_multi_tok_scalar_t<7>;
+        case 8: return &nc_tq_row_multi_tok_scalar_t<8>;
+        default: return nullptr;
+    }
+}
+
+void nc_tq_row_multi_tok_cpu(int kb, const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                             int cnt, int K, float* out_m) noexcept {
     if (!row || !act_ptrs || !out_m || cnt <= 0 || cnt > 8 || K <= 0 || (K & 127) != 0) return;
 #if defined(NC_HAVE_AVX2_TU)
     if (nc_cpu_has_avx2()) {
-        nc_tq2_t_row_multi_tok_avx2_impl(nc_tq_state_table(), row, act_ptrs, cnt, K, out_m);
-        return;
+        switch (kb) {
+            case 6: nc_tq_row_multi_tok_avx2_k6(nc_tq_state_table(), row, act_ptrs, cnt, K, out_m); return;
+            case 7: nc_tq_row_multi_tok_avx2_k7(nc_tq_state_table(), row, act_ptrs, cnt, K, out_m); return;
+            case 8: nc_tq_row_multi_tok_avx2_k8(nc_tq_state_table(), row, act_ptrs, cnt, K, out_m); return;
+            default: return;
+        }
     }
 #endif
-    nc_tq2_t_row_multi_tok_scalar(row, act_ptrs, cnt, K, out_m);
+    nc_tq_row_multi_tok_scalar(kb, row, act_ptrs, cnt, K, out_m);
+}
+
+void nc_tq2_t_row_multi_tok_scalar(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                   int cnt, int K, float* out_m) noexcept {
+    nc_tq_row_multi_tok_scalar_t<8>(row, act_ptrs, cnt, K, out_m);
+}
+
+void nc_tq2_t_row_multi_tok_cpu(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                int cnt, int K, float* out_m) noexcept {
+    nc_tq_row_multi_tok_cpu(8, row, act_ptrs, cnt, K, out_m);
 }
 
 #if defined(__linux__)
@@ -956,7 +1063,8 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                     }
                 }
             } else if (grp.fmt == ExpertFmt::TQ2_T) {
-                const size_t rb = nc_qtype_row_bytes(NcQuantType::TQ2_T, H);
+                const size_t rb = nc_qtype_row_bytes(grp.w1_qtype, H);
+                const NcTqRowFn tq_fn = grp.w1_tq_fn ? grp.w1_tq_fn : nc_tq_resolve_cpu_row_fn(grp.w1_qtype);
                 const size_t kq_per_H = static_cast<size_t>(H >> 5);
                 const NcCpuActQ8_1* act_ptrs[8];
                 if (!grp.had_w1) {
@@ -985,10 +1093,17 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                     }
                 }
                 float om[8] = {};
-                for (int r = r0; r < r1; ++r) {
-                    nc_tq2_t_row_multi_tok_cpu(grp.w1_packed + static_cast<size_t>(r) * rb, act_ptrs, cnt, H, om);
+                if (tq_fn) {
+                    for (int r = r0; r < r1; ++r) {
+                        tq_fn(grp.w1_packed + static_cast<size_t>(r) * rb, act_ptrs, cnt, H, om);
+                        for (int m = 0; m < cnt; ++m) {
+                            inter_buf_[static_cast<size_t>(ioff + m) * I + r] = clamped_relu2_scalar(om[m], cur_clamp_);
+                        }
+                    }
+                } else {
                     for (int m = 0; m < cnt; ++m) {
-                        inter_buf_[static_cast<size_t>(ioff + m) * I + r] = clamped_relu2_scalar(om[m], cur_clamp_);
+                        std::memset(inter_buf_.data() + static_cast<size_t>(ioff + m) * I + r0,
+                                    0, static_cast<size_t>(r1 - r0) * sizeof(float));
                     }
                 }
             } else {
@@ -1124,15 +1239,16 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                     }
                 }
             } else if (grp.fmt == ExpertFmt::TQ2_T) {
-                const size_t rb = nc_qtype_row_bytes(NcQuantType::TQ2_T, I);
+                const size_t rb = nc_qtype_row_bytes(grp.w2_qtype, I);
+                const NcTqRowFn tq_fn = grp.w2_tq_fn ? grp.w2_tq_fn : nc_tq_resolve_cpu_row_fn(grp.w2_qtype);
                 const size_t kq_per_I = static_cast<size_t>(I >> 5);
                 const NcCpuActQ8_1* act_ptrs[8];
                 for (int m = 0; m < cnt; ++m) {
                     act_ptrs[m] = kq_inter_q8_.data() + static_cast<size_t>(ioff + m) * kq_per_I;
                 }
                 float om[8] = {};
-                for (int r = r0; r < r1; ++r) {
-                    nc_tq2_t_row_multi_tok_cpu(grp.w2_packed + static_cast<size_t>(r) * rb, act_ptrs, cnt, I, om);
+                if (tq_fn) for (int r = r0; r < r1; ++r) {
+                    tq_fn(grp.w2_packed + static_cast<size_t>(r) * rb, act_ptrs, cnt, I, om);
                     for (int m = 0; m < cnt; ++m) {
                         my_out[static_cast<size_t>(grp.token_idx[m]) * H + r] += om[m] * grp.weight[m];
                     }

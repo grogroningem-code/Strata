@@ -1,6 +1,7 @@
 // engine/src/nemochonk/nc_main.cpp - `strata-nemochonk` native Strata CLI, benchmark runner, and --serve protocol.
 #include "nc_config.hpp"
 #include "nc_engine.hpp"
+#include "nc_kld.hpp"
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
 #include "nc_sampling.hpp"
@@ -8,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <climits>
@@ -76,6 +78,50 @@ std::vector<int> parse_csv_ints(const std::string& s) {
     return out;
 }
 
+bool parse_kv_type_str(const std::string& raw, NcKvType& out) {
+    std::string v = raw;
+    for (char& ch : v) ch = (char)std::tolower((unsigned char)ch);
+    if (v == "bf16" || v == "f16" || v == "fp16") { out = NcKvType::BF16; return true; }
+    if (v == "q8_0" || v == "q8")                 { out = NcKvType::Q8_0; return true; }
+    if (v == "q4_0" || v == "q4")                 { out = NcKvType::Q4_0; return true; }
+    if (v == "kvarn5")                            { out = NcKvType::KVARN5; return true; }
+    if (v == "kvarn65")                           { out = NcKvType::KVARN65; return true; }
+    if (v == "kvarn56")                           { out = NcKvType::KVARN56; return true; }
+    return false;
+}
+
+bool parse_idx_kv_type_str(const std::string& raw, NcIdxKvType& out) {
+    std::string v = raw;
+    for (char& ch : v) ch = (char)std::tolower((unsigned char)ch);
+    if (v == "bf16" || v == "f16" || v == "fp16") { out = NcIdxKvType::BF16; return true; }
+    if (v == "q8" || v == "q8_0" || v == "int8")  { out = NcIdxKvType::Q8; return true; }
+    return false;
+}
+
+bool parse_csv_strings_strict(const std::string& s, std::vector<std::string>& out) {
+    out.clear();
+    if (s.empty()) return false;
+    size_t start = 0;
+    while (true) {
+        const size_t comma = s.find(',', start);
+        const size_t end = (comma == std::string::npos) ? s.size() : comma;
+        size_t a = start, b = end;
+        while (a < b && std::isspace((unsigned char)s[a])) ++a;
+        while (b > a && std::isspace((unsigned char)s[b - 1])) --b;
+        if (a == b) return false;
+        out.push_back(s.substr(a, b - a));
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    return !out.empty();
+}
+
+std::string model_basename(std::string path) {
+    while (!path.empty() && (path.back() == '/' || path.back() == '\\')) path.pop_back();
+    const size_t pos = path.find_last_of("/\\");
+    return (pos == std::string::npos) ? path : path.substr(pos + 1);
+}
+
 bool parse_csv_ints_strict(const std::string& s, std::vector<int>& out) {
     out.clear();
     if (s.empty()) return false;
@@ -102,6 +148,8 @@ void print_usage() {
         "  strata-nemochonk --info --model DIR\n"
         "  strata-nemochonk --model DIR (--chat TEXT | --prompt TEXT | --ids 1,2,3) [--gen N] [options]\n"
         "  strata-nemochonk --model DIR --bench [--pp 512,2048,4096] [--tg 128] [--repeats 1] [options]\n"
+        "  strata-nemochonk --model DIR --kld-save FILE (--text-file PATH | --ids-file PATH) [options]\n"
+        "  strata-nemochonk --model DIR --kld FILE (--text-file PATH | --ids-file PATH) [options]\n"
         "  strata-nemochonk --model DIR --serve [options]\n"
         "  strata-nemochonk --model DIR --port 8080 [--host 127.0.0.1] [options]\n\n"
         "Options:\n"
@@ -119,6 +167,7 @@ void print_usage() {
         "  --peer-auto 0|1        Peer-Direct: measure both host links at start and make the card on the faster link the\n"
         "                         primary when both cards are alike (default 0: the order given is used)\n"
         "  --split B              Block split index for 2-GPU pipeline (default: auto=21)\n"
+        "  --pipeline 0|1         Two-stage 2-GPU decode pipeline for >=2 concurrent chats (default: 0)\n"
         "  --ctx N                Max KV context length (default: 8192)\n"
         "  --parallel N           Max parallel chat slots 1..8 (alias --slots, default: 1; concurrent\n"
         "                         batching requires --port; --serve runs one request at a time)\n"
@@ -132,6 +181,9 @@ void print_usage() {
         "  --kv-resident-chunk N  Rows per lazily pinned --kv-resident host chunk (default: 4096)\n"
         "  --kv-resident-stats    Print per-layer/slot --kv-resident hit/miss/copy stats to stderr after each request\n"
         "  --kv bf16|q8_0|q4_0|kvarn5|kvarn65|kvarn56  DSA K/V cache quantization format (default: bf16)\n"
+        "  --kv-idx bf16|q8       DSA indexer K cache format: bf16 or per-row symmetric int8 q8 (default: bf16)\n"
+        "  --kv-layers CSV        Per-DSA-layer --kv override (one entry per DSA layer, MTP last)\n"
+        "  --kv-idx-layers CSV    Per-DSA-layer --kv-idx override (one entry per DSA layer, MTP last)\n"
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
         "  --expert-profile P     Hot-expert preload profile: auto | off | PATH (default: auto)\n"
         "  --overlap 0|1          Shortcut MoE CPU/GPU overlap (default: 1)\n"
@@ -151,6 +203,12 @@ void print_usage() {
         "                         captured runs as before\n"
         "  --mtp-sample 0|1       Use MTP drafts for --temp > 0 too, via exact speculative sampling (default: 1)\n"
         "  --mtp-draft-vocab FILE Reduced-vocabulary int32 LE token shortlist for MTP draft head\n"
+        "  --mtp-draft-p-min P    Stop MTP drafting when draft softmax prob < P (default: 0 = off)\n"
+        "  --mtp-draft-n-min N    Minimum MTP draft tokens kept before p-min cutoff applies (default: 0)\n"
+        "  --mtp-draft-temp T     Opt-in MTP draft sampling temperature for --temp > 0 (default: 0 = argmax)\n"
+        "  --mtp-draft-top-k K    Opt-in MTP draft sampling top-k for --temp > 0 (default: 0 = off)\n"
+        "  --mtp-draft-top-p P    Opt-in MTP draft sampling top-p for --temp > 0 (default: 1.0 = off)\n"
+        "  --mtp-draft-min-p P    Opt-in MTP draft sampling min-p for --temp > 0 (default: 0.0 = off)\n"
         "  --mmproj PATH          Pixtral GGUF vision projector (mmproj-q8_0.gguf)\n"
         "  --image PATH           Image file to attach to --chat (requires --mmproj)\n"
         "  --lookup N             N-gram / suffix lookup min match (0 = off, 3 = recommended)\n"
@@ -160,6 +218,13 @@ void print_usage() {
         "  --pp CSV               Prefill lengths for --bench (default: 512,2048)\n"
         "  --tg N                 Decode tokens for --bench (default: 128)\n"
         "  --repeats N            Benchmark repeats (default: 1)\n"
+        "  --kld-save FILE        Save teacher-forced reference top-64 log-probs + LSE for KLD evaluation\n"
+        "  --kld FILE             Compare current options against a saved --kld-save reference file\n"
+        "                         (approx: KL(P||Q) over reference top-64 tokens + 1 tail bucket for remaining mass)\n"
+        "  --text-file PATH       Plain text input for --kld-save / --kld (no chat template, BOS once per window)\n"
+        "  --ids-file PATH        Whitespace/comma-separated token IDs file for --kld-save / --kld\n"
+        "  --kld-ctx N            Window size in tokens for --kld-save / --kld (default: 8192)\n"
+        "  --kld-score N          Scored tail positions per window for --kld-save / --kld (default: kld-ctx / 2)\n"
         "  --serve                Run Strata engine line protocol (stdin/stdout; runs one request at a\n"
         "                         time even with --parallel > 1; concurrent batching needs --port)\n"
         "  --port N               Run OpenAI-compatible HTTP+SSE server on port N (Strata Web UI & bench)\n"
@@ -824,6 +889,10 @@ int main(int argc, char** argv) {
     int top_k = 0;
     uint64_t seed = 42;
     bool do_info = false, do_bench = false, do_serve = false;
+    std::string kld_save_path, kld_cmp_path, kld_text_file, kld_ids_file;
+    int kld_ctx = 8192;
+    int kld_score = 0;
+    bool explicit_ctx = false, explicit_kld_ctx = false, explicit_kld_score = false;
     NcHttpServerConfig http_cfg;
     int http_port = 0;
 
@@ -854,7 +923,11 @@ int main(int argc, char** argv) {
         else if (a == "--peer-direct") opts.peer_direct_signal = std::atoi(nx().c_str());
         else if (a == "--peer-auto") peer_auto = std::atoi(nx().c_str()) != 0;
         else if (a == "--split") opts.split_block = std::atoi(nx().c_str());
-        else if (a == "--ctx") opts.max_ctx = std::atoi(nx().c_str());
+        else if (a == "--pipeline") {
+            const std::string v = nx();
+            opts.pipeline = (v == "1" || v == "on" || v == "true");
+        }
+        else if (a == "--ctx") { opts.max_ctx = std::atoi(nx().c_str()); explicit_ctx = true; }
         else if (a == "--parallel" || a == "--slots") {
             int n = 0;
             if (!parse_i32_safe(nx(), n) || n < 1 || n > 8) {
@@ -880,16 +953,50 @@ int main(int argc, char** argv) {
         else if (a == "--kv-resident-stats") opts.kv_resident_stats = true;
         else if (a == "--kv") {
             std::string v = nx();
-            for (char& ch : v) ch = (char)std::tolower((unsigned char)ch);
-            if (v == "bf16" || v == "f16" || v == "fp16") opts.kv_type = strata::nemochonk::NcKvType::BF16;
-            else if (v == "q8_0" || v == "q8") opts.kv_type = strata::nemochonk::NcKvType::Q8_0;
-            else if (v == "q4_0" || v == "q4") opts.kv_type = strata::nemochonk::NcKvType::Q4_0;
-            else if (v == "kvarn5") opts.kv_type = strata::nemochonk::NcKvType::KVARN5;
-            else if (v == "kvarn65") opts.kv_type = strata::nemochonk::NcKvType::KVARN65;
-            else if (v == "kvarn56") opts.kv_type = strata::nemochonk::NcKvType::KVARN56;
-            else {
+            if (!parse_kv_type_str(v, opts.kv_type)) {
                 std::fprintf(stderr, "Unknown --kv format '%s' (expected bf16, q8_0, q4_0, kvarn5, kvarn65, or kvarn56)\n", v.c_str());
                 return 2;
+            }
+        }
+        else if (a == "--kv-idx") {
+            std::string v = nx();
+            if (!parse_idx_kv_type_str(v, opts.idx_kv_type)) {
+                std::fprintf(stderr, "Unknown --kv-idx format '%s' (expected bf16 or q8)\n", v.c_str());
+                return 2;
+            }
+        }
+        else if (a == "--kv-layers") {
+            const std::string raw = nx();
+            std::vector<std::string> items;
+            if (!parse_csv_strings_strict(raw, items)) {
+                std::fprintf(stderr, "Invalid --kv-layers '%s' (empty CSV entry not allowed)\n", raw.c_str());
+                return 2;
+            }
+            opts.kv_type_layers.clear();
+            for (const auto& tok_s : items) {
+                NcKvType kt = NcKvType::BF16;
+                if (!parse_kv_type_str(tok_s, kt)) {
+                    std::fprintf(stderr, "Unknown --kv-layers entry '%s' (expected bf16, q8_0, q4_0, kvarn5, kvarn65, or kvarn56)\n", tok_s.c_str());
+                    return 2;
+                }
+                opts.kv_type_layers.push_back(kt);
+            }
+        }
+        else if (a == "--kv-idx-layers") {
+            const std::string raw = nx();
+            std::vector<std::string> items;
+            if (!parse_csv_strings_strict(raw, items)) {
+                std::fprintf(stderr, "Invalid --kv-idx-layers '%s' (empty CSV entry not allowed)\n", raw.c_str());
+                return 2;
+            }
+            opts.idx_kv_type_layers.clear();
+            for (const auto& tok_s : items) {
+                NcIdxKvType ikt = NcIdxKvType::BF16;
+                if (!parse_idx_kv_type_str(tok_s, ikt)) {
+                    std::fprintf(stderr, "Unknown --kv-idx-layers entry '%s' (expected bf16 or q8)\n", tok_s.c_str());
+                    return 2;
+                }
+                opts.idx_kv_type_layers.push_back(ikt);
             }
         }
         else if (a == "--promote") opts.promote_thresh = std::atoi(nx().c_str());
@@ -908,6 +1015,30 @@ int main(int argc, char** argv) {
         else if (a == "--cuda-graph") opts.cuda_graph = (std::atoi(nx().c_str()) != 0) ? 1 : 0;
         else if (a == "--mtp-sample") opts.mtp_sample = (std::atoi(nx().c_str()) != 0);
         else if (a == "--mtp-draft-vocab") opts.mtp_draft_vocab_path = nx();
+        else if (a == "--mtp-draft-p-min") {
+            const std::string v = nx();
+            if (!parse_f32_safe(v, opts.mtp_draft_p_min)) { std::fprintf(stderr, "Invalid --mtp-draft-p-min '%s'\n", v.c_str()); return 2; }
+        }
+        else if (a == "--mtp-draft-n-min") {
+            const std::string v = nx();
+            if (!parse_i32_safe(v, opts.mtp_draft_n_min)) { std::fprintf(stderr, "Invalid --mtp-draft-n-min '%s'\n", v.c_str()); return 2; }
+        }
+        else if (a == "--mtp-draft-temp") {
+            const std::string v = nx();
+            if (!parse_f32_safe(v, opts.mtp_draft_temp)) { std::fprintf(stderr, "Invalid --mtp-draft-temp '%s'\n", v.c_str()); return 2; }
+        }
+        else if (a == "--mtp-draft-top-k") {
+            const std::string v = nx();
+            if (!parse_i32_safe(v, opts.mtp_draft_top_k)) { std::fprintf(stderr, "Invalid --mtp-draft-top-k '%s'\n", v.c_str()); return 2; }
+        }
+        else if (a == "--mtp-draft-top-p") {
+            const std::string v = nx();
+            if (!parse_f32_safe(v, opts.mtp_draft_top_p)) { std::fprintf(stderr, "Invalid --mtp-draft-top-p '%s'\n", v.c_str()); return 2; }
+        }
+        else if (a == "--mtp-draft-min-p") {
+            const std::string v = nx();
+            if (!parse_f32_safe(v, opts.mtp_draft_min_p)) { std::fprintf(stderr, "Invalid --mtp-draft-min-p '%s'\n", v.c_str()); return 2; }
+        }
         else if (a == "--mmproj") opts.mmproj_path = nx();
         else if (a == "--image") image_path = nx();
         else if (a == "--lookup") opts.lookup_min_match = std::atoi(nx().c_str());
@@ -916,6 +1047,12 @@ int main(int argc, char** argv) {
         else if (a == "--pp") pp_csv = nx();
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());
         else if (a == "--repeats") bench_repeats = std::atoi(nx().c_str());
+        else if (a == "--kld-save") kld_save_path = nx();
+        else if (a == "--kld") kld_cmp_path = nx();
+        else if (a == "--text-file") kld_text_file = nx();
+        else if (a == "--ids-file") kld_ids_file = nx();
+        else if (a == "--kld-ctx") { kld_ctx = std::atoi(nx().c_str()); explicit_kld_ctx = true; }
+        else if (a == "--kld-score") { kld_score = std::atoi(nx().c_str()); explicit_kld_score = true; }
         else { std::fprintf(stderr, "Unknown argument: %s\n", a.c_str()); print_usage(); return 2; }
     }
 
@@ -968,10 +1105,66 @@ int main(int argc, char** argv) {
         }
     }
 
+    const bool do_kld = (!kld_save_path.empty() || !kld_cmp_path.empty());
+    std::string err;
+    if (do_kld) {
+        if (!kld_save_path.empty() && !kld_cmp_path.empty()) {
+            std::fprintf(stderr, "ERROR: --kld-save and --kld are mutually exclusive\n");
+            return 2;
+        }
+        if (kld_text_file.empty() == kld_ids_file.empty()) {
+            std::fprintf(stderr, "ERROR: --kld-save and --kld require exactly one of --text-file PATH or --ids-file PATH\n");
+            return 2;
+        }
+        if (!kld_cmp_path.empty()) {
+            NcKldHeader ref_hdr;
+            if (!nc_kld_read_header(kld_cmp_path, ref_hdr, err)) {
+                std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+                return 1;
+            }
+            if (!explicit_kld_ctx && ref_hdr.kld_ctx >= 2) kld_ctx = (int)ref_hdr.kld_ctx;
+            if (!explicit_kld_score && ref_hdr.kld_score >= 1) kld_score = (int)ref_hdr.kld_score;
+            if (opts.max_chunk == 0 && ref_hdr.chunk_size > 0) {
+                opts.max_chunk = (int)ref_hdr.chunk_size;
+            }
+        }
+        if (kld_ctx < 2) {
+            std::fprintf(stderr, "ERROR: --kld-ctx must be >= 2 (got %d)\n", kld_ctx);
+            return 2;
+        }
+        if (!explicit_kld_score && kld_score <= 0) {
+            kld_score = std::max(1, kld_ctx / 2);
+        }
+        if (kld_score < 1 || kld_score >= kld_ctx) {
+            std::fprintf(stderr, "ERROR: --kld-score must be in [1, kld-ctx - 1] (got %d for kld-ctx=%d)\n",
+                         kld_score, kld_ctx);
+            return 2;
+        }
+        if (!explicit_ctx && opts.max_ctx < kld_ctx) {
+            opts.max_ctx = kld_ctx;
+        }
+        if (opts.max_ctx < kld_ctx) {
+            std::fprintf(stderr, "ERROR: --ctx %d is smaller than --kld-ctx %d\n", opts.max_ctx, kld_ctx);
+            return 2;
+        }
+        // Determinism hardening for teacher-forced KLD runs: disable async dynamic LRU promotion
+        // and CPU/GPU MoE overlap so expert placement stays fixed across windows and runs.
+        if (opts.promote_thresh != 0 || opts.shortcut_overlap) {
+            opts.promote_thresh = 0;
+            opts.shortcut_overlap = false;
+        }
+        std::fprintf(stderr,
+            "[kld] Deterministic mode: forced --promote 0 --overlap 0 (fixed expert placement). "
+            "Note: on K>2 MoE models, GPU FP32 atomicAdd in MoE W2 latent_accum (and cuBLAS split-K) "
+            "can still introduce ~1-ULP non-associative variance across runs.\n");
+    }
+
     // Load tokenizer when needed
     TekkenTokenizer tok;
-    std::string err;
-    if (!do_serve && (http_port > 0 || do_bench || !chat_msg.empty() || !prompt_txt.empty() || gen_n > 0)) {
+    const bool need_tok = do_kld
+        ? !kld_text_file.empty()
+        : (!do_serve && (http_port > 0 || do_bench || !chat_msg.empty() || !prompt_txt.empty() || gen_n > 0));
+    if (need_tok) {
         auto tt0 = std::chrono::steady_clock::now();
         if (!tok.load_auto(opts.model_dir, err)) {
             std::fprintf(stderr, "ERROR loading tokenizer: %s\n", err.c_str());
@@ -987,6 +1180,55 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (do_kld) {
+        std::vector<std::vector<int>> windows;
+        if (!kld_text_file.empty()) {
+            std::string raw_text;
+            if (!nc_kld_read_text_file(kld_text_file, raw_text, err)) {
+                std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+                return 1;
+            }
+            std::vector<int> plain = tok.encode_plain(raw_text);
+            windows = nc_kld_build_windows_from_text_tokens(plain, TekkenTokenizer::ID_BOS, kld_ctx);
+        } else {
+            std::vector<int> raw_ids;
+            if (!nc_kld_read_ids_file(kld_ids_file, raw_ids, err)) {
+                std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+                return 1;
+            }
+            windows = nc_kld_build_windows_from_ids(raw_ids, kld_ctx);
+        }
+        if (windows.empty()) {
+            std::fprintf(stderr, "ERROR: input produced 0 KLD windows (need at least 2 tokens)\n");
+            return 1;
+        }
+        const std::string kv_lbl = opts.kv_type_layers.empty() ? nc_kv_type_name(opts.kv_type) : "mixed";
+        const std::string idx_lbl = opts.idx_kv_type_layers.empty() ? nc_idx_kv_type_name(opts.idx_kv_type) : "mixed";
+        if (!kld_save_path.empty()) {
+            auto t0 = std::chrono::steady_clock::now();
+            if (!nc_kld_run_save(eng, windows, kld_ctx, kld_score, model_basename(opts.model_dir),
+                                 kv_lbl, idx_lbl, kld_save_path, err)) {
+                std::fprintf(stderr, "KLD SAVE ERROR: %s\n", err.c_str());
+                return 1;
+            }
+            double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr, "[kld] Saved reference to %s (%zu windows, kld-ctx=%d, kld-score=%d, chunk=%d) in %.2fs\n",
+                         kld_save_path.c_str(), windows.size(), kld_ctx, kld_score, eng.max_chunk(), sec);
+            return 0;
+        } else {
+            NcKldSummary summary;
+            auto t0 = std::chrono::steady_clock::now();
+            if (!nc_kld_run_compare(eng, windows, kld_cmp_path, kv_lbl, idx_lbl, summary, err)) {
+                std::fprintf(stderr, "KLD COMPARE ERROR: %s\n", err.c_str());
+                return 1;
+            }
+            double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            nc_kld_print_summary(summary, stdout);
+            std::fprintf(stderr, "[kld] Compared %zu windows in %.2fs\n", windows.size(), sec);
+            return 0;
+        }
+    }
+
     if (do_serve) return run_serve(eng, opts);
     if (http_port > 0) {
         http_cfg.port = http_port;
@@ -997,6 +1239,7 @@ int main(int argc, char** argv) {
         http_cfg.default_top_k = top_k;
         http_cfg.default_seed = seed;
         http_cfg.default_max_tokens = (gen_n > 128) ? gen_n : 2048;
+        http_cfg.use_builtin_sampler = true;
         return run_openai_http_server(eng, tok, opts, http_cfg, sample_logits);
     }
 

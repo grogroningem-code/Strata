@@ -264,6 +264,41 @@ __device__ __forceinline__ void kv_kvarn_decode8(const KvarnAttnPool& kp, bool i
         out[6] = dk(6, ks.w, kz.w, 0); out[7] = dk(7, ks.w, kz.w, 1);
     }
 }
+
+__device__ __forceinline__ uint32_t kv_kvarn_f32x2_to_h2_bits(float a, float b) {
+    const float ca = (a == a) ? fminf(fmaxf(a, -65504.0f), 65504.0f) : a;
+    const float cb = (b == b) ? fminf(fmaxf(b, -65504.0f), 65504.0f) : b;
+    const uint16_t ha = __half_as_ushort(__float2half_rn(ca));
+    const uint16_t hb = __half_as_ushort(__float2half_rn(cb));
+    return static_cast<uint32_t>(ha) | (static_cast<uint32_t>(hb) << 16);
+}
+
+/// Fast 8-element contiguous decode directly to 8 packed FP16 values (`uint4`) for `d0 % 8 == 0`.
+/// Exact FP16 stage rows copy directly via one 128-bit load with zero conversion.
+/// `known_stg_slot`: -2 = check `kv_kvarn_is_exact`, -1 = known sealed, >= 0 = known exact FP16 stage slot.
+__device__ __forceinline__ uint4 kv_kvarn_decode8_h2(const KvarnAttnPool& kp, bool is_v, int head_dim,
+                                                     int cell, int phys_blk, int kvh, int d0,
+                                                     int known_stg_slot = -2) {
+    const int g = cell >> 7;
+    const int tok = cell & (KVARN_GROUP - 1);
+    const int n_kv_heads = (int) kp.n_head_kv;
+    int stg_slot = known_stg_slot;
+    const bool exact = (known_stg_slot == -2) ? kv_kvarn_is_exact(kp.kvarn_meta, g, stg_slot) : (known_stg_slot >= 0);
+    if (exact) {
+        const uint16_t* stage = is_v ? kp.v_kvarn_stage : kp.k_kvarn_stage;
+        const size_t off = ((((size_t) stg_slot * KVARN_GROUP + (size_t) tok) * (size_t) n_kv_heads + (size_t) kvh) *
+                            (size_t) head_dim) + (size_t) d0;
+        return __ldg(reinterpret_cast<const uint4*>(stage + off));
+    }
+    float dec[8];
+    kv_kvarn_decode8(kp, is_v, head_dim, cell, phys_blk, kvh, d0, dec, -1);
+    uint4 out_h4;
+    out_h4.x = kv_kvarn_f32x2_to_h2_bits(dec[0], dec[1]);
+    out_h4.y = kv_kvarn_f32x2_to_h2_bits(dec[2], dec[3]);
+    out_h4.z = kv_kvarn_f32x2_to_h2_bits(dec[4], dec[5]);
+    out_h4.w = kv_kvarn_f32x2_to_h2_bits(dec[6], dec[7]);
+    return out_h4;
+}
 #endif
 
 /// Asynchronously write a KvarnAttnPool descriptor into device memory (1-thread kernel, stream-ordered).

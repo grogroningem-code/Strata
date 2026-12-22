@@ -43,7 +43,9 @@ enum class NcQuantType : uint8_t {
     Q4_1      = 25,  // 32 elems, 20 B
     Q5_0      = 26,  // 32 elems, 22 B
     Q5_1      = 27,  // 32 elems, 24 B
-    TQ2_T     = 28,  // GGUF type 144: 128 elems, 34 B (trellis)
+    TQ2_T     = 28,  // GGUF type 144: 128 elems, 34 B (trellis, 8 bits/step)
+    TQK6      = 29,  // GGUF type 145: 128 elems, 26 B (trellis, 6 bits/step)
+    TQK7      = 30,  // GGUF type 146: 128 elems, 30 B (trellis, 7 bits/step)
     UNKNOWN   = 255
 };
 
@@ -64,6 +66,8 @@ inline bool nc_qtype_from_gguf(uint32_t gid, NcQuantType& out) noexcept {
         case 30: out = NcQuantType::BF16;      return true;
         case 39: out = NcQuantType::MXFP4_BLK; return true;
         case 144: out = NcQuantType::TQ2_T;    return true;
+        case 145: out = NcQuantType::TQK6;     return true;
+        case 146: out = NcQuantType::TQK7;     return true;
         default: out = NcQuantType::UNKNOWN;   return false;
     }
 }
@@ -90,6 +94,8 @@ inline const char* nc_qtype_name(NcQuantType qt) noexcept {
         case NcQuantType::S3_K:      return "S3_K";
         case NcQuantType::S2_K:      return "S2_K";
         case NcQuantType::TQ2_T:     return "TQ2_T";
+        case NcQuantType::TQK6:      return "TQK6";
+        case NcQuantType::TQK7:      return "TQK7";
         default:                     return "UNKNOWN";
     }
 }
@@ -107,7 +113,9 @@ inline int nc_qtype_block_elems(NcQuantType qt) noexcept {
         case NcQuantType::Q8_0:
         case NcQuantType::MXFP4_OCP:
         case NcQuantType::MXFP4_BLK: return 32;
-        case NcQuantType::TQ2_T:     return 128;
+        case NcQuantType::TQ2_T:
+        case NcQuantType::TQK6:
+        case NcQuantType::TQK7:      return 128;
         case NcQuantType::Q2_K:
         case NcQuantType::Q3_K:
         case NcQuantType::Q4_K:
@@ -142,7 +150,9 @@ inline size_t nc_qtype_block_bytes(NcQuantType qt) noexcept {
         case NcQuantType::S4_K:      return 134;
         case NcQuantType::S3_K:      return 102;
         case NcQuantType::S2_K:      return 70;
-        case NcQuantType::TQ2_T:     return 34;   // 2B fp16 scale + 32B trellis states
+        case NcQuantType::TQ2_T:     return 34;   // 2B fp16 scale + 32B trellis states (8 bits/step)
+        case NcQuantType::TQK6:      return 26;   // 2B fp16 scale + 24B trellis states (6 bits/step)
+        case NcQuantType::TQK7:      return 30;   // 2B fp16 scale + 28B trellis states (7 bits/step)
         default:                     return 0;
     }
 }
@@ -168,8 +178,17 @@ inline bool nc_qtype_is_sk(NcQuantType qt) noexcept {
     return qt == NcQuantType::S4_K || qt == NcQuantType::S3_K || qt == NcQuantType::S2_K;
 }
 
+inline int nc_qtype_tq_kbits(NcQuantType qt) noexcept {
+    switch (qt) {
+        case NcQuantType::TQ2_T: return 8;
+        case NcQuantType::TQK6:  return 6;
+        case NcQuantType::TQK7:  return 7;
+        default:                 return 0;
+    }
+}
+
 inline bool nc_qtype_is_tq(NcQuantType qt) noexcept {
-    return qt == NcQuantType::TQ2_T;
+    return nc_qtype_tq_kbits(qt) != 0;
 }
 
 // ---- Scalar IEEE FP16 / BF16 / UE8M0 / K-quant reference dequant helpers (CPU embedding lookup + small weights + tests) ----
@@ -392,7 +411,8 @@ inline void dequant_q5_1_block(const uint8_t* p, float* out) noexcept {
         out[i] = d * (float)x + m;
     }
 }
-// TQ2_T (GGUF type 144), 34 B / 128 elements: defined in nc_cpu_mxfp4.cpp (uses host tq_lut_f16 from ggml-common-tq.h).
+// TQ2_T / TQK6 / TQK7 (GGUF types 144 / 145 / 146), 2 + 4*KB B / 128 elements: defined in nc_cpu_mxfp4.cpp.
+void dequant_tq_block(int kb, const uint8_t* b, float* out) noexcept;
 void dequant_tq2_t_block(const uint8_t* b, float* out) noexcept;
 
 inline bool dequant_row_f32(NcQuantType qt, const uint8_t* src, float* dst, int64_t K) noexcept {
@@ -441,7 +461,15 @@ inline bool dequant_row_f32(NcQuantType qt, const uint8_t* src, float* dst, int6
             return true;
         case NcQuantType::TQ2_T:
             if (K < 0 || (K % 128) != 0) return false;
-            for (int64_t b = 0; b < K / 128; ++b) dequant_tq2_t_block(src + b * 34, dst + b * 128);
+            for (int64_t b = 0; b < K / 128; ++b) dequant_tq_block(8, src + b * 34, dst + b * 128);
+            return true;
+        case NcQuantType::TQK6:
+            if (K < 0 || (K % 128) != 0) return false;
+            for (int64_t b = 0; b < K / 128; ++b) dequant_tq_block(6, src + b * 26, dst + b * 128);
+            return true;
+        case NcQuantType::TQK7:
+            if (K < 0 || (K % 128) != 0) return false;
+            for (int64_t b = 0; b < K / 128; ++b) dequant_tq_block(7, src + b * 30, dst + b * 128);
             return true;
         default:
             return false;

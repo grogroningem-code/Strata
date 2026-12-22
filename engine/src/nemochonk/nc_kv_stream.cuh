@@ -134,4 +134,23 @@ void nc_kv_stream_resolve(const NcKvStreamMap& m,
 // Read accumulated counters from device memory (synchronizes device copy on current device).
 NcKvStreamCounters nc_kv_stream_read_counters(const NcKvStreamMap& m);
 
+// Cost rule for staging streamed K/V rows [0, pos + T) into per-GPU VRAM scratch during prefill (T > 8).
+// Copies when sequential H2D bytes are less than half the raw host_direct read bytes (c = 0.5).
+inline bool nc_kv_should_stage_prefill(int pos, int T, int topk, int scratch_max_rows) noexcept {
+    if (T <= 8 || scratch_max_rows <= 0) return false;
+    const int n_rows = pos + T;
+    if (n_rows <= 0 || n_rows > scratch_max_rows) return false;
+    const int k_eff = (topk > 0 && topk < n_rows) ? topk : n_rows;
+    return static_cast<int64_t>(n_rows) * 2 < static_cast<int64_t>(T) * static_cast<int64_t>(k_eff);
+}
+
+// Copy rows `[0, n_rows)` of a streamed layer's host K/V (+ optional KVarN tok_meta) into per-GPU
+// VRAM scratch on `stream`. When `buf.lazy` is true, splits copies at `buf.chunk_rows` boundaries
+// so no single cudaMemcpyAsync crosses a cudaHostRegister registration boundary.
+bool nc_kv_stage_host_to_scratch(const NcPinnedHostBuf& buf,
+                                 const NcKvCopyRuns& runs,
+                                 uint8_t* const dst[3],
+                                 int n_rows,
+                                 cudaStream_t stream);
+
 }  // namespace strata::nemochonk

@@ -36,6 +36,21 @@ inline size_t nc_act_img_col_bytes(int K) noexcept {
     return (size_t)K + 2u * nc_act_img_dsz(K);
 }
 
+// Maximum row count routed to the direct DP4A / vectorized GEMV path before switching to dequant + cuBLAS.
+// Covers up to 8 concurrent decode slots without blowing sm_75 register budgets; larger batches (e.g.
+// speculative verify up to 48 rows or prefill) use Tensor Core cuBLAS.
+inline constexpr int NC_KQUANT_GEMV_MAX_M = 8;
+
+// Stop immediately if a caller passes a non-null out_act_q8 that the kernel cannot populate.
+inline void nc_require_act_q8(bool ok, const char* where, int T, int K) {
+    if (!ok) {
+        std::fprintf(stderr, "[nc] FATAL %s: cannot fill non-null out_act_q8 (T=%d K=%d max_m=%d)\n",
+                     where, T, K, NC_KQUANT_GEMV_MAX_M);
+        std::fflush(stderr);
+        std::abort();
+    }
+}
+
 // ---- Wide Residual (3 FP32 streams) ----
 void nc_embed_to_wide_streams(const __nv_bfloat16* emb_rows, float* streams,
                               int T, int H, int R, cudaStream_t stream);
@@ -176,6 +191,9 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
                           __nv_bfloat16* deq_scratch, uint8_t* act_scratch,
                           cudaStream_t stream, size_t scratch_elems = 0);
 
+// Test hook for STRATA_NC_GEMV4 comparison (-1 = env default, 0 = legacy, 1 = fast).
+void nc_kquant_set_gemv4_override(int mode);
+
 // ---- GDP (Gated Delta Product, num_householder=3, conv_k=4, mamba2 output gate) ----
 void nc_gdp_conv1d_silu(const __nv_bfloat16* in, __nv_bfloat16* out,
                         __nv_bfloat16* conv_state, const __nv_bfloat16* conv_w,
@@ -293,6 +311,30 @@ inline const char* nc_kv_type_name(NcKvType kv_type) {
     }
 }
 
+enum class NcIdxKvType : uint8_t {
+    BF16 = 0,
+    Q8   = 1,   // per-row symmetric int8 (idx_dim int8s + float scale, 8-byte aligned)
+};
+
+inline size_t nc_idx_kv_row_bytes(int idx_dim, NcIdxKvType idx_kv_type) {
+    switch (idx_kv_type) {
+        case NcIdxKvType::Q8:
+            // idx_dim int8 values + float scale (4 B), rounded up to 8-byte alignment (136 B for idx_dim=128)
+            return (((size_t)idx_dim + sizeof(float) + 7u) & ~size_t(7u));
+        case NcIdxKvType::BF16:
+        default:
+            return (size_t)idx_dim * 2u;
+    }
+}
+
+inline const char* nc_idx_kv_type_name(NcIdxKvType idx_kv_type) {
+    switch (idx_kv_type) {
+        case NcIdxKvType::Q8:   return "q8";
+        case NcIdxKvType::BF16:
+        default:                return "bf16";
+    }
+}
+
 void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
                         void* k_cache, void* v_cache,
                         int pos_start, int T, int head_dim, cudaStream_t stream,
@@ -301,21 +343,41 @@ void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
                         void* host_v_cache = nullptr,
                         const int32_t* page_table = nullptr);
 
-void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, __nv_bfloat16* idx_k_cache,
-                           int pos_start, int T, int idx_dim, cudaStream_t stream);
+void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, void* idx_k_cache,
+                           int pos_start, int T, int idx_dim, cudaStream_t stream,
+                           NcIdxKvType idx_kv_type = NcIdxKvType::BF16);
 
 void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
-                         const __nv_bfloat16* idx_k_cache,
+                         const void* idx_k_cache,
                          float* score_scratch, int32_t* topk_out,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
                          cudaStream_t stream, uint32_t* topk_scratch = nullptr,
-                         bool use_tc = false, bool scores_only = false);  // nc-fastmtp: scores_only leaves the selection to the caller
+                         bool use_tc = false, bool scores_only = false,
+                         NcIdxKvType idx_kv_type = NcIdxKvType::BF16);  // nc-fastmtp: scores_only leaves the selection to the caller
 
-// nc-dsa-topk-test: direct wrappers over the two top-k paths (flat score buffer, stride 1).
+// Scratch size (uint32_t elements) for nc_dsa_indexer_topk:
+//   T == 1: 2052 + max_ctx uint32_t
+//   T > 1:  32 tokens x (2048 hist + 8 meta + 2048 gt_buf + 16384 eq_buf) = 655,616 uint32_t (~2.50 MiB)
+inline constexpr size_t NC_DSA_TOPK_BATCH_SCRATCH_U32 = 32u * (2048u + 8u + 2048u + 16384u);
+inline size_t nc_dsa_topk_scratch_u32(int max_ctx) noexcept {
+    return std::max<size_t>((size_t)2052 + (size_t)std::max(max_ctx, 0), NC_DSA_TOPK_BATCH_SCRATCH_U32);
+}
+
+// nc-dsa-topk-test: direct wrappers over the score and top-k paths.
 void nc_dsa_topk_from_scores(const float* scores, int kv_len, int topk,
                              int32_t* topk_out, uint32_t* topk_scratch, cudaStream_t stream);
 void nc_dsa_topk_radix_from_scores(const float* scores, int kv_len, int topk,
                                    int32_t* topk_out, cudaStream_t stream);
+void nc_dsa_topk_batch_from_scores(const float* scores, int score_stride, int pos_start, int T, int topk,
+                                   int32_t* topk_out, uint32_t* topk_scratch, cudaStream_t stream);
+void nc_dsa_topk_radix_batch_from_scores(const float* scores, int score_stride, int pos_start, int T, int topk,
+                                         int32_t* topk_out, cudaStream_t stream);
+void nc_dsa_indexer_scores_q8_ref(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+                                  const void* idx_k_cache, float* score_scratch,
+                                  int pos_start, int T, int idx_heads, int idx_dim, cudaStream_t stream);
+bool nc_dsa_indexer_scores_q8_tc(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+                                 const void* idx_k_cache, float* score_scratch,
+                                 int pos_start, int T, int idx_heads, int idx_dim, cudaStream_t stream);
 
 void nc_mqa_attention(const __nv_bfloat16* q,
                       const void* k_cache, const void* v_cache,
@@ -419,6 +481,7 @@ void nc_sk_gemv_gpu(const uint8_t* weights, int sk_bits,
 
 // Fast GPU argmax for greedy decoding
 void nc_argmax_f32(const float* logits, int V, int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
+void nc_argmax_prob_f32(const float* logits, int V, int32_t* d_out_id, float* d_out_prob, cudaStream_t stream);
 void nc_sample_gumbel_f32(const float* logits, int V, float temp, float min_p, uint64_t seed,
                           int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
 void nc_filter_logits_f32(const float* logits, int V, float temp, float min_p,
