@@ -12,8 +12,12 @@ Measured with no drafter:
 
 The Gyro-S row comes from a build slightly older than this branch.
 
+There is no ready-made program to download; you build it yourself. The code is on the branch `nemochonk-gyro`. The `main` branch of this fork is an old copy of Strata and can't read these files.
+
 Build (standalone, needs CMake 3.24 and CUDA; set 75 to your card's architecture, 89 for an RTX 40 card):
 
+    git clone --depth 1 -b nemochonk-gyro https://github.com/grogroningem-code/Strata.git
+    cd Strata
     cmake -S engine/src/nemochonk -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=75
     ninja -C build strata-nemochonk nc_unit_test
     ./build/nc_unit_test
