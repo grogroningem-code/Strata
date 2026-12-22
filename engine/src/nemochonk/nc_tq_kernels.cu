@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 namespace strata::nemochonk {
 
@@ -1121,6 +1122,500 @@ void nc_tq_experts_gpu_batched_impl(
 }
 
 std::atomic<uint64_t> s_tq_fast_launches{0};
+std::atomic<uint64_t> s_tq_tex_launches{0};
+std::atomic<int>      s_tq_tex_override{-1};  // -1: env/arch default, 0: off, 1: forced on
+
+#if !defined(STRATA_USE_HIP)
+// ============================================================================
+// 4b. TEX/SMEM split grouped kernels for sm_75..sm_79 (1..4 tokens/group).
+//     Issues TexN/8 LUT fetches via texture unit ahead of SMEM loads so TEX
+//     and LSU overlap; decodes weights once per 1..4-token group.
+// ============================================================================
+struct TqLutTexCache {
+    static constexpr int MAX_DEV = 32;
+    static constexpr int MAX_OOM_RETRIES = 8;
+    static constexpr uint32_t OOM_RETRY_STRIDE = 64u;
+    std::atomic<int> state[MAX_DEV];        // 0 = uninit, 1 = ready, -1 = permanently failed
+    std::atomic<uint32_t> oom_calls[MAX_DEV];
+    std::atomic<int> oom_retries[MAX_DEV];
+    std::mutex mu[MAX_DEV];
+    uint16_t* d_lut[MAX_DEV]{};
+    cudaTextureObject_t tex[MAX_DEV]{};
+    std::atomic<bool> warned{false};
+
+    TqLutTexCache() {
+        for (int i = 0; i < MAX_DEV; ++i) {
+            state[i].store(0, std::memory_order_relaxed);
+            oom_calls[i].store(0u, std::memory_order_relaxed);
+            oom_retries[i].store(0, std::memory_order_relaxed);
+        }
+    }
+
+    bool is_ready(int dev) const noexcept {
+        return (dev >= 0 && dev < MAX_DEV) && (state[dev].load(std::memory_order_acquire) == 1);
+    }
+
+    // Preconditions:
+    //  1) The caller's current CUDA device (dev) must be the device that owns stream.
+    //  2) The first call per device must happen outside CUDA stream/graph capture
+    //     (the engine does not capture the expert dispatch today); calls during
+    //     capture before initialization return 0 and fall back to the SMEM kernels.
+    cudaTextureObject_t get(int dev, cudaStream_t stream) noexcept {
+        if (dev < 0 || dev >= MAX_DEV) return 0;
+        const int st = state[dev].load(std::memory_order_acquire);
+        if (st == 1) return tex[dev];
+        if (st < 0) return 0;
+
+        // Throttle retries after a prior OOM so full VRAM does not retry on every layer.
+        const uint32_t prev_oom = oom_calls[dev].load(std::memory_order_relaxed);
+        if (prev_oom != 0u) {
+            const uint32_t n = oom_calls[dev].fetch_add(1u, std::memory_order_relaxed);
+            if ((n % OOM_RETRY_STRIDE) != 0u) return 0;
+        }
+
+        const bool had_pending_err = (cudaPeekAtLastError() != cudaSuccess);
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess) {
+            if (!had_pending_err) {
+                (void)cudaGetLastError();
+            }
+            return 0;
+        }
+        if (cap != cudaStreamCaptureStatusNone) {
+            return 0;
+        }
+
+        const int retries_before = oom_retries[dev].load(std::memory_order_acquire);
+        std::lock_guard<std::mutex> lk(mu[dev]);
+        const int st2 = state[dev].load(std::memory_order_acquire);
+        if (st2 == 1) return tex[dev];
+        if (st2 < 0) return 0;
+        if (oom_retries[dev].load(std::memory_order_acquire) != retries_before) return 0;
+
+        uint16_t* lut = nullptr;
+        cudaStream_t init_s = nullptr;
+        cudaTextureObject_t to = 0;
+        cudaError_t err = cudaMalloc(&lut, 2048u * sizeof(uint16_t));
+        if (err == cudaSuccess) {
+            err = cudaStreamCreateWithFlags(&init_s, cudaStreamNonBlocking);
+        }
+        if (err == cudaSuccess) {
+            err = cudaMemcpyFromSymbolAsync(
+                lut, tq_lut_i8, 2048u * sizeof(uint16_t), 0, cudaMemcpyDeviceToDevice, init_s);
+        }
+        if (err == cudaSuccess) {
+            err = cudaStreamSynchronize(init_s);
+        }
+        if (init_s != nullptr) {
+            (void)cudaStreamDestroy(init_s);
+            init_s = nullptr;
+        }
+        if (err == cudaSuccess) {
+            cudaResourceDesc rd{};
+            rd.resType = cudaResourceTypeLinear;
+            rd.res.linear.devPtr = lut;
+            rd.res.linear.desc = cudaCreateChannelDesc<uint16_t>();
+            rd.res.linear.sizeInBytes = 2048u * sizeof(uint16_t);
+            cudaTextureDesc td{};
+            td.readMode = cudaReadModeElementType;
+            err = cudaCreateTextureObject(&to, &rd, &td, nullptr);
+        }
+        if (err != cudaSuccess) {
+            if (to != 0) (void)cudaDestroyTextureObject(to);
+            if (lut != nullptr) (void)cudaFree(lut);
+            // Clear our own setup error so fallback SMEM kernels see a clean state,
+            // but never swallow an older error that was already pending before setup.
+            if (!had_pending_err) {
+                (void)cudaGetLastError();
+            }
+            // Only cudaErrorMemoryAllocation is treated as temporary (bounded to MAX_OOM_RETRIES
+            // spaced by OOM_RETRY_STRIDE calls); any other error disables TEX for good.
+            if (err == cudaErrorMemoryAllocation) {
+                const int retries = oom_retries[dev].load(std::memory_order_relaxed) + 1;
+                oom_retries[dev].store(retries, std::memory_order_release);
+                if (retries >= MAX_OOM_RETRIES) {
+                    state[dev].store(-1, std::memory_order_release);
+                } else {
+                    oom_calls[dev].store(1u, std::memory_order_relaxed);
+                }
+            } else {
+                state[dev].store(-1, std::memory_order_release);
+            }
+            if (!warned.exchange(true, std::memory_order_relaxed)) {
+                std::fprintf(stderr,
+                    "[nc] WARNING: TQ LUT texture creation failed on device %d (%s); falling back to SMEM kernels\n",
+                    dev, cudaGetErrorString(err));
+            }
+            return 0;
+        }
+        d_lut[dev] = lut;
+        tex[dev] = to;
+        oom_calls[dev].store(0u, std::memory_order_relaxed);
+        state[dev].store(1, std::memory_order_release);
+        return to;
+    }
+};
+
+TqLutTexCache& tq_lut_tex_cache() {
+    // Intentional never-destroyed singleton: avoids calling CUDA in a static destructor
+    // during process teardown; the driver reclaims the 4 KiB LUT and texture per device.
+    static TqLutTexCache* const cache = new TqLutTexCache();
+    return *cache;
+}
+
+bool nc_tq_tex_enabled(int dev) noexcept {
+    if (dev < 0 || dev >= 32) return false;
+    const int ov = s_tq_tex_override.load(std::memory_order_relaxed);
+    if (ov == 0) return false;
+    if (ov == 1) return true;
+    static const int env_mode = []() {
+        const char* v = std::getenv("STRATA_NC_TQ_TEX");
+        if (v && v[0] == '0' && v[1] == '\0') return 0;
+        if (v && v[0] == '1' && v[1] == '\0') return 1;
+        return -1;
+    }();
+    if (env_mode == 0) return false;
+    if (env_mode == 1) return true;
+    const int sm = nc_device_sm_version(dev);
+    return (sm >= 75 && sm <= 79);
+}
+
+// FastCommon=true specializes the hot inference path (gridDim.y == n_groups, 1..4 tokens/group,
+// non-null group_tok_ids, had_w2 == false, L/I % 128 == 0): removes outer g/off loops, trailing
+// __syncthreads(), Hadamard epilogue, nullptr check, and row clamps to minimize live registers.
+template <int KB, int R, int TexN, bool SingleTok = false, bool FastCommon = false>
+__global__ void __launch_bounds__(128, 4)
+k_tq_moe_w1_grouped_tex(const uint8_t* __restrict__ latent_img,
+                        const GpuExpertGroup* __restrict__ groups,
+                        const int32_t* __restrict__ group_tok_ids,
+                        int n_groups,
+                        uint8_t* __restrict__ inter_act_img,
+                        int L, int I,
+                        size_t l_cs,
+                        size_t i_cs, size_t i_dsz,
+                        float clamp_scale,
+                        bool had_w2,
+                        const float* __restrict__ had_w2_signs,
+                        cudaTextureObject_t tex16) {
+    constexpr int WPB = 4;
+    static_assert(R > 0 && (R % 2) == 0 && (128 % (WPB * R)) == 0,
+                  "k_tq_moe_w1_grouped_tex requires positive even R dividing 32");
+    const int row_base = blockIdx.x * 128;
+    if (row_base >= I) return;
+
+    __shared__ alignas(16) uint16_t s_lut[2048];
+    __shared__ float s_rel[SingleTok ? 1 : 4][128];
+
+    reinterpret_cast<uint4*>(s_lut)[threadIdx.x]       = __ldg(reinterpret_cast<const uint4*>(tq_lut_i8) + threadIdx.x);
+    reinterpret_cast<uint4*>(s_lut)[threadIdx.x + 128] = __ldg(reinterpret_cast<const uint4*>(tq_lut_i8) + threadIdx.x + 128);
+    __syncthreads();
+
+    constexpr size_t BLK_BYTES = 2u + 4u * (size_t)KB;
+    constexpr int n_ri = 128 / (WPB * R);
+    const int warp_id = threadIdx.x >> 5;  // 0..3
+    const int lane    = threadIdx.x & 31;
+    const size_t rb   = (size_t)(L >> 7) * BLK_BYTES;
+
+    if constexpr (FastCommon) {
+        const GpuExpertGroup grp = groups[blockIdx.y];
+        if constexpr (SingleTok) {
+            const int tok = __ldg(group_tok_ids + grp.tok_offset);
+            const uint8_t* xc = latent_img + (size_t)tok * l_cs;
+
+            #pragma unroll 1
+            for (int ri = 0; ri < n_ri; ++ri) {
+                const int lr0 = ri * (WPB * R) + warp_id * R;
+                const uint8_t* wr[R];
+                float acc[R];
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    wr[r] = grp.w1_packed + (size_t)(row_base + lr0 + r) * rb;
+                    acc[r] = 0.0f;
+                }
+                warp_dot_tq_tex<KB, R, TexN>(wr, L, s_lut, tex16, xc, lane, acc);
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const float s = tq_warp_sum(acc[r]);
+                    if (lane == 0) {
+                        s_rel[0][lr0 + r] = tq_clamped_relu2(s, clamp_scale);
+                    }
+                }
+            }
+            __syncthreads();
+
+            if (warp_id == 0) {
+                uint8_t* dst = inter_act_img + (size_t)grp.tok_offset * i_cs;
+                const int qblk0 = row_base >> 5;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    tq_store_q8_block_32(s_rel[0][(k << 5) + lane], qblk0 + k, lane, dst, I, i_dsz);
+                }
+            }
+        } else {
+            const int cnt = grp.count;
+            int ids[4] = {0, 0, 0, 0};
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                if (t < cnt) ids[t] = __ldg(group_tok_ids + grp.tok_offset + t);
+            }
+
+            #pragma unroll 1
+            for (int ri = 0; ri < n_ri; ++ri) {
+                const int lr0 = ri * (WPB * R) + warp_id * R;
+                const uint8_t* wr[R];
+                float acc[R][4];
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    wr[r] = grp.w1_packed + (size_t)(row_base + lr0 + r) * rb;
+                    #pragma unroll
+                    for (int t = 0; t < 4; ++t) acc[r][t] = 0.0f;
+                }
+                warp_dot_tq_mt_tex<KB, R, TexN>(wr, L, s_lut, tex16, latent_img, l_cs, ids, cnt, lane, acc);
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    if (t < cnt) {
+                        #pragma unroll
+                        for (int r = 0; r < R; ++r) {
+                            const float s = tq_warp_sum(acc[r][t]);
+                            if (lane == 0) {
+                                s_rel[t][lr0 + r] = tq_clamped_relu2(s, clamp_scale);
+                            }
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+
+            if (warp_id < cnt) {
+                uint8_t* dst = inter_act_img + (size_t)(grp.tok_offset + warp_id) * i_cs;
+                const int qblk0 = row_base >> 5;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    tq_store_q8_block_32(s_rel[warp_id][(k << 5) + lane], qblk0 + k, lane, dst, I, i_dsz);
+                }
+            }
+        }
+        return;
+    }
+
+    for (int g = blockIdx.y; g < n_groups; g += gridDim.y) {
+        const GpuExpertGroup grp = groups[g];
+        if constexpr (SingleTok) {
+            for (int off = 0; off < grp.count; ++off) {
+                const int tok = (group_tok_ids != nullptr)
+                    ? __ldg(group_tok_ids + grp.tok_offset + off)
+                    : (grp.tok_offset + off);
+                const uint8_t* xc = latent_img + (size_t)tok * l_cs;
+
+                #pragma unroll 1
+                for (int ri = 0; ri < n_ri; ++ri) {
+                    const int lr0 = ri * (WPB * R) + warp_id * R;
+                    const uint8_t* wr[R];
+                    float acc[R];
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const int rr = row_base + lr0 + r;
+                        wr[r] = grp.w1_packed + (size_t)((rr < I) ? rr : (I - 1)) * rb;
+                        acc[r] = 0.0f;
+                    }
+                    warp_dot_tq_tex<KB, R, TexN>(wr, L, s_lut, tex16, xc, lane, acc);
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const float s = tq_warp_sum(acc[r]);
+                        if (lane == 0) {
+                            const int rr = row_base + lr0 + r;
+                            s_rel[0][lr0 + r] = (rr < I) ? tq_clamped_relu2(s, clamp_scale) : 0.0f;
+                        }
+                    }
+                }
+                __syncthreads();
+
+                if (warp_id == 0) {
+                    float v[4];
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) v[k] = s_rel[0][(k << 5) + lane];
+                    if (had_w2) {
+                        if (had_w2_signs != nullptr) {
+                            #pragma unroll
+                            for (int k = 0; k < 4; ++k) {
+                                v[k] *= __ldg(had_w2_signs + row_base + (k << 5) + lane);
+                            }
+                        }
+                        tq_fwht128_warp(v, lane);
+                    }
+                    const int task = grp.tok_offset + off;
+                    uint8_t* dst = inter_act_img + (size_t)task * i_cs;
+                    const int qblk0 = row_base >> 5;
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        tq_store_q8_block_32(v[k], qblk0 + k, lane, dst, I, i_dsz);
+                    }
+                }
+                if (off + 1 < grp.count || g + (int)gridDim.y < n_groups) {
+                    __syncthreads();
+                }
+            }
+        } else {
+            for (int off = 0; off < grp.count; off += 4) {
+                const int cnt = (grp.count - off < 4) ? (grp.count - off) : 4;
+                int ids[4] = {0, 0, 0, 0};
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    if (t < cnt) {
+                        ids[t] = (group_tok_ids != nullptr)
+                            ? __ldg(group_tok_ids + grp.tok_offset + off + t)
+                            : (grp.tok_offset + off + t);
+                    }
+                }
+
+                #pragma unroll 1
+                for (int ri = 0; ri < n_ri; ++ri) {
+                    const int lr0 = ri * (WPB * R) + warp_id * R;
+                    const uint8_t* wr[R];
+                    float acc[R][4];
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const int rr = row_base + lr0 + r;
+                        wr[r] = grp.w1_packed + (size_t)((rr < I) ? rr : (I - 1)) * rb;
+                        #pragma unroll
+                        for (int t = 0; t < 4; ++t) acc[r][t] = 0.0f;
+                    }
+                    warp_dot_tq_mt_tex<KB, R, TexN>(wr, L, s_lut, tex16, latent_img, l_cs, ids, cnt, lane, acc);
+                    #pragma unroll
+                    for (int t = 0; t < 4; ++t) {
+                        if (t < cnt) {
+                            #pragma unroll
+                            for (int r = 0; r < R; ++r) {
+                                const float s = tq_warp_sum(acc[r][t]);
+                                if (lane == 0) {
+                                    const int rr = row_base + lr0 + r;
+                                    s_rel[t][lr0 + r] = (rr < I) ? tq_clamped_relu2(s, clamp_scale) : 0.0f;
+                                }
+                            }
+                        }
+                    }
+                }
+                __syncthreads();
+
+                if (warp_id < cnt) {
+                    float v[4];
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) v[k] = s_rel[warp_id][(k << 5) + lane];
+                    if (had_w2) {
+                        if (had_w2_signs != nullptr) {
+                            #pragma unroll
+                            for (int k = 0; k < 4; ++k) {
+                                v[k] *= __ldg(had_w2_signs + row_base + (k << 5) + lane);
+                            }
+                        }
+                        tq_fwht128_warp(v, lane);
+                    }
+                    const int task = grp.tok_offset + off + warp_id;
+                    uint8_t* dst = inter_act_img + (size_t)task * i_cs;
+                    const int qblk0 = row_base >> 5;
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        tq_store_q8_block_32(v[k], qblk0 + k, lane, dst, I, i_dsz);
+                    }
+                }
+                if (off + 4 < grp.count || g + (int)gridDim.y < n_groups) {
+                    __syncthreads();
+                }
+            }
+        }
+    }
+}
+
+template <int KB, int R, int TexN, bool SingleTok = false>
+__global__ void __launch_bounds__((R == 4) ? 128 : 256, (R == 4) ? 4 : 2)
+k_tq_moe_w2_grouped_tex(const uint8_t* __restrict__ inter_act_img,
+                        const GpuExpertGroup* __restrict__ groups,
+                        const int32_t* __restrict__ group_tok_ids,
+                        const float* __restrict__ group_weights,
+                        float* __restrict__ latent_accum,
+                        int L, int I,
+                        size_t i_cs,
+                        cudaTextureObject_t tex16) {
+    constexpr int NT  = (R == 4) ? 128 : 256;
+    constexpr int WPB = NT >> 5;
+    static_assert(R > 0 && (R % 2) == 0, "k_tq_moe_w2_grouped_tex requires positive even R");
+    static_assert(NT == 128 || NT == 256, "k_tq_moe_w2_grouped_tex assumes 128 or 256 threads per block");
+    static_assert((256 % NT) == 0 && WPB * R == 16,
+                  "k_tq_moe_w2_grouped_tex assumes NT divides 256 and 16 output rows per block");
+    const int block_row0 = blockIdx.x * (WPB * R);
+    if (block_row0 >= L) return;
+
+    __shared__ alignas(16) uint16_t s_lut[2048];
+    for (int i = threadIdx.x; i < 256; i += NT) {
+        reinterpret_cast<uint4*>(s_lut)[i] = __ldg(reinterpret_cast<const uint4*>(tq_lut_i8) + i);
+    }
+    __syncthreads();
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int row0    = block_row0 + warp_id * R;
+    if (row0 >= L) return;
+
+    constexpr size_t BLK_BYTES = 2u + 4u * (size_t)KB;
+    const size_t rb = (size_t)(I >> 7) * BLK_BYTES;
+
+    const GpuExpertGroup grp = groups[blockIdx.y];
+    const uint8_t* wr[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        wr[r] = grp.w2_packed + (size_t)(row0 + r) * rb;
+    }
+    if constexpr (SingleTok) {
+        const int idx = grp.tok_offset;
+        const int tok = __ldg(group_tok_ids + idx);
+        const float wt = __ldg(group_weights + idx);
+        const uint8_t* xb = inter_act_img + (size_t)idx * i_cs;
+        float acc[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+        warp_dot_tq_tex<KB, R, TexN>(wr, I, s_lut, tex16, xb, lane, acc);
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float s = tq_warp_sum(acc[r]);
+            if (lane == 0) {
+                atomicAdd(&latent_accum[(int64_t)tok * L + row0 + r], wt * s);
+            }
+        }
+    } else {
+        const int cnt = grp.count;
+        int ids[4] = {0, 0, 0, 0};
+        int toks[4] = {0, 0, 0, 0};
+        float wts[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            if (t < cnt) {
+                ids[t]  = grp.tok_offset + t;
+                toks[t] = __ldg(group_tok_ids + ids[t]);
+                wts[t]  = __ldg(group_weights + ids[t]);
+            }
+        }
+        float acc[R][4];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) acc[r][t] = 0.0f;
+        }
+        warp_dot_tq_mt_tex<KB, R, TexN>(wr, I, s_lut, tex16, inter_act_img, i_cs, ids, cnt, lane, acc);
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            if (t < cnt) {
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const float s = tq_warp_sum(acc[r][t]);
+                    if (lane == 0) {
+                        atomicAdd(&latent_accum[(int64_t)toks[t] * L + row0 + r], wts[t] * s);
+                    }
+                }
+            }
+        }
+    }
+}
+#endif  // !defined(STRATA_USE_HIP)
 
 template <int KB1, int KB2>
 void nc_tq_experts_gpu_grouped_dp4a_impl(
@@ -1136,7 +1631,8 @@ void nc_tq_experts_gpu_grouped_dp4a_impl(
     bool had_w1, const float* d_had_w1_signs,
     bool had_w2, const float* d_had_w2_signs,
     cudaStream_t stream,
-    bool force_ref = false) {
+    bool force_ref = false,
+    int cur_dev = -1) {
     if (latent_in != nullptr) {
         nc_tq_quant_bf16_to_act_img(latent_in, latent_act_scratch, n_tokens, latent_dim,
                                     had_w1, d_had_w1_signs, stream);
@@ -1161,6 +1657,51 @@ void nc_tq_experts_gpu_grouped_dp4a_impl(
     }();
     if (tq_fast_on && !force_ref) {
         s_tq_fast_launches.fetch_add(1, std::memory_order_relaxed);
+#if !defined(STRATA_USE_HIP)
+        if (n_groups <= 65535 && (total_tasks == n_groups || (n_tokens > 0 && n_tokens <= 4))) {
+            // Precondition: the current CUDA device must be the device that owns stream.
+            int dev_id = cur_dev;
+            if (dev_id >= 0 || cudaGetDevice(&dev_id) == cudaSuccess) {
+                if (nc_tq_tex_enabled(dev_id)) {
+                    const cudaTextureObject_t tex16 = tq_lut_tex_cache().get(dev_id, stream);
+                    if (tex16 != 0) {
+                        s_tq_tex_launches.fetch_add(1, std::memory_order_relaxed);
+                        dim3 g1((unsigned)(inter_dim >> 7), gy_grp);
+                        dim3 g2((unsigned)((latent_dim + 15) / 16), gy_grp);
+                        const bool fast_w1 = (w1_tok_ids != nullptr) && !had_w2;
+                        if (total_tasks == n_groups) {
+                            if (fast_w1) {
+                                k_tq_moe_w1_grouped_tex<KB1, 4, 3, true, true><<<g1, 128, 0, stream>>>(
+                                    w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_act_scratch,
+                                    latent_dim, inter_dim, l_cs, i_cs, i_dsz, clamp_scale, had_w2, d_had_w2_signs, tex16);
+                            } else {
+                                k_tq_moe_w1_grouped_tex<KB1, 4, 3, true, false><<<g1, 128, 0, stream>>>(
+                                    w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_act_scratch,
+                                    latent_dim, inter_dim, l_cs, i_cs, i_dsz, clamp_scale, had_w2, d_had_w2_signs, tex16);
+                            }
+                            k_tq_moe_w2_grouped_tex<KB2, 4, 3, true><<<g2, 128, 0, stream>>>(
+                                inter_act_scratch, d_groups, d_group_tok_ids, d_group_weights, latent_accum,
+                                latent_dim, inter_dim, i_cs, tex16);
+                        } else {
+                            if (fast_w1) {
+                                k_tq_moe_w1_grouped_tex<KB1, 4, 2, false, true><<<g1, 128, 0, stream>>>(
+                                    w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_act_scratch,
+                                    latent_dim, inter_dim, l_cs, i_cs, i_dsz, clamp_scale, had_w2, d_had_w2_signs, tex16);
+                            } else {
+                                k_tq_moe_w1_grouped_tex<KB1, 4, 2, false, false><<<g1, 128, 0, stream>>>(
+                                    w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_act_scratch,
+                                    latent_dim, inter_dim, l_cs, i_cs, i_dsz, clamp_scale, had_w2, d_had_w2_signs, tex16);
+                            }
+                            k_tq_moe_w2_grouped_tex<KB2, 4, 2, false><<<g2, 128, 0, stream>>>(
+                                inter_act_scratch, d_groups, d_group_tok_ids, d_group_weights, latent_accum,
+                                latent_dim, inter_dim, i_cs, tex16);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+#endif
         if (total_tasks == n_groups) {
             dim3 g1((unsigned)(inter_dim >> 7), gy_grp);
             k_tq_moe_w1_grouped_1tok<KB1><<<g1, 128, 0, stream>>>(
@@ -1246,41 +1787,38 @@ void nc_tq_experts_gpu_grouped_impl(
 #if !defined(STRATA_USE_HIP)
     // Prefer 64 KiB shared memory carveout on sm_75+ for both DP4A and IMMA grouped kernels.
     static std::atomic<uint32_t> s_carveout_done{0u};
-    int dev = 0;
+    int dev = -1;
     bool use_imma = false;
     if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 32) {
         const uint32_t bit = 1u << (unsigned)dev;
         if ((s_carveout_done.load(std::memory_order_relaxed) & bit) == 0u) {
             cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-            const bool capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+            const bool capturing = (cudaStreamIsCapturing(stream, &cap_status) != cudaSuccess ||
                                     cap_status != cudaStreamCaptureStatusNone);
             if (!capturing) {
-                const cudaError_t e1 = cudaFuncSetAttribute(
-                    k_tq_moe_w1_grouped<KB1>, cudaFuncAttributePreferredSharedMemoryCarveout,
-                    cudaSharedmemCarveoutMaxShared);
-                const cudaError_t e2 = cudaFuncSetAttribute(
-                    k_tq_moe_w2_grouped<KB2>, cudaFuncAttributePreferredSharedMemoryCarveout,
-                    cudaSharedmemCarveoutMaxShared);
-                const cudaError_t e3 = cudaFuncSetAttribute(
-                    k_tq_moe_w1_grouped_imma<KB1>, cudaFuncAttributePreferredSharedMemoryCarveout,
-                    cudaSharedmemCarveoutMaxShared);
-                const cudaError_t e4 = cudaFuncSetAttribute(
-                    k_tq_moe_w2_grouped_imma<KB2>, cudaFuncAttributePreferredSharedMemoryCarveout,
-                    cudaSharedmemCarveoutMaxShared);
-                const cudaError_t e5 = cudaFuncSetAttribute(
-                    k_tq_moe_w1_grouped_1tok<KB1>, cudaFuncAttributePreferredSharedMemoryCarveout,
-                    cudaSharedmemCarveoutMaxShared);
-                const cudaError_t e6 = cudaFuncSetAttribute(
-                    k_tq_moe_w2_grouped_1tok<KB2>, cudaFuncAttributePreferredSharedMemoryCarveout,
-                    cudaSharedmemCarveoutMaxShared);
-                const cudaError_t e7 = cudaFuncSetAttribute(
-                    k_tq_moe_w1_grouped_fast<KB1>, cudaFuncAttributePreferredSharedMemoryCarveout,
-                    cudaSharedmemCarveoutMaxShared);
-                if (e1 == cudaSuccess && e2 == cudaSuccess && e3 == cudaSuccess && e4 == cudaSuccess &&
-                    e5 == cudaSuccess && e6 == cudaSuccess && e7 == cudaSuccess) {
-                    s_carveout_done.fetch_or(bit, std::memory_order_relaxed);
-                } else {
-                    (void)cudaGetLastError();
+                const cudaError_t errs[] = {
+                    cudaFuncSetAttribute(k_tq_moe_w1_grouped<KB1>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared),
+                    cudaFuncSetAttribute(k_tq_moe_w2_grouped<KB2>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared),
+                    cudaFuncSetAttribute(k_tq_moe_w1_grouped_imma<KB1>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared),
+                    cudaFuncSetAttribute(k_tq_moe_w2_grouped_imma<KB2>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared),
+                    cudaFuncSetAttribute(k_tq_moe_w1_grouped_1tok<KB1>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared),
+                    cudaFuncSetAttribute(k_tq_moe_w2_grouped_1tok<KB2>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared),
+                    cudaFuncSetAttribute(k_tq_moe_w1_grouped_fast<KB1>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared),
+                    cudaFuncSetAttribute(k_tq_moe_w1_grouped_tex<KB1, 4, 3, true, false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxL1),
+                    cudaFuncSetAttribute(k_tq_moe_w1_grouped_tex<KB1, 4, 3, true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxL1),
+                    cudaFuncSetAttribute(k_tq_moe_w2_grouped_tex<KB2, 4, 3, true>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxL1),
+                    cudaFuncSetAttribute(k_tq_moe_w1_grouped_tex<KB1, 4, 2, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxL1),
+                    cudaFuncSetAttribute(k_tq_moe_w1_grouped_tex<KB1, 4, 2, false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxL1),
+                    cudaFuncSetAttribute(k_tq_moe_w2_grouped_tex<KB2, 4, 2, false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxL1),
+                };
+                // Mark attempted even if any attribute call failed so unsupported devices
+                // do not repeat failing cudaFuncSetAttribute calls on every dispatch.
+                s_carveout_done.fetch_or(bit, std::memory_order_relaxed);
+                for (cudaError_t e : errs) {
+                    if (e != cudaSuccess) {
+                        (void)cudaGetLastError();
+                        break;
+                    }
                 }
             }
         }
@@ -1313,12 +1851,17 @@ void nc_tq_experts_gpu_grouped_impl(
     }
 #endif
 
+#if !defined(STRATA_USE_HIP)
+    const int dp4a_dev = dev;
+#else
+    const int dp4a_dev = -1;
+#endif
     nc_tq_experts_gpu_grouped_dp4a_impl<KB1, KB2>(
         latent_in, n_tokens, d_groups, n_groups, total_tasks,
         d_group_tok_ids, d_group_weights,
         latent_act_scratch, grouped_latent_scratch, inter_act_scratch, latent_accum,
         latent_dim, inter_dim, clamp_scale,
-        had_w1, d_had_w1_signs, had_w2, d_had_w2_signs, stream);
+        had_w1, d_had_w1_signs, had_w2, d_had_w2_signs, stream, false, dp4a_dev);
 }
 
 template <int KB1, int KB2>
@@ -1355,6 +1898,16 @@ NcTqDispatch nc_tq_resolve_dispatch(NcQuantType w1_qtype, NcQuantType w2_qtype) 
 
 uint64_t nc_tq_imma_launches() noexcept { return s_tq_imma_launches.load(std::memory_order_relaxed); }
 uint64_t nc_tq_fast_launches() noexcept { return s_tq_fast_launches.load(std::memory_order_relaxed); }
+uint64_t nc_tq_tex_launches() noexcept { return s_tq_tex_launches.load(std::memory_order_relaxed); }
+void nc_tq_set_tex_override(int mode) noexcept { s_tq_tex_override.store(mode, std::memory_order_relaxed); }
+bool nc_tq_tex_cache_ready(int dev) noexcept {
+#if defined(STRATA_USE_HIP)
+    (void)dev;
+    return false;
+#else
+    return tq_lut_tex_cache().is_ready(dev);
+#endif
+}
 
 void nc_tq_experts_gpu_batched(
     const __nv_bfloat16* latent_in, int n_tokens,
@@ -1383,6 +1936,10 @@ void nc_tq_experts_gpu_batched(
                  had_w1, d_had_w1_signs, had_w2, d_had_w2_signs, stream);
 }
 
+// Preconditions on d_groups[0..n_groups-1]:
+//  - Every group has count >= 1.
+//  - If total_tasks == n_groups, every group has count == 1.
+//  - If n_tokens <= 4, no group has count > 4.
 void nc_tq_experts_gpu_grouped(
     const __nv_bfloat16* latent_in, int n_tokens,
     const GpuExpertGroup* d_groups, int n_groups, int total_tasks,
@@ -1437,7 +1994,7 @@ void nc_tq_experts_gpu_grouped_ref(
             d_group_tok_ids, d_group_weights,
             latent_act_scratch, grouped_latent_scratch, inter_act_scratch, latent_accum,
             latent_dim, inter_dim, clamp_scale,
-            had_w1, d_had_w1_signs, had_w2, d_had_w2_signs, stream, true);
+            had_w1, d_had_w1_signs, had_w2, d_had_w2_signs, stream, true, -1);
     }
     return;
 #else
@@ -1446,7 +2003,7 @@ void nc_tq_experts_gpu_grouped_ref(
            d_group_tok_ids, d_group_weights,
            latent_act_scratch, grouped_latent_scratch, inter_act_scratch, latent_accum,
            latent_dim, inter_dim, clamp_scale,
-           had_w1, d_had_w1_signs, had_w2, d_had_w2_signs, stream, true);
+           had_w1, d_had_w1_signs, had_w2, d_had_w2_signs, stream, true, -1);
     };
     switch ((k1 << 4) | k2) {
         case (6 << 4) | 6: call(&nc_tq_experts_gpu_grouped_dp4a_impl<6, 6>); return;

@@ -68,6 +68,10 @@ void nc_tq_experts_gpu_batched(
     NcQuantType w1_qtype = NcQuantType::TQ2_T,
     NcQuantType w2_qtype = NcQuantType::TQ2_T);
 
+// Preconditions on d_groups[0..n_groups-1]:
+//  - Every group has count >= 1.
+//  - If total_tasks == n_groups, every group has count == 1.
+//  - If n_tokens <= 4, no group has count > 4.
 void nc_tq_experts_gpu_grouped(
     const __nv_bfloat16* latent_in, int n_tokens,
     const GpuExpertGroup* d_groups, int n_groups, int total_tasks,

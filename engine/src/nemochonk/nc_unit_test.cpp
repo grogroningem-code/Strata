@@ -13,6 +13,7 @@
 #include "nc_http_server.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <climits>
@@ -24,6 +25,7 @@
 #include <functional>
 #include <random>
 #include <set>
+#include <thread>
 #include <vector>
 
 #if defined(_WIN32)
@@ -2013,10 +2015,17 @@ static bool test_gpu_sampling() {
 
 namespace strata::nemochonk {
 uint64_t nc_tq_fast_launches() noexcept;
+uint64_t nc_tq_tex_launches() noexcept;
+void nc_tq_set_tex_override(int mode) noexcept;
+bool nc_tq_tex_cache_ready(int dev) noexcept;
 }
 
 static bool test_tq_fast_decode_bitexact_and_bench() {
     bool ok = true;
+    struct TexOvGuard {
+        TexOvGuard() { strata::nemochonk::nc_tq_set_tex_override(0); }
+        ~TexOvGuard() { strata::nemochonk::nc_tq_set_tex_override(-1); }
+    } tex_ov_guard;
     auto chk = [&](cudaError_t ce, const char* what) -> bool {
         if (ce != cudaSuccess) {
             std::fprintf(stderr, "[FAIL] tq_fast CUDA error at %s: %s\n", what, cudaGetErrorString(ce));
@@ -2316,6 +2325,574 @@ static bool test_tq_fast_decode_bitexact_and_bench() {
     std::printf("[%s] TQ fast decode bit-exact parity (%d checks, fast_hits=%llu)\n",
                 ok ? "PASS" : "FAIL", checks, (unsigned long long)fast_hits);
     return ok;
+}
+
+static bool test_tq_tex_grouped_parity() {
+#if defined(STRATA_USE_HIP)
+    std::printf("[SKIP] test_tq_tex_grouped_parity (HIP build)\n");
+    return true;
+#else
+    bool ok = true;
+    auto chk = [&](cudaError_t ce, const char* what) -> bool {
+        if (ce != cudaSuccess) {
+            std::fprintf(stderr, "[FAIL] tq_tex CUDA error at %s: %s\n", what, cudaGetErrorString(ce));
+            ok = false;
+            return false;
+        }
+        return true;
+    };
+
+    const char* env_fast = std::getenv("STRATA_NC_TQ_FAST");
+    const bool fast_enabled = !(env_fast && env_fast[0] == '0' && env_fast[1] == '\0');
+
+    struct TexOverrideReset {
+        ~TexOverrideReset() { strata::nemochonk::nc_tq_set_tex_override(-1); }
+    } reset_guard;
+
+    // Tolerance floor for multi-group W2 atomicAdd re-association when multiple reference runs
+    // happen to schedule identically (measured jitter == 0): 16 * FLT_EPSILON * max(1, max|ref|)
+    // (~1.9e-6 * scale), covering up to ~12 summed float32 expert contributions while staying
+    // ~1000x below any wrong-LUT, wrong-token, or omitted-token error.
+    auto w2_tol_from_jitter = [](float max_ref_jitter, float max_abs_val) -> float {
+        const float floor_tol = 16.0f * std::numeric_limits<float>::epsilon() * std::max(1.0f, max_abs_val);
+        return std::max(floor_tol, 4.0f * max_ref_jitter);
+    };
+
+    int checks = 0;
+    uint64_t tex_hits = 0;
+    float worst_w2_diff = 0.0f;
+
+    // 1. Run two-thread first-setup race test FIRST (before any other test initializes device 0).
+    //    Assert cache is not yet set up on device 0, then race two threads into first setup on dev 0.
+    //    If 2+ devices exist, also run a second pass concurrently across devices {0, 1}.
+    if (strata::nemochonk::nc_tq_tex_cache_ready(0)) {
+        std::fprintf(stderr, "[FAIL] tq_tex cache on device 0 was already initialized before first-setup race test\n");
+        ok = false;
+    }
+
+    auto run_two_thread_race = [&](int dev0, int dev1, const char* label) {
+        strata::nemochonk::nc_tq_set_tex_override(1);
+        const int devs[2] = {dev0, dev1};
+        constexpr int REPS = 4;
+        constexpr int REF_RUNS = 4;
+        std::atomic<int> ready{0};
+        std::atomic<bool> thr_ok{true};
+        const uint64_t t0 = strata::nemochonk::nc_tq_tex_launches();
+
+        auto worker = [&](int tid) {
+            struct ReadyGuard {
+                std::atomic<int>& r;
+                bool signaled = false;
+                void signal() { if (!signaled) { signaled = true; r.fetch_add(1, std::memory_order_acq_rel); } }
+                ~ReadyGuard() { signal(); }
+            } rguard{ready};
+            const int dev = devs[tid];
+            if (cudaSetDevice(dev) != cudaSuccess) { thr_ok.store(false); return; }
+            cudaStream_t st = nullptr;
+            if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess) { thr_ok.store(false); return; }
+            const int L = 256, I = 256, rows = 4;
+            const size_t l_cs = nc_act_img_col_bytes(L), i_cs = nc_act_img_col_bytes(I);
+            const size_t w1b = (size_t)I * (size_t)(L >> 7) * 34u;
+            const size_t w2b = (size_t)L * (size_t)(I >> 7) * 34u;
+            const size_t exp_b = w1b + w2b;
+            const int sizes[4] = {1, 2, 3, 4};
+            const int tot = 10;
+
+            std::mt19937 trng(0x51A7A000u + (uint32_t)(tid * 17 + dev));
+            std::vector<uint8_t> hexp((size_t)4 * exp_b);
+            for (int e = 0; e < 4; ++e) {
+                fill_valid_tq(hexp.data() + (size_t)e * exp_b,       NcQuantType::TQ2_T, I, L, trng);
+                fill_valid_tq(hexp.data() + (size_t)e * exp_b + w1b, NcQuantType::TQ2_T, L, I, trng);
+            }
+            std::vector<__nv_bfloat16> hlat((size_t)rows * L);
+            std::normal_distribution<float> dnd(0.0f, 0.5f);
+            for (auto& v : hlat) v = __float2bfloat16(dnd(trng));
+
+            uint8_t *t_exp = nullptr, *t_lq8 = nullptr, *t_glq8 = nullptr, *t_iref = nullptr, *t_inew = nullptr;
+            __nv_bfloat16* t_lat = nullptr;
+            float *t_aref = nullptr, *t_anew = nullptr, *t_wt = nullptr;
+            GpuExpertGroup* t_grps = nullptr;
+            int32_t* t_tok = nullptr;
+            bool aok =
+                cudaMalloc(&t_exp, hexp.size()) == cudaSuccess &&
+                cudaMalloc(&t_lat, hlat.size() * sizeof(__nv_bfloat16)) == cudaSuccess &&
+                cudaMalloc(&t_lq8, (size_t)rows * l_cs) == cudaSuccess &&
+                cudaMalloc(&t_glq8, (size_t)tot * l_cs) == cudaSuccess &&
+                cudaMalloc(&t_iref, (size_t)tot * i_cs) == cudaSuccess &&
+                cudaMalloc(&t_inew, (size_t)tot * i_cs) == cudaSuccess &&
+                cudaMalloc(&t_aref, (size_t)rows * L * sizeof(float)) == cudaSuccess &&
+                cudaMalloc(&t_anew, (size_t)rows * L * sizeof(float)) == cudaSuccess &&
+                cudaMalloc(&t_grps, 4u * sizeof(GpuExpertGroup)) == cudaSuccess &&
+                cudaMalloc(&t_tok, (size_t)tot * sizeof(int32_t)) == cudaSuccess &&
+                cudaMalloc(&t_wt, (size_t)tot * sizeof(float)) == cudaSuccess;
+
+            if (aok) {
+                std::vector<GpuExpertGroup> hg(4);
+                std::vector<int32_t> ht;
+                std::vector<float> hw;
+                int off = 0;
+                for (int g = 0; g < 4; ++g) {
+                    const uint8_t* b = t_exp + (size_t)g * exp_b;
+                    hg[(size_t)g] = GpuExpertGroup{b, nullptr, b + w1b, nullptr, off, sizes[g]};
+                    for (int j = 0; j < sizes[g]; ++j) {
+                        ht.push_back((g + j) % rows);
+                        hw.push_back(0.15f + 0.03f * (float)g);
+                    }
+                    off += sizes[g];
+                }
+                aok &= cudaMemcpyAsync(t_exp, hexp.data(), hexp.size(), cudaMemcpyHostToDevice, st) == cudaSuccess;
+                aok &= cudaMemcpyAsync(t_lat, hlat.data(), hlat.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, st) == cudaSuccess;
+                aok &= cudaMemcpyAsync(t_grps, hg.data(), hg.size() * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice, st) == cudaSuccess;
+                aok &= cudaMemcpyAsync(t_tok, ht.data(), ht.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st) == cudaSuccess;
+                aok &= cudaMemcpyAsync(t_wt, hw.data(), hw.size() * sizeof(float), cudaMemcpyHostToDevice, st) == cudaSuccess;
+
+                // Measure reference output and atomicAdd jitter over REF_RUNS runs before racing.
+                std::vector<uint8_t> hir((size_t)tot * i_cs), hin((size_t)tot * i_cs);
+                std::vector<float> har_min((size_t)rows * L,  std::numeric_limits<float>::infinity());
+                std::vector<float> har_max((size_t)rows * L, -std::numeric_limits<float>::infinity());
+                std::vector<float> har0((size_t)rows * L), hart((size_t)rows * L), han((size_t)rows * L);
+                for (int r = 0; r < REF_RUNS && aok; ++r) {
+                    aok &= cudaMemsetAsync(t_aref, 0, (size_t)rows * L * sizeof(float), st) == cudaSuccess;
+                    nc_tq_experts_gpu_grouped_ref(t_lat, rows, t_grps, 4, tot, t_tok, t_wt,
+                                                  t_lq8, t_glq8, t_iref, t_aref, L, I, 16.0f,
+                                                  false, nullptr, false, nullptr, st,
+                                                  NcQuantType::TQ2_T, NcQuantType::TQ2_T);
+                    aok &= cudaGetLastError() == cudaSuccess;
+                    aok &= cudaStreamSynchronize(st) == cudaSuccess;
+                    aok &= cudaMemcpy(hart.data(), t_aref, hart.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+                    if (r == 0) {
+                        har0 = hart;
+                        aok &= cudaMemcpy(hir.data(), t_iref, hir.size(), cudaMemcpyDeviceToHost) == cudaSuccess;
+                    }
+                    for (size_t i = 0; i < hart.size(); ++i) {
+                        if (!std::isfinite(hart[i])) aok = false;
+                        har_min[i] = std::min(har_min[i], hart[i]);
+                        har_max[i] = std::max(har_max[i], hart[i]);
+                    }
+                }
+                float ref_jitter = 0.0f;
+                float max_abs = 0.0f;
+                for (size_t i = 0; i < har0.size(); ++i) {
+                    ref_jitter = std::max(ref_jitter, har_max[i] - har_min[i]);
+                    max_abs = std::max(max_abs, std::fabs(har0[i]));
+                }
+                const float tol = w2_tol_from_jitter(ref_jitter, max_abs);
+
+                // Synchronize both threads so they race into TqLutTexCache::get on first setup.
+                rguard.signal();
+                while (ready.load(std::memory_order_acquire) < 2) {
+                    std::this_thread::yield();
+                }
+
+                for (int rep = 0; rep < REPS && aok; ++rep) {
+                    aok &= cudaMemsetAsync(t_inew, 0x5A, (size_t)tot * i_cs, st) == cudaSuccess;
+                    aok &= cudaMemsetAsync(t_anew, 0, (size_t)rows * L * sizeof(float), st) == cudaSuccess;
+                    nc_tq_experts_gpu_grouped(t_lat, rows, t_grps, 4, tot, t_tok, t_wt,
+                                              t_lq8, t_glq8, t_inew, t_anew, L, I, 16.0f,
+                                              false, nullptr, false, nullptr, st,
+                                              NcQuantType::TQ2_T, NcQuantType::TQ2_T);
+                    aok &= cudaGetLastError() == cudaSuccess;
+                    aok &= cudaStreamSynchronize(st) == cudaSuccess;
+                    aok &= cudaMemcpy(hin.data(), t_inew, hin.size(), cudaMemcpyDeviceToHost) == cudaSuccess;
+                    aok &= cudaMemcpy(han.data(), t_anew, han.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+                    if (std::memcmp(hir.data(), hin.data(), hir.size()) != 0) aok = false;
+                    for (size_t i = 0; i < har0.size(); ++i) {
+                        if (!std::isfinite(han[i]) || std::fabs(har0[i] - han[i]) > tol) aok = false;
+                    }
+                }
+            }
+            if (t_exp) (void)cudaFree(t_exp);
+            if (t_lat) (void)cudaFree(t_lat);
+            if (t_lq8) (void)cudaFree(t_lq8);
+            if (t_glq8) (void)cudaFree(t_glq8);
+            if (t_iref) (void)cudaFree(t_iref);
+            if (t_inew) (void)cudaFree(t_inew);
+            if (t_aref) (void)cudaFree(t_aref);
+            if (t_anew) (void)cudaFree(t_anew);
+            if (t_grps) (void)cudaFree(t_grps);
+            if (t_tok) (void)cudaFree(t_tok);
+            if (t_wt) (void)cudaFree(t_wt);
+            (void)cudaStreamDestroy(st);
+            if (!aok) thr_ok.store(false);
+        };
+
+        std::thread th0(worker, 0), th1(worker, 1);
+        th0.join();
+        th1.join();
+        (void)cudaSetDevice(0);
+        const uint64_t dt = strata::nemochonk::nc_tq_tex_launches() - t0;
+        tex_hits += dt;
+        if (!thr_ok.load()) {
+            std::fprintf(stderr, "[FAIL] tq_tex two-thread race test failed (%s, devs=%d,%d)\n", label, dev0, dev1);
+            ok = false;
+        }
+        if (fast_enabled && dt < (uint64_t)(2 * REPS)) {
+            std::fprintf(stderr, "[FAIL] tq_tex two-thread race test (%s) expected >=%d TEX launches, got %llu\n",
+                         label, 2 * REPS, (unsigned long long)dt);
+            ok = false;
+        }
+        checks++;
+    };
+
+    {
+        int ndev = 1;
+        (void)cudaGetDeviceCount(&ndev);
+        run_two_thread_race(0, 0, "same_dev_first_setup");
+        if (fast_enabled && !strata::nemochonk::nc_tq_tex_cache_ready(0)) {
+            std::fprintf(stderr, "[FAIL] tq_tex cache on device 0 not ready after first-setup race test\n");
+            ok = false;
+        }
+        if (ndev >= 2) {
+            run_two_thread_race(0, 1, "two_dev_concurrent");
+        }
+    }
+
+    const int dims[][2] = {
+        {768, 768},    // nblk=6 (rem=2 on both L and I)
+        {640, 640},    // nblk=5 (rem=1 on both L and I)
+        {384, 384},    // nblk=3 (rem=3 on both L and I)
+        {256, 256},    // nblk=2 (rem=2 only, nblk_full=0)
+        {1024, 640},   // L=1024 forces gathered latents (group_tok_ids==nullptr), I=640 has rem=1
+    };
+    const std::pair<NcQuantType, NcQuantType> qpairs[] = {
+        {NcQuantType::TQ2_T, NcQuantType::TQ2_T},
+        {NcQuantType::TQK6,  NcQuantType::TQK6},
+        {NcQuantType::TQK7,  NcQuantType::TQK7},
+        {NcQuantType::TQK6,  NcQuantType::TQ2_T},
+    };
+
+    constexpr int MAX_L = 1024;
+    constexpr int MAX_I = 768;
+    constexpr int MAX_TOK = 8;
+    constexpr int MAX_GRPS = 12;
+    constexpr int MAX_TASKS = 32;
+    const size_t max_l_cs = nc_act_img_col_bytes(MAX_L);
+    const size_t max_i_cs = nc_act_img_col_bytes(MAX_I);
+    const size_t max_blk  = 2u + 4u * 8u;
+    const size_t max_w1b  = (size_t)MAX_I * (size_t)(MAX_L >> 7) * max_blk;
+    const size_t max_w2b  = (size_t)MAX_L * (size_t)(MAX_I >> 7) * max_blk;
+    const size_t max_exp_b = max_w1b + max_w2b;
+
+    __nv_bfloat16* d_lat = nullptr;
+    uint8_t* d_lat_q8 = nullptr;
+    uint8_t* d_glat_q8 = nullptr;
+    uint8_t* d_inter_ref = nullptr;
+    uint8_t* d_inter_new = nullptr;
+    float* d_acc_ref = nullptr;
+    float* d_acc_new = nullptr;
+    GpuExpertGroup* d_grps = nullptr;
+    int32_t* d_tok = nullptr;
+    float* d_wt = nullptr;
+    uint8_t* d_exps = nullptr;
+    float* d_had_w1 = nullptr;
+    float* d_had_w2 = nullptr;
+
+    bool alloc_ok =
+        chk(cudaMalloc(&d_lat, (size_t)MAX_TOK * MAX_L * sizeof(__nv_bfloat16)), "malloc d_lat") &&
+        chk(cudaMalloc(&d_lat_q8, (size_t)MAX_TOK * max_l_cs), "malloc d_lat_q8") &&
+        chk(cudaMalloc(&d_glat_q8, (size_t)MAX_TASKS * max_l_cs), "malloc d_glat_q8") &&
+        chk(cudaMalloc(&d_inter_ref, (size_t)MAX_TASKS * max_i_cs), "malloc d_inter_ref") &&
+        chk(cudaMalloc(&d_inter_new, (size_t)MAX_TASKS * max_i_cs), "malloc d_inter_new") &&
+        chk(cudaMalloc(&d_acc_ref, (size_t)MAX_TOK * MAX_L * sizeof(float)), "malloc d_acc_ref") &&
+        chk(cudaMalloc(&d_acc_new, (size_t)MAX_TOK * MAX_L * sizeof(float)), "malloc d_acc_new") &&
+        chk(cudaMalloc(&d_grps, (size_t)MAX_GRPS * sizeof(GpuExpertGroup)), "malloc d_grps") &&
+        chk(cudaMalloc(&d_tok, (size_t)MAX_TASKS * sizeof(int32_t)), "malloc d_tok") &&
+        chk(cudaMalloc(&d_wt, (size_t)MAX_TASKS * sizeof(float)), "malloc d_wt") &&
+        chk(cudaMalloc(&d_exps, (size_t)MAX_GRPS * max_exp_b), "malloc d_exps") &&
+        chk(cudaMalloc(&d_had_w1, (size_t)MAX_L * sizeof(float)), "malloc d_had_w1") &&
+        chk(cudaMalloc(&d_had_w2, (size_t)MAX_I * sizeof(float)), "malloc d_had_w2");
+
+    std::mt19937 rng(0x7E57C0DEu);
+    std::normal_distribution<float> ndist(0.0f, 0.5f);
+    std::uniform_real_distribution<float> wdist(0.05f, 0.35f);
+
+    if (alloc_ok) {
+        std::vector<__nv_bfloat16> h_lat((size_t)MAX_TOK * MAX_L);
+        for (auto& v : h_lat) v = __float2bfloat16(ndist(rng));
+        chk(cudaMemcpy(d_lat, h_lat.data(), h_lat.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "h2d lat");
+
+        std::vector<float> h_s1(MAX_L), h_s2(MAX_I);
+        for (auto& s : h_s1) s = (rng() & 1u) ? 1.0f : -1.0f;
+        for (auto& s : h_s2) s = (rng() & 1u) ? 1.0f : -1.0f;
+        chk(cudaMemcpy(d_had_w1, h_s1.data(), h_s1.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d had_w1");
+        chk(cudaMemcpy(d_had_w2, h_s2.data(), h_s2.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d had_w2");
+
+        auto upload_experts = [&](int L, int I, NcQuantType q1, NcQuantType q2, int n_exp,
+                                  size_t& out_w1b, size_t& out_exp_b) -> bool {
+            const int kb1 = nc_qtype_tq_kbits(q1), kb2 = nc_qtype_tq_kbits(q2);
+            out_w1b = (size_t)I * (size_t)(L >> 7) * (2u + 4u * (size_t)kb1);
+            const size_t w2b = (size_t)L * (size_t)(I >> 7) * (2u + 4u * (size_t)kb2);
+            out_exp_b = out_w1b + w2b;
+            std::vector<uint8_t> h_exps((size_t)n_exp * out_exp_b);
+            for (int e = 0; e < n_exp; ++e) {
+                fill_valid_tq(h_exps.data() + (size_t)e * out_exp_b,           q1, I, L, rng);
+                fill_valid_tq(h_exps.data() + (size_t)e * out_exp_b + out_w1b, q2, L, I, rng);
+            }
+            return chk(cudaMemcpy(d_exps, h_exps.data(), h_exps.size(), cudaMemcpyHostToDevice), "h2d exps");
+        };
+
+        auto run_case = [&](int L, int I, NcQuantType q1, NcQuantType q2, int rows,
+                            const std::vector<GpuExpertGroup>& hgrps,
+                            const std::vector<int32_t>& htok,
+                            const std::vector<float>& hwt,
+                            int had_cfg, bool expect_tex_hit, bool require_exact_w2,
+                            const char* tag) {
+            const int n_grps = (int)hgrps.size();
+            const int tot    = (int)htok.size();
+            const size_t i_cs = nc_act_img_col_bytes(I);
+            const bool had_w1 = (had_cfg != 0);
+            const bool had_w2 = (had_cfg != 0);
+            const float* s1 = (had_cfg == 2) ? d_had_w1 : nullptr;
+            const float* s2 = (had_cfg == 2) ? d_had_w2 : nullptr;
+            const int ref_runs = require_exact_w2 ? 1 : 4;
+
+            if (!chk(cudaMemcpy(d_grps, hgrps.data(), (size_t)n_grps * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice), "h2d grps")) return;
+            if (!chk(cudaMemcpy(d_tok, htok.data(), (size_t)tot * sizeof(int32_t), cudaMemcpyHostToDevice), "h2d tok")) return;
+            if (!chk(cudaMemcpy(d_wt, hwt.data(), (size_t)tot * sizeof(float), cudaMemcpyHostToDevice), "h2d wt")) return;
+
+            std::vector<uint8_t> hi_ref((size_t)tot * i_cs), hi_new((size_t)tot * i_cs);
+            std::vector<float> ha_ref0((size_t)rows * L), ha_reft((size_t)rows * L), ha_new((size_t)rows * L);
+            std::vector<float> ha_min((size_t)rows * L,  std::numeric_limits<float>::infinity());
+            std::vector<float> ha_max((size_t)rows * L, -std::numeric_limits<float>::infinity());
+            size_t ref_nonfinite = 0;
+
+            for (int r = 0; r < ref_runs; ++r) {
+                if (!chk(cudaMemset(d_inter_ref, 0xA5, (size_t)tot * i_cs), "poison inter_ref")) return;
+                if (!chk(cudaMemset(d_acc_ref, 0, (size_t)rows * L * sizeof(float)), "zero ref")) return;
+                nc_tq_experts_gpu_grouped_ref(d_lat, rows, d_grps, n_grps, tot, d_tok, d_wt,
+                                              d_lat_q8, d_glat_q8, d_inter_ref, d_acc_ref,
+                                              L, I, 16.0f, had_w1, s1, had_w2, s2, nullptr, q1, q2);
+                if (!chk(cudaGetLastError(), "ref launch")) return;
+                if (!chk(cudaDeviceSynchronize(), "ref sync")) return;
+                if (!chk(cudaMemcpy(ha_reft.data(), d_acc_ref, ha_reft.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h ref")) return;
+                if (r == 0) {
+                    ha_ref0 = ha_reft;
+                    if (!chk(cudaMemcpy(hi_ref.data(), d_inter_ref, hi_ref.size(), cudaMemcpyDeviceToHost), "d2h inter_ref")) return;
+                }
+                for (size_t i = 0; i < ha_reft.size(); ++i) {
+                    if (!std::isfinite(ha_reft[i])) {
+                        ref_nonfinite++;
+                    } else {
+                        ha_min[i] = std::min(ha_min[i], ha_reft[i]);
+                        ha_max[i] = std::max(ha_max[i], ha_reft[i]);
+                    }
+                }
+            }
+
+            if (!chk(cudaMemset(d_inter_new, 0x5A, (size_t)tot * i_cs), "poison inter_new")) return;
+            if (!chk(cudaMemset(d_acc_new, 0, (size_t)rows * L * sizeof(float)), "zero new")) return;
+            const uint64_t t0 = strata::nemochonk::nc_tq_tex_launches();
+            nc_tq_experts_gpu_grouped(d_lat, rows, d_grps, n_grps, tot, d_tok, d_wt,
+                                      d_lat_q8, d_glat_q8, d_inter_new, d_acc_new,
+                                      L, I, 16.0f, had_w1, s1, had_w2, s2, nullptr, q1, q2);
+            if (!chk(cudaGetLastError(), "tex launch")) return;
+            const uint64_t dt = strata::nemochonk::nc_tq_tex_launches() - t0;
+            tex_hits += dt;
+
+            if (fast_enabled && expect_tex_hit && dt == 0) {
+                std::fprintf(stderr, "[FAIL] tq_tex expected TEX kernel launch on %s (L=%d I=%d)\n", tag, L, I);
+                ok = false;
+            }
+            if ((!fast_enabled || !expect_tex_hit) && dt != 0) {
+                std::fprintf(stderr, "[FAIL] tq_tex unexpected TEX kernel launch on %s (L=%d I=%d)\n", tag, L, I);
+                ok = false;
+            }
+
+            if (!chk(cudaDeviceSynchronize(), "new sync")) return;
+            if (!chk(cudaMemcpy(hi_new.data(), d_inter_new, hi_new.size(), cudaMemcpyDeviceToHost), "d2h inter_new")) return;
+            if (!chk(cudaMemcpy(ha_new.data(), d_acc_new, ha_new.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h new")) return;
+
+            if (std::memcmp(hi_ref.data(), hi_new.data(), hi_ref.size()) != 0) {
+                std::fprintf(stderr, "[FAIL] tq_tex W1 not bit-exact (%s,%s) L=%d I=%d %s had=%d\n",
+                             nc_qtype_name(q1), nc_qtype_name(q2), L, I, tag, had_cfg);
+                ok = false;
+            }
+
+            size_t new_nonfinite = 0;
+            float max_ref_jitter = 0.0f;
+            float max_abs_val = 0.0f;
+            float max_diff = 0.0f;
+            for (size_t i = 0; i < ha_ref0.size(); ++i) {
+                if (!std::isfinite(ha_new[i])) {
+                    new_nonfinite++;
+                    continue;
+                }
+                if (std::isfinite(ha_ref0[i])) {
+                    max_abs_val = std::max(max_abs_val, std::fabs(ha_ref0[i]));
+                    if (ref_runs > 1) {
+                        max_ref_jitter = std::max(max_ref_jitter, ha_max[i] - ha_min[i]);
+                    }
+                    max_diff = std::max(max_diff, std::fabs(ha_ref0[i] - ha_new[i]));
+                }
+            }
+            if (ref_nonfinite > 0 || new_nonfinite > 0) {
+                std::fprintf(stderr, "[FAIL] tq_tex non-finite W2 values (%s,%s) L=%d I=%d %s had=%d ref_bad=%zu new_bad=%zu\n",
+                             nc_qtype_name(q1), nc_qtype_name(q2), L, I, tag, had_cfg, ref_nonfinite, new_nonfinite);
+                ok = false;
+                checks++;
+                return;
+            }
+            worst_w2_diff = std::max(worst_w2_diff, max_diff);
+            const float tol = w2_tol_from_jitter(max_ref_jitter, max_abs_val);
+            if (require_exact_w2 ? (std::memcmp(ha_ref0.data(), ha_new.data(), ha_ref0.size() * sizeof(float)) != 0)
+                                 : (max_diff > tol)) {
+                std::fprintf(stderr, "[FAIL] tq_tex W2 mismatch (%s,%s) L=%d I=%d %s had=%d diff=%.6g jitter=%.6g tol=%.6g exact=%d\n",
+                             nc_qtype_name(q1), nc_qtype_name(q2), L, I, tag, had_cfg, max_diff, max_ref_jitter, tol, (int)require_exact_w2);
+                ok = false;
+            }
+            checks++;
+        };
+
+        // 2. Verify default switch position (override=-1): ON for sm_75..sm_79, OFF elsewhere
+        //    (respecting STRATA_NC_TQ_TEX if explicitly set in the environment).
+        if (ok) {
+            size_t w1b = 0, exp_b = 0;
+            if (upload_experts(256, 256, NcQuantType::TQ2_T, NcQuantType::TQ2_T, 1, w1b, exp_b)) {
+                int maj = 0, min = 0;
+                (void)cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, 0);
+                (void)cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, 0);
+                const int sm = maj * 10 + min;
+                const char* env_tex = std::getenv("STRATA_NC_TQ_TEX");
+                bool expect_default_on = (sm >= 75 && sm <= 79);
+                if (env_tex && env_tex[0] == '0' && env_tex[1] == '\0') expect_default_on = false;
+                if (env_tex && env_tex[0] == '1' && env_tex[1] == '\0') expect_default_on = true;
+
+                strata::nemochonk::nc_tq_set_tex_override(-1);
+                std::vector<GpuExpertGroup> hg = { GpuExpertGroup{d_exps, nullptr, d_exps + w1b, nullptr, 0, 1} };
+                std::vector<int32_t> ht = {1};
+                std::vector<float> hw = {0.2f};
+                run_case(256, 256, NcQuantType::TQ2_T, NcQuantType::TQ2_T, 2, hg, ht, hw, 0,
+                         expect_default_on, true, "default_arch_switch");
+            }
+        }
+
+        // 3. Force TEX path on even on sm_89+ GPUs (still bypassed if STRATA_NC_TQ_FAST=0).
+        strata::nemochonk::nc_tq_set_tex_override(1);
+
+        for (const auto& dm : dims) {
+            const int L = dm[0], I = dm[1];
+            for (const auto& qp : qpairs) {
+                if (!ok) break;
+                const NcQuantType q1 = qp.first, q2 = qp.second;
+                const int n_exp = 6;
+                size_t w1b = 0, exp_b = 0;
+                if (!upload_experts(L, I, q1, q2, n_exp, w1b, exp_b)) break;
+
+                // Group sizes 1, 2, 3, 4 individually (single group -> bit-exact W1 and W2).
+                // had_cfg=0 hits FastCommon=true (when L<=768); had_cfg=1,2 hit FastCommon=false.
+                // Use non-identity token IDs (gs=1 uses tok=1 of 2 rows; gs=2..4 reversed) to catch wrong-token bugs.
+                for (int gs = 1; gs <= 4 && ok; ++gs) {
+                    const int rows = (gs == 1) ? 2 : gs;
+                    std::vector<GpuExpertGroup> hg = { GpuExpertGroup{d_exps, nullptr, d_exps + w1b, nullptr, 0, gs} };
+                    std::vector<int32_t> ht(gs);
+                    std::vector<float> hw(gs);
+                    for (int t = 0; t < gs; ++t) {
+                        ht[(size_t)t] = (gs == 1) ? 1 : (gs - 1 - t);
+                        hw[(size_t)t] = wdist(rng);
+                    }
+                    char tag[24];
+                    std::snprintf(tag, sizeof(tag), "grp_%d", gs);
+                    for (int had_cfg = 0; had_cfg < 3 && ok; ++had_cfg) {
+                        run_case(L, I, q1, q2, rows, hg, ht, hw, had_cfg, true, true, tag);
+                    }
+                }
+
+                // Mixed group sizes 1, 2, 3, 4 in one call (rows=4 -> TEX mt path; at L=1024 also tests group_tok_ids==nullptr).
+                if (ok) {
+                    const int sizes[] = {1, 2, 3, 4, 1, 2};
+                    std::vector<GpuExpertGroup> hg;
+                    std::vector<int32_t> ht;
+                    std::vector<float> hw;
+                    int off = 0;
+                    for (int g = 0; g < 6; ++g) {
+                        const uint8_t* b = d_exps + (size_t)(g % n_exp) * exp_b;
+                        hg.push_back(GpuExpertGroup{b, nullptr, b + w1b, nullptr, off, sizes[g]});
+                        for (int j = 0; j < sizes[g]; ++j) {
+                            ht.push_back((g + j) % 4);
+                            hw.push_back(wdist(rng));
+                        }
+                        off += sizes[g];
+                    }
+                    run_case(L, I, q1, q2, 4, hg, ht, hw, 0, true, false, "mixed_1234_fast");
+                    run_case(L, I, q1, q2, 4, hg, ht, hw, 2, true, false, "mixed_1234_had");
+                }
+
+                // 1-tok groups with deranged token IDs (ht[g] != g for all g; 1 group per token -> bit-exact W1 and W2).
+                // At L<=768 exercises direct gather with permuted group_tok_ids; at L=1024 exercises group_tok_ids==nullptr.
+                if (ok) {
+                    const int perm6[6] = {4, 3, 5, 0, 2, 1};
+                    std::vector<GpuExpertGroup> hg;
+                    std::vector<int32_t> ht(6);
+                    std::vector<float> hw(6);
+                    for (int g = 0; g < 6; ++g) {
+                        const uint8_t* b = d_exps + (size_t)(g % n_exp) * exp_b;
+                        hg.push_back(GpuExpertGroup{b, nullptr, b + w1b, nullptr, g, 1});
+                        ht[(size_t)g] = perm6[g];
+                        hw[(size_t)g] = wdist(rng);
+                    }
+                    run_case(L, I, q1, q2, 6, hg, ht, hw, 0, true, true, "1tok_perm_6_fast");
+                    run_case(L, I, q1, q2, 6, hg, ht, hw, 2, true, true, "1tok_perm_6_had");
+                }
+
+                // Mixed small + large groups (5+ tokens, rows=6 -> stays on present kernels, no TEX launch).
+                // Multiple groups add into each token via atomicAdd, so W2 uses jitter-derived tolerance.
+                if (ok) {
+                    const int sizes[] = {1, 3, 5, 6};
+                    std::vector<GpuExpertGroup> hg;
+                    std::vector<int32_t> ht;
+                    std::vector<float> hw;
+                    int off = 0;
+                    for (int g = 0; g < 4; ++g) {
+                        const uint8_t* b = d_exps + (size_t)(g % n_exp) * exp_b;
+                        hg.push_back(GpuExpertGroup{b, nullptr, b + w1b, nullptr, off, sizes[g]});
+                        for (int j = 0; j < sizes[g]; ++j) {
+                            ht.push_back(j % 6);
+                            hw.push_back(wdist(rng));
+                        }
+                        off += sizes[g];
+                    }
+                    run_case(L, I, q1, q2, 6, hg, ht, hw, 1, false, false, "mixed_5plus");
+                }
+            }
+        }
+
+        // 4. Verify override=0 disables TEX launches cleanly (upload fresh TQ2_T/TQ2_T experts of size 256x256).
+        if (ok) {
+            size_t w1b = 0, exp_b = 0;
+            if (upload_experts(256, 256, NcQuantType::TQ2_T, NcQuantType::TQ2_T, 1, w1b, exp_b)) {
+                strata::nemochonk::nc_tq_set_tex_override(0);
+                std::vector<GpuExpertGroup> hg = { GpuExpertGroup{d_exps, nullptr, d_exps + w1b, nullptr, 0, 1} };
+                std::vector<int32_t> ht = {1};
+                std::vector<float> hw = {0.2f};
+                run_case(256, 256, NcQuantType::TQ2_T, NcQuantType::TQ2_T, 2, hg, ht, hw, 0, false, true, "tex_off");
+                strata::nemochonk::nc_tq_set_tex_override(1);
+            }
+        }
+    }
+
+    if (fast_enabled && tex_hits == 0) {
+        std::fprintf(stderr, "[FAIL] tq_tex kernel never ran (tex_hits=0)\n");
+        ok = false;
+    }
+
+    if (d_lat) chk(cudaFree(d_lat), "free d_lat");
+    if (d_lat_q8) chk(cudaFree(d_lat_q8), "free d_lat_q8");
+    if (d_glat_q8) chk(cudaFree(d_glat_q8), "free d_glat_q8");
+    if (d_inter_ref) chk(cudaFree(d_inter_ref), "free d_inter_ref");
+    if (d_inter_new) chk(cudaFree(d_inter_new), "free d_inter_new");
+    if (d_acc_ref) chk(cudaFree(d_acc_ref), "free d_acc_ref");
+    if (d_acc_new) chk(cudaFree(d_acc_new), "free d_acc_new");
+    if (d_grps) chk(cudaFree(d_grps), "free d_grps");
+    if (d_tok) chk(cudaFree(d_tok), "free d_tok");
+    if (d_wt) chk(cudaFree(d_wt), "free d_wt");
+    if (d_exps) chk(cudaFree(d_exps), "free d_exps");
+    if (d_had_w1) chk(cudaFree(d_had_w1), "free d_had_w1");
+    if (d_had_w2) chk(cudaFree(d_had_w2), "free d_had_w2");
+
+    std::printf("[%s] test_tq_tex_grouped_parity (checks=%d, tex_hits=%llu, max_w2_diff=%.2e)\n",
+                ok ? "PASS" : "FAIL", checks, (unsigned long long)tex_hits, worst_w2_diff);
+    return ok;
+#endif
 }
 
 static bool test_gpu_filter_cpu_sample_parity() {
@@ -6527,6 +7104,7 @@ int main(int argc, char** argv) {
     ok &= test_eprof_peer_interleave_placement();
     ok &= test_gpu_sampling();
     ok &= test_gpu_filter_cpu_sample_parity();
+    ok &= test_tq_tex_grouped_parity();
     ok &= test_forward_batch_gpu_filter_parity();
     ok &= test_gumbel_top_draw_clamp();
     ok &= test_mxfp4_tc_grouped_parity();

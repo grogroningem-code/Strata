@@ -557,6 +557,452 @@ __device__ __forceinline__ void warp_dot_tq_r2_fast(const uint8_t* w0, const uin
     }
 }
 
+#if !defined(STRATA_USE_HIP)
+// Compiler barrier keeping texture fetches scheduled ahead of shared-memory LUT loads.
+__device__ __forceinline__ void tq_tex_fence() {
+    asm volatile("" ::: "memory");
+}
+
+// Extract 4x 15-bit trellis states + block scales for R rows in parallel (KB in {6, 7, 8}).
+template <int KB, int R>
+__device__ __forceinline__ void tq_extract_st_rows(const uint8_t* const (&blk)[R],
+                                                   int l,
+                                                   int prev_lane,
+                                                   bool active,
+                                                   float (&dw)[R],
+                                                   uint32_t (&st)[R][4]) {
+    if constexpr (KB == 8) {
+        uint32_t w01[R], w23[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            w01[r] = 0u;
+            w23[r] = 0u;
+            dw[r]  = 0.0f;
+        }
+        if (active) {
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const uint16_t dh = __ldg(reinterpret_cast<const uint16_t*>(blk[r]));
+                const uint16_t* qs = reinterpret_cast<const uint16_t*>(blk[r] + 2);
+                w01[r] = (uint32_t)__ldg(qs + 2 * l + 0);
+                w23[r] = (uint32_t)__ldg(qs + 2 * l + 1);
+                dw[r]  = __half2float(__ushort_as_half(dh)) * TQ_LUT_I8_SCALE;
+            }
+        }
+        uint32_t pv[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            pv[r] = __shfl_sync(0xFFFFFFFFu, w23[r] >> 8, prev_lane);
+        }
+        if (!active) return;
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            st[r][0] = ((pv[r] << 8) | (w01[r] & 0xFFu)) & 0x7FFFu;
+            st[r][1] = __byte_perm(w01[r], 0u,     0x2201u) & 0x7FFFu;
+            st[r][2] = __byte_perm(w01[r], w23[r], 0x2214u) & 0x7FFFu;
+            st[r][3] = __byte_perm(w23[r], 0u,     0x2201u) & 0x7FFFu;
+        }
+    } else {
+        constexpr int NH = 2 * KB;
+        uint32_t u01[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            u01[r] = 0u;
+            dw[r]  = 0.0f;
+        }
+        if (active) {
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const uint16_t dh = __ldg(reinterpret_cast<const uint16_t*>(blk[r]));
+                const uint16_t* qs = reinterpret_cast<const uint16_t*>(blk[r] + 2);
+                const uint32_t u0 = (uint32_t)__ldg(qs + l);
+                const uint32_t u1 = (l < NH - 8) ? (uint32_t)__ldg(qs + 8 + l) : 0u;
+                u01[r] = u0 | (u1 << 16);
+                dw[r]  = __half2float(__ushort_as_half(dh)) * TQ_LUT_I8_SCALE;
+            }
+        }
+        const int off_lo = (28 - 4 * l) * KB;
+        const int h0 = off_lo >> 4;
+        const int h1 = (h0 + 1 < NH) ? (h0 + 1) : (h0 + 1 - NH);
+        const int h2 = (h0 + 2 < NH) ? (h0 + 2) : (h0 + 2 - NH);
+        const int base_lane = prev_lane & ~7;
+        uint32_t p0[R], p1[R], p2[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            p0[r] = __shfl_sync(0xFFFFFFFFu, u01[r], base_lane | (h0 & 7));
+            p1[r] = __shfl_sync(0xFFFFFFFFu, u01[r], base_lane | (h1 & 7));
+            p2[r] = __shfl_sync(0xFFFFFFFFu, u01[r], base_lane | (h2 & 7));
+        }
+        if (!active) return;
+        const int sh0 = off_lo - (h0 << 4);
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint64_t b48 =
+                ((uint64_t)((h0 < 8) ? (p0[r] & 0xFFFFu) : (p0[r] >> 16))) |
+                ((uint64_t)((h1 < 8) ? (p1[r] & 0xFFFFu) : (p1[r] >> 16)) << 16) |
+                ((uint64_t)((h2 < 8) ? (p2[r] & 0xFFFFu) : (p2[r] >> 16)) << 32);
+            st[r][3] = (uint32_t)(b48 >> (sh0 + 0 * KB)) & 0x7FFFu;
+            st[r][2] = (uint32_t)(b48 >> (sh0 + 1 * KB)) & 0x7FFFu;
+            st[r][1] = (uint32_t)(b48 >> (sh0 + 2 * KB)) & 0x7FFFu;
+            st[r][0] = (uint32_t)(b48 >> (sh0 + 3 * KB)) & 0x7FFFu;
+        }
+    }
+}
+
+// Single-token TEX/SMEM split LUT evaluation: issues TexN/8 tex1Dfetch calls BEFORE SMEM loads,
+// separated by tq_tex_fence(), and consumes texture results last so TEX and LSU overlap.
+template <int R, int TexN>
+__device__ __forceinline__ void tq_eval_rows_tex(const uint32_t (&st)[R][4],
+                                                 const int4& qa,
+                                                 const uint16_t* __restrict__ s16,
+                                                 cudaTextureObject_t tex16,
+                                                 int (&dot)[R]) {
+    constexpr int S = 8 - TexN;
+    constexpr int TV_N = (TexN > 0) ? TexN : 1;
+    const int qv[4] = {qa.x, qa.y, qa.z, qa.w};
+    uint32_t idx[R][8];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        dot[r] = 0;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t x = st[r][k] * 0x9e3779b1u;
+            idx[r][2 * k + 0] = x >> 21;
+            idx[r][2 * k + 1] = (x >> 10) & 2047u;
+        }
+    }
+    uint16_t tv[R][TV_N];
+    uint16_t shalf[R];
+    if constexpr (TexN > 0) {
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            #pragma unroll
+            for (int m = 0; m < TexN; ++m) {
+                tv[r][m] = tex1Dfetch<uint16_t>(tex16, (int)idx[r][S + m]);
+            }
+        }
+        tq_tex_fence();
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            if (2 * k + 1 < S) {
+                const int w = (int)((uint32_t)s16[idx[r][2 * k]] | ((uint32_t)s16[idx[r][2 * k + 1]] << 16));
+                dot[r] = STRATA_DP4A(w, qv[k], dot[r]);
+            } else if (2 * k < S) {
+                shalf[r] = s16[idx[r][2 * k]];
+            }
+        }
+    }
+    if constexpr (TexN > 0) {
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                if (2 * k < S && 2 * k + 1 >= S) {
+                    const int w = (int)((uint32_t)shalf[r] | ((uint32_t)tv[r][0] << 16));
+                    dot[r] = STRATA_DP4A(w, qv[k], dot[r]);
+                } else if (2 * k >= S) {
+                    const int t0 = (2 * k >= S && (2 * k - S) < TV_N) ? (2 * k - S) : 0;
+                    const int t1 = (2 * k + 1 >= S && (2 * k + 1 - S) < TV_N) ? (2 * k + 1 - S) : 0;
+                    const int w = (int)((uint32_t)tv[r][t0] | ((uint32_t)tv[r][t1] << 16));
+                    dot[r] = STRATA_DP4A(w, qv[k], dot[r]);
+                }
+            }
+        }
+    }
+}
+
+// Multi-token TEX/SMEM split LUT decode into w4[R][4] (decode once, reuse across 1..4 tokens).
+template <int R, int TexN>
+__device__ __forceinline__ void tq_decode_w4_tex(const uint32_t (&st)[R][4],
+                                                 const uint16_t* __restrict__ s16,
+                                                 cudaTextureObject_t tex16,
+                                                 int (&w4)[R][4]) {
+    constexpr int S = 8 - TexN;
+    constexpr int TV_N = (TexN > 0) ? TexN : 1;
+    uint32_t idx[R][8];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t x = st[r][k] * 0x9e3779b1u;
+            idx[r][2 * k + 0] = x >> 21;
+            idx[r][2 * k + 1] = (x >> 10) & 2047u;
+        }
+    }
+    uint16_t tv[R][TV_N];
+    uint16_t shalf[R];
+    if constexpr (TexN > 0) {
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            #pragma unroll
+            for (int m = 0; m < TexN; ++m) {
+                tv[r][m] = tex1Dfetch<uint16_t>(tex16, (int)idx[r][S + m]);
+            }
+        }
+        tq_tex_fence();
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            if (2 * k + 1 < S) {
+                w4[r][k] = (int)((uint32_t)s16[idx[r][2 * k]] | ((uint32_t)s16[idx[r][2 * k + 1]] << 16));
+            } else if (2 * k < S) {
+                shalf[r] = s16[idx[r][2 * k]];
+            }
+        }
+    }
+    if constexpr (TexN > 0) {
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                if (2 * k < S && 2 * k + 1 >= S) {
+                    w4[r][k] = (int)((uint32_t)shalf[r] | ((uint32_t)tv[r][0] << 16));
+                } else if (2 * k >= S) {
+                    const int t0 = (2 * k >= S && (2 * k - S) < TV_N) ? (2 * k - S) : 0;
+                    const int t1 = (2 * k + 1 >= S && (2 * k + 1 - S) < TV_N) ? (2 * k + 1 - S) : 0;
+                    w4[r][k] = (int)((uint32_t)tv[r][t0] | ((uint32_t)tv[r][t1] << 16));
+                }
+            }
+        }
+    }
+}
+
+// Single-token warp dot with TEX/SMEM split (positive even R, KB in {6, 7, 8}).
+template <int KB, int R, int TexN>
+__device__ __forceinline__ void warp_dot_tq_tex(const uint8_t* const (&w)[R],
+                                                int K,
+                                                const uint16_t* __restrict__ s16,
+                                                cudaTextureObject_t tex16,
+                                                const uint8_t* __restrict__ xb,
+                                                int lane,
+                                                float (&acc)[R]) {
+    static_assert(R > 0 && (R % 2) == 0, "warp_dot_tq_tex requires positive even R");
+    static_assert(TexN >= 0 && TexN <= 8, "warp_dot_tq_tex requires TexN in [0, 8]");
+    constexpr size_t BLK_BYTES = 2u + 4u * (size_t)KB;
+    const int nblk      = K >> 7;
+    const int nblk_full = nblk & ~3;
+    const int rem       = nblk & 3;
+    const int b_lane    = lane >> 3;
+    const int l         = lane & 7;
+    const int prev_lane = (lane & ~7) | ((l + 7) & 7);
+
+    #pragma unroll 1
+    for (int b0 = 0; b0 < nblk_full; b0 += 4) {
+        const int b      = b0 + b_lane;
+        const int qblk   = (b << 2) + (l >> 1);
+        const int q8_off = (b << 7) + (l << 4);
+        const int4  qa   = __ldg(reinterpret_cast<const int4*>(xb + q8_off));
+        const float da   = __ldg(reinterpret_cast<const float*>(xb + K) + qblk);
+        const size_t off = (size_t)b * BLK_BYTES;
+
+        const uint8_t* blks[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) blks[r] = w[r] + off;
+        float dw[R];
+        uint32_t st[R][4];
+        tq_extract_st_rows<KB, R>(blks, l, prev_lane, true, dw, st);
+
+        int dot[R];
+        tq_eval_rows_tex<R, TexN>(st, qa, s16, tex16, dot);
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            acc[r] += (dw[r] * da) * (float)dot[r];
+        }
+    }
+
+    if (rem == 2) {
+        const int b      = nblk_full + (b_lane & 1);
+        const int qblk   = (b << 2) + (l >> 1);
+        const int q8_off = (b << 7) + (l << 4);
+        const int4  qa   = __ldg(reinterpret_cast<const int4*>(xb + q8_off));
+        const float da   = __ldg(reinterpret_cast<const float*>(xb + K) + qblk);
+        #pragma unroll
+        for (int p = 0; p < R; p += 2) {
+            const uint8_t* blk1[1] = { ((b_lane < 2) ? w[p] : w[p + 1]) + (size_t)b * BLK_BYTES };
+            float dw1[1];
+            uint32_t st1[1][4];
+            tq_extract_st_rows<KB, 1>(blk1, l, prev_lane, true, dw1, st1);
+            int dot1[1];
+            tq_eval_rows_tex<1, TexN>(st1, qa, s16, tex16, dot1);
+            const float s0 = dw1[0] * da;
+            const float s1 = __shfl_xor_sync(0xFFFFFFFFu, s0, 16);
+            const int   i1 = __shfl_xor_sync(0xFFFFFFFFu, dot1[0], 16);
+            if (b_lane < 2) {
+                acc[p + 0] += s0 * (float)dot1[0];
+                acc[p + 1] += s1 * (float)i1;
+            }
+        }
+        return;
+    }
+
+    if (rem > 0) {
+        const int b = nblk_full + b_lane;
+        const bool active = (b < nblk);
+        const int qblk   = (b << 2) + (l >> 1);
+        const int q8_off = (b << 7) + (l << 4);
+        const size_t off = (size_t)b * BLK_BYTES;
+        const uint8_t* blks[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) blks[r] = active ? (w[r] + off) : nullptr;
+        float dw[R];
+        uint32_t st[R][4];
+        tq_extract_st_rows<KB, R>(blks, l, prev_lane, active, dw, st);
+        if (active) {
+            const int4  qa = __ldg(reinterpret_cast<const int4*>(xb + q8_off));
+            const float da = __ldg(reinterpret_cast<const float*>(xb + K) + qblk);
+            int dot[R];
+            tq_eval_rows_tex<R, TexN>(st, qa, s16, tex16, dot);
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                acc[r] += (dw[r] * da) * (float)dot[r];
+            }
+        }
+    }
+}
+
+// Multi-token (1..4 tokens/group) warp dot with TEX/SMEM split (decode once, reuse across tokens).
+// Uses fixed unrolled 4-token loops so acc[R][4] and ids[4] stay strictly in registers (0 stack frame).
+template <int KB, int R, int TexN>
+__device__ __forceinline__ void warp_dot_tq_mt_tex(const uint8_t* const (&w)[R],
+                                                   int K,
+                                                   const uint16_t* __restrict__ s16,
+                                                   cudaTextureObject_t tex16,
+                                                   const uint8_t* __restrict__ img,
+                                                   size_t cs,
+                                                   const int (&ids)[4],
+                                                   int cnt,
+                                                   int lane,
+                                                   float (&acc)[R][4]) {
+    static_assert(R > 0 && (R % 2) == 0, "warp_dot_tq_mt_tex requires positive even R");
+    static_assert(TexN >= 0 && TexN <= 8, "warp_dot_tq_mt_tex requires TexN in [0, 8]");
+    constexpr size_t BLK_BYTES = 2u + 4u * (size_t)KB;
+    const int nblk      = K >> 7;
+    const int nblk_full = nblk & ~3;
+    const int rem       = nblk & 3;
+    const int b_lane    = lane >> 3;
+    const int l         = lane & 7;
+    const int prev_lane = (lane & ~7) | ((l + 7) & 7);
+
+    #pragma unroll 1
+    for (int b0 = 0; b0 < nblk_full; b0 += 4) {
+        const int b      = b0 + b_lane;
+        const int qblk   = (b << 2) + (l >> 1);
+        const int q8_off = (b << 7) + (l << 4);
+        const size_t off = (size_t)b * BLK_BYTES;
+
+        const uint8_t* blks[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) blks[r] = w[r] + off;
+        float dw[R];
+        uint32_t st[R][4];
+        tq_extract_st_rows<KB, R>(blks, l, prev_lane, true, dw, st);
+
+        int w4[R][4];
+        tq_decode_w4_tex<R, TexN>(st, s16, tex16, w4);
+
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            if (t < cnt) {
+                const uint8_t* xb = img + (size_t)ids[t] * cs;
+                const int4  qa = __ldg(reinterpret_cast<const int4*>(xb + q8_off));
+                const float da = __ldg(reinterpret_cast<const float*>(xb + K) + qblk);
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    int s = STRATA_DP4A(w4[r][0], qa.x, 0);
+                    s = STRATA_DP4A(w4[r][1], qa.y, s);
+                    s = STRATA_DP4A(w4[r][2], qa.z, s);
+                    s = STRATA_DP4A(w4[r][3], qa.w, s);
+                    acc[r][t] += (dw[r] * da) * (float)s;
+                }
+            }
+        }
+    }
+
+    if (rem == 2) {
+        const int b      = nblk_full + (b_lane & 1);
+        const int qblk   = (b << 2) + (l >> 1);
+        const int q8_off = (b << 7) + (l << 4);
+        // Load qa/da once per token and reuse across all R/2 row pairs (only 1 row of w4/st1 is live here).
+        int4  qa_rem[4] = {};
+        float da_rem[4] = {};
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            if (t < cnt) {
+                const uint8_t* xb = img + (size_t)ids[t] * cs;
+                qa_rem[t] = __ldg(reinterpret_cast<const int4*>(xb + q8_off));
+                da_rem[t] = __ldg(reinterpret_cast<const float*>(xb + K) + qblk);
+            }
+        }
+        #pragma unroll
+        for (int p = 0; p < R; p += 2) {
+            const uint8_t* blk1[1] = { ((b_lane < 2) ? w[p] : w[p + 1]) + (size_t)b * BLK_BYTES };
+            float dw1[1];
+            uint32_t st1[1][4];
+            tq_extract_st_rows<KB, 1>(blk1, l, prev_lane, true, dw1, st1);
+            int w4[1][4];
+            tq_decode_w4_tex<1, TexN>(st1, s16, tex16, w4);
+
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                if (t < cnt) {
+                    int i0 = STRATA_DP4A(w4[0][0], qa_rem[t].x, 0);
+                    i0 = STRATA_DP4A(w4[0][1], qa_rem[t].y, i0);
+                    i0 = STRATA_DP4A(w4[0][2], qa_rem[t].z, i0);
+                    i0 = STRATA_DP4A(w4[0][3], qa_rem[t].w, i0);
+                    const float s0 = dw1[0] * da_rem[t];
+                    const float s1 = __shfl_xor_sync(0xFFFFFFFFu, s0, 16);
+                    const int   i1 = __shfl_xor_sync(0xFFFFFFFFu, i0, 16);
+                    if (b_lane < 2) {
+                        acc[p + 0][t] += s0 * (float)i0;
+                        acc[p + 1][t] += s1 * (float)i1;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (rem > 0) {
+        const int b = nblk_full + b_lane;
+        const bool active = (b < nblk);
+        const int qblk   = (b << 2) + (l >> 1);
+        const int q8_off = (b << 7) + (l << 4);
+        const size_t off = (size_t)b * BLK_BYTES;
+        const uint8_t* blks[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) blks[r] = active ? (w[r] + off) : nullptr;
+        float dw[R];
+        uint32_t st[R][4];
+        tq_extract_st_rows<KB, R>(blks, l, prev_lane, active, dw, st);
+        if (active) {
+            int w4[R][4];
+            tq_decode_w4_tex<R, TexN>(st, s16, tex16, w4);
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                if (t < cnt) {
+                    const uint8_t* xb = img + (size_t)ids[t] * cs;
+                    const int4  qa = __ldg(reinterpret_cast<const int4*>(xb + q8_off));
+                    const float da = __ldg(reinterpret_cast<const float*>(xb + K) + qblk);
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        int s = STRATA_DP4A(w4[r][0], qa.x, 0);
+                        s = STRATA_DP4A(w4[r][1], qa.y, s);
+                        s = STRATA_DP4A(w4[r][2], qa.z, s);
+                        s = STRATA_DP4A(w4[r][3], qa.w, s);
+                        acc[r][t] += (dw[r] * da) * (float)s;
+                    }
+                }
+            }
+        }
+    }
+}
+#endif  // !defined(STRATA_USE_HIP)
+
 // Reference (pre-optimization) warp dot retained strictly for unit-test parity verification.
 template <int NC, int R, bool Smem = false>
 __device__ __forceinline__ void warp_dot_tq2_t_ref(const uint8_t* const (&wr)[R],
