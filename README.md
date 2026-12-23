@@ -1,304 +1,236 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
-    <img src="app/host/public/brand/strata-lockup-light.svg" alt="Strata" width="340">
-  </picture>
-</p>
+# NemoChonk Gyro on Strata
 
-<h3 align="center">Run powerful AI on your own computer.</h3>
-<p align="center">Chat, code and work with images, locally.</p>
+This fork of [Strata](https://github.com/Niko1221/Strata) runs agentionai's Gyro quants of NemoChonk Nano 95B-A7B, a mixture-of-experts model whose original files take 63 GB. Gyro-M-Fast fits on two 22 GB cards; Gyro-S runs on a single 16 GB laptop card.
 
-<p align="center">
-  <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
-  <a href="#hardware">Hardware</a> · <a href="#tools">Tools</a> ·
-  <a href="#help">Help</a> · <a href="#support-strata">Support</a>
-</p>
+| File | Hardware | Chats at once | Writing, tokens/s, all chats together |
+|---|---|---:|---:|
+| Gyro-M-Fast | 2x RTX 2080 Ti 22 GB, Linux | 1 | 104 |
+| Gyro-M-Fast | 2x RTX 2080 Ti 22 GB, Linux | 8 | 315 |
+| Gyro-S | RTX 4090 Laptop 16 GB, Windows, 58% of the experts on the card | 1 | 107 |
 
-<p align="center">
-  <a href="https://github.com/Niko1221/Strata/releases/latest"><img src="https://img.shields.io/github/v/release/Niko1221/Strata?label=download&color=0ab887" alt="Download Strata"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Niko1221/Strata" alt="MIT license"></a>
-  <a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor-EA4AAA?logo=githubsponsors&logoColor=fff" alt="Sponsor Strata on GitHub Sponsors"></a>
-  <a href="https://buymeacoffee.com/strataengine"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=000" alt="Support Strata on Buy Me a Coffee"></a>
-</p>
+All without a drafter. Both machines read long prompts at about 2,500 to 2,700 tokens/s with one chat.
 
-<p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
+It's experimental. The code starts from Strata commit 1503ce9f3 rather than the newest release, nobody upstream has reviewed it, and it needs an NVIDIA card. Looking for the normal Strata app with its installer and the other models? That's [Niko1221/Strata](https://github.com/Niko1221/Strata).
 
-**Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
+## What this fork adds
 
-## NemoChonk Gyro on Windows: about 107 tokens/s on a 16 GB laptop card
+| Feature | Flag | Default |
+|---|---|---|
+| Gyro-M-Fast and Gyro-S files | `--model FILE.gguf` | |
+| KVarN compression of the chat memory, 5 or 6 bits | `--kv kvarn65`, `kvarn56`, `kvarn5` | off |
+| Compressed search index, 8 bits or 5-bit KVarN | `--kv-idx q8`, `kvarn5` | off |
+| Part of the chat memory in normal RAM | `--kv-resident 32768` | off |
+| Up to 8 chats at once | `--parallel 8` | 1 |
+| Two cards working at the same time | `--gpus 2 --pipeline 1 --split 21` | off |
+| Drafting with an MTP file | `--mtp 1 --mtp-gguf FILE` | off |
+| [Thinking guard](#thinking-guard) against endless reasoning | `--think-budget 8192` | off |
+| Missing experts computed on the card, not the processor | automatic from about 20 GB/s PCIe | on |
+| Experts beside the mixer on a second stream | `STRATA_NC_EXPERT_STREAM` | on for RTX 20 |
+| Fewer kernel launches under Windows | `--cuda-graph 1` | off |
 
-This fork adds agentionai's Gyro quants of NemoChonk Nano 95B-A7B to Strata. Everything below this section is the original Strata README, and its installer does not include the Gyro code.
+`--help` lists the rest. The server speaks the OpenAI API at `/v1/chat/completions`, with streaming and tool calls, and takes pictures if you pass a vision file with `--mmproj`.
 
-Measured on an RTX 4090 Laptop (16 GB) with 32 GB of DDR5-6800 and Windows 11, Gyro-S, one chat, no drafter:
+## Build
 
-| What | Version of 22 December | Now |
-|---|---:|---:|
-| Writing, short prompts | 49.8 tokens/s | 106.6 to 107.3 tokens/s |
-| Writing after a 48,000-token prompt | not measured | 96.6 to 96.7 tokens/s |
-| Reading a 48,000-token prompt | not measured | 2,522 to 2,536 tokens/s |
-| Reading 16,000-token prompts | 1,000 and 1,664 tokens/s | 2,086 to 2,590 tokens/s |
+There's no ready-made program to download. You need CMake 3.24, Ninja, a C++ compiler and the CUDA Toolkit. Set `75` for RTX 20 cards, `86` for RTX 30, `89` for RTX 40.
 
-The new writing speed is the average over eight different prose prompts, in four runs, three of them with a build an hour older than this one. The old one is the average of 10 answers, prose and code. Both use `--cuda-graph 1`; the old version without it wrote 32.9 tokens/s.
+    git clone --depth 1 https://github.com/grogroningem-code/Strata.git
+    cd Strata
+    cmake -S engine/src/nemochonk -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=75
+    ninja -C build strata-nemochonk nc_unit_test
+    ./build/nc_unit_test
 
-1. Install Visual Studio with the C++ workload, the CUDA Toolkit, CMake 3.24 or newer, Ninja and Git.
-2. Open the "x64 Native Tools Command Prompt for VS" and build. `89` is for RTX 40 cards; use `86` for RTX 30 or `75` for RTX 20.
+On Windows, do this in the "x64 Native Tools Command Prompt for VS". The model files are on [Hugging Face](https://huggingface.co/agentionai/NemoChonk-Nano-95B-A7B-Preview-Gyro-GGUF).
 
-   ```bat
-   git clone --depth 1 -b nemochonk-gyro https://github.com/grogroningem-code/Strata.git
-   cd Strata
-   cmake -S engine/src/nemochonk -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89
-   ninja -C build strata-nemochonk nc_unit_test
-   build\nc_unit_test.exe
-   ```
+## Run
 
-3. Download `NemoChonk-Nano-95B-A7B-Gyro-S.gguf` from [agentionai on Hugging Face](https://huggingface.co/agentionai/NemoChonk-Nano-95B-A7B-Preview-Gyro-GGUF).
-4. Close programs that use the graphics card, then start the server:
+### Two 22 GB cards, eight chats
 
-   ```bat
-   build\strata-nemochonk.exe --model NemoChonk-Nano-95B-A7B-Gyro-S.gguf --port 8080 --gpus 1 --parallel 1 --ctx 163840 --cuda-graph 1 --kv kvarn65 --kv-idx q8 --kv-resident 32768 --reasoning none --temp 1 --top-p 1 --min-p 0.005
-   ```
+    ./build/strata-nemochonk --model NemoChonk-Nano-95B-A7B-Gyro-M-Fast.gguf --port 8080 --gpus 2 --pipeline 1 --split 21 --kv kvarn65 --kv-idx q8 --kv-resident 32768 --parallel 8 --ctx 400000 --reasoning none --temp 1 --top-p 1 --min-p 0.005
 
-   It answers on `http://127.0.0.1:8080/v1` like the OpenAI API.
+Each chat can grow to 400,000 tokens. All experts stay on the cards. `--reasoning none` turns thinking off; use `low`, `high` or `max` to turn it on.
 
-5. Chat for a few minutes, then restart the server once. **The 107 needs this step.** The engine counts which experts your chats use and saves the counts next to the model, in a file ending in `.eprof`, at most once a minute. The next start loads the busiest experts onto the card first. My runs used a file learned from 16 other prompts (12 prose, 4 code).
+### One 16 GB card, Windows
 
-**Where the speed comes from.** The model doesn't fit on a 16 GB card: 296 of the 512 experts in each layer do, and the rest wait in normal memory. The old version computed a missing expert on the processor, at about 0.7 ms each. Now five processor threads copy it to the card, which computes it, and each one costs about 0.18 ms. `--cuda-graph 1` still matters under Windows, because it starts hundreds of small GPU jobs with a few calls.
+    build\strata-nemochonk.exe --model NemoChonk-Nano-95B-A7B-Gyro-S.gguf --port 8080 --gpus 1 --parallel 1 --ctx 163840 --cuda-graph 1 --kv kvarn65 --kv-idx q8 --kv-resident 32768 --reasoning none --temp 1 --top-p 1 --min-p 0.005
 
-Prompts need no extra setting any more. The engine measures the PCIe speed at startup and picks the piece size itself; leave out `--chunk` and `STRATA_PCIE_COLD_PREFILL`, which the earlier version of this page recommended.
+Close programs that use the graphics card first. Then chat for a few minutes and restart the server once. **The 107 needs that restart:** the engine counts which experts your chats use, saves the counts next to the model in a file ending in `.eprof`, and loads the busiest experts first at the next start. My runs used a file learned from 16 other prompts (12 prose, 4 code).
 
 If you get less:
 
-- Send one chat at a time. All numbers here are for one chat with `--parallel 1`. With more seats the flag still works while a single chat is writing, but I haven't measured that on this laptop.
+- Send one chat at a time. I haven't measured several on this laptop.
 - Look for `--cuda-graph: coalesced decode / verify segments and T=1 experts run as CUDA graphs` in the startup log. Without that line the flag is off.
-- Look for `eprof=1` in the `Loaded in` line. `eprof=0` means there is no saved expert file yet.
+- Look for `eprof=1` in the `Loaded in` line; `eprof=0` means there's no saved expert file yet.
 - Check `experts=... (296/512 slots/MoE = 57.8%)`. More free card memory means more experts on the card.
 - `cold-expert GPU prefill ON, decode(T<=8) ON` should follow the PCIe probe, which showed 23.8 GB/s here. I haven't tried a slower link.
 
-I haven't compared the answers of `--cuda-graph 1` with the default on the full model; the unit tests do it on a small one. A script checked the answers of the speed runs for broken or foreign characters and found none; that's no quality benchmark. More settings and limits: [NEMOCHONK-GYRO.md](NEMOCHONK-GYRO.md).
+## Thinking guard
 
-## Models
+With thinking on, this model can go round in circles for thousands of tokens. The guard is off unless you set it, and works in up to three stages:
 
-We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.
+    --reasoning high --think-budget 8192 --think-nudge 400 --think-revisit "2400:I keep going back and forth on this. What I already have points to" --think-revisit "5000:I already decided this, and repeating the analysis won't change it. So my answer is"
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b></summary>
+- `--think-revisit N:TEXT` watches for sentences that start with "wait", "actually", "let me re-check" and the like. After N thinking tokens and five more of those, it writes TEXT into the model's thoughts and lets it carry on. You can give several stages. `--think-revisit-count` changes the five; `--think-revisit-phrases "A|B"` replaces the word list.
+- `--think-budget N` is the limit. When `--think-nudge` tokens are left (400 by default), the engine writes one reminder, "That is enough checking. The option that holds up best is", so the model can finish its thought. `--think-nudge-msg` changes the text.
+- At the limit it writes "I'll settle on that and answer now." and closes the thinking (`--think-end-msg`).
 
-| Pack | Size | Made for |
-| --- | --- | --- |
-| **Strata Compact** | 11.49 GB | 12 GiB graphics card |
-| **Strata Balanced** | 22.64 GB | 24 GiB graphics card |
-| **Strata Ultra** | 28.08 GB | 32 GiB graphics card |
+The engine inserts text only after a finished line or sentence, waiting at most about 200 tokens for one. End your texts mid-sentence and without a trailing space, so the model continues them. A request can set its own limit with `reasoning_budget_tokens`; `0` turns the guard off for that request. The guard works in the server (`--port`) only. It can't be combined with drafting: the engine refuses to start with both flags, and with drafting on it ignores a limit set in a request.
 
-**Unsloth:** UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS.
+I tested the first version on Gyro-M-Fast with a limit of 1,200 tokens and high reasoning. On 48 hard picture questions it cut the average thinking (geometric mean) from 2,314 to 1,129 tokens and the longest from 13,076 to 1,360, with 30 right answers instead of 28. Ordinary tasks didn't suffer:
 
-Every pack starts on a 6 GiB graphics card or a Mac with 16 GiB, and runs faster with more memory.
+| Tasks right | Without | With |
+|---|---:|---:|
+| Math, 24 | 24 | 24 |
+| Knowledge, 24 | 23 | 24 |
+| Code, 24 | 23 | 23 |
+| Tool calls, 6 | 6 | 6 |
 
-[Strata packs on Hugging Face](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata)
+This is the second version. It adds `--think-revisit` and more room to finish, passes its unit tests, and hasn't run on the full model yet.
 
-</details>
+## Drafting (MTP)
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.8-Flash-Next</b></summary>
+    --mtp 1 --mtp-gguf MTP-FILE.gguf --mtp-depth 3 --mtp-draft-p-min 0.8 --mtp-draft-vocab LIST.bin
 
-| Provider | Choices |
-| --- | --- |
-| **ISTA-DASLab · recommended** | Q2\_0, IQ2\_XS, IQ3\_XXS, IQ3\_S. [Coder: IQ1\_M](docs/MODELS.md#coder) for coding. |
-| **Unsloth** | UD-IQ4\_XS, UD-Q4\_K\_XL, UD-Q5\_K\_XL, UD-Q6\_K\_XL, Q8\_0 |
-| **Gyro · agentionai** | [Gyro-S, Gyro-M](https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-GGUF). Lower memory use but slower. |
-| **Other options** | [Swift 1.5](docs/MODELS.md#swift-15), [NVFP4](docs/NVFP4.md), [OrcaRouter](docs/ORCA.md) |
+A small extra model guesses the next words and the big one checks them. The best setup I found is a 4-bit MTP file, three guesses at most, a stop when the drafter is less than 80% sure, and a list of 65,536 words to guess from. Build such a list with `tools/nc_draft_vocab.py`; lists made for other models don't fit, because the token numbers differ.
 
-[Compare sizes, memory needs and compatibility](docs/MODELS.md).
+Tokens/s on 2x RTX 2080 Ti at temperature 1, measured on 22 December, before the changes that took plain writing from 91 to 104:
 
-</details>
+| | No drafting | MTP | N-gram, up to 5 |
+|---|---:|---:|---:|
+| 1 chat, code | 88.5 | 110.7 | 84.3 |
+| 1 chat, prose | 88.5 | 94 | 83.5 |
+| 1 chat, JSON | 87.1 | 116.1 | 87.5 |
+| 1 chat, editing given code | 88.4 | 119.4 | 167.9 |
+| 8 chats, code | 250 | 153 | 131 |
+| 8 chats, prose | 253 | 133 | 148 |
 
-<details>
-<summary><img src="docs/media/models/hunyuan.svg" width="22" alt="" align="middle"> &nbsp;<b>Tencent Hy4-Flash</b></summary>
+So it can pay off for a single chat and always loses with eight, since `--pipeline 1` can't draft. N-gram drafting (`--lookup 3`) needs no extra file. I haven't repeated this on the current code.
 
-| Pack | Your RAM | Graphics card |
-| --- | --- | --- |
-| **SQ-64** | 64 GiB | 8, 12 or 16 GiB |
-| **SQ-96** | 96 GiB | 8 or 12 GiB |
-| **SQ-128** | 128 GiB | 8 or 12 GiB |
+The drafter always proposes its most likely word. `--mtp-draft-temp 1` makes it draw at random instead, with `--mtp-draft-top-k`, `--mtp-draft-top-p` and `--mtp-draft-min-p` as limits; that was slower here (94.2 against 96.6 tokens/s). The check at temperatures above 0 is exact speculative sampling, so drafting isn't meant to change what the model would say.
 
-The number in the name is the RAM the pack is made for.
+## Prompt reading speed
 
-[Hy4-Flash packs on Hugging Face](https://huggingface.co/strata-engine/Hy4-Flash-Strata)
+Two RTX 2080 Ti, Linux, Gyro-M-Fast, one chat: 2,667 and 2,672 tokens/s for prompts of 16,000 and 15,500 tokens, average of three starts. The version of 22 December was just as fast there.
 
-</details>
+RTX 4090 Laptop 16 GB, Windows, Gyro-S, one chat, the [Windows command](#one-16-gb-card-windows):
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B · Ornith-1.5-35B-A3B</b></summary>
+| Prompt length | Speed or time | Runs |
+|---|---:|---:|
+| about 11 tokens | 120 ms | 15 |
+| about 26 tokens | 110 ms | 5 |
+| about 46 tokens | 134 ms | 11 |
+| about 100 tokens | 170 ms | 12 |
+| about 240 tokens | 208 ms | 12 |
+| 16,000 tokens, first prompt after a start | 2,183 tokens/s | 3 |
+| 15,500 tokens, second prompt | 2,581 tokens/s | 3 |
+| 48,000 tokens | 2,531 tokens/s | 3 |
 
-**Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0. These are the currently documented packs for this model.
+These are averages, measured with the Gyro-S file of 21 December. agentionai has since replaced it with a better one of the same size; two starts with that file wrote prose at 107 and 108 tokens/s and read 48,000 tokens at 2,481 tokens/s. The short prompts ran on a build half an hour older than the published one. The version of 22 December read the 16,000-token prompts at 360 and 498 tokens/s with its default settings.
 
-**Ornith AI (MIT):** Q4_K_M, Q5_K_M, Q6_K, Q8_0. The same architecture and engine path as Qwen3.6-35B-A3B. Catalog entry from eSPiYa's patch.
+## What makes it fast on a 16 GB card
 
-[Model guide and compatibility](docs/QWEN36.md) · [Ornith sizes and setup](docs/MODELS.md#ornith-15-35b-a3b)
+About 58% of the experts fit on the card, so most of the work went into the other 42%. Each step was measured on the laptop while writing prose; the steps ran on different builds, so the numbers don't add up exactly.
 
-</details>
+| Step | Writing, tokens/s |
+|---|---:|
+| Start: `--cuda-graph 1`, missing experts computed on the processor | about 50 |
+| More of each token recorded in CUDA graphs | 60 to 65 |
+| Missing experts sent to the card and computed there | 77 to 81 |
+| Busiest experts loaded first, from the saved `.eprof` file | 84 |
+| Faster GPU code for the experts and the recurrent layers | 89 |
+| Prompts read 2,048 tokens at a time (reading 5 times as fast, but fewer experts fit) | 83 |
+| Work buffers share memory: 296 instead of 280 experts per layer on the card | 87 |
+| Five processor threads copy a missing expert instead of one | 107 |
 
-<details>
-<summary><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/models/thinking-machines-white.png"><img src="docs/media/models/thinking-machines.png" height="22" alt="Thinking Machines" align="middle"></picture> &nbsp;<b>Inkling 2 Mini</b></summary>
+None of these steps compresses the model any further. They change where the experts are computed and how they get there.
 
-| Provider | Choices |
-| --- | --- |
-| **Strata** | SQ-20 (19.37 GB), SQ-15 (14.35 GB), SQ-10 (10.47 GB) |
-| **GSQ-RCO** | IQ3\_S (11.43 GB) |
-| **Unsloth** | UD-Q4\_K\_XL (17.63 GB) |
+## Faster writing on RTX 20 cards
 
-SQ-20 is made for a 24 GiB graphics card, SQ-15 for 16 GiB and SQ-10 for 12 GiB. A 4 GiB card is enough to start.
+New on 24 December, for cards of the RTX 20 family (compute capability 7.5). Measured on 2x RTX 2080 Ti with Gyro-M-Fast, two starts per column, drafting off. The command was the eight-chat one from above with two differences: the search index was uncompressed (no `--kv-idx`) and `--expert-profile off`. In an earlier test the 8-bit index wrote just as fast. Averages in tokens/s; with eight chats it's the total of all of them:
 
-[Strata packs on Hugging Face](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) · [GSQ-RCO GGUF file](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) · [Unsloth GGUF files](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
+| | Before | Faster experts and matrices | Plus experts beside the mixer |
+|---|---:|---:|---:|
+| 1 chat, code | 91.1 | 95.5 | 104.4 |
+| 1 chat, prose | 90.8 | 95.2 | 104.0 |
+| 8 chats, code | 289 | 296 | 318 |
+| 8 chats, prose | 285 | 301 | 312 |
 
-</details>
+Eight chats vary a lot between runs (275 to 335 for prose), so call that gain roughly 10%.
 
-<a id="the-other-sizes"></a>
+The middle column has two changes. A single token no longer reads the experts' lookup table through a texture, which turned out slower than plain shared memory, and with two to four chats the large 4-bit and 6-bit matrices are now worked off four rows at a time. The last column runs the experts of a block on a second CUDA stream while the attention or recurrent part of the same block is still computing, because the two don't need each other's results.
 
-Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-memory).
+All of this is on by default for RTX 20 cards. Other cards keep their old code for the matrices and the second stream, since I haven't measured them there. `STRATA_NC_EXPERT_STREAM=1` turns the second stream on for any card, and `0` turns it off; it needs every expert on the card and does nothing with `--cuda-graph 1`.
 
-## Install
+The answers didn't get worse: scored on 1,536 positions of a novel, the new code differs from the old by a KL divergence of 0.0059 one token at a time and 0.0052 in steps of four. Running the old code twice gives 0.0055 and 0.0050. I haven't tried it with drafting, with very long chats, or with Gyro-S on these cards.
 
-<a id="option-a-the-strata-app"></a>
+## What the cache settings compress
 
-### Desktop app
+The chat memory grows with the context and competes with the experts for space on the card. Three settings shrink it:
 
-**[Download Strata for Windows, Linux or Mac →](https://github.com/Niko1221/Strata/releases/latest)**
+- `--kv kvarn65` stores the attention keys in 6 bits and the values in 5 bits. That's about 350 bytes per token and layer instead of 1,024.
+- `--kv-idx q8` compresses the search index. NemoChonk's 8 sparse attention layers look through the whole chat and pick the 2,048 most useful tokens, and the index is what they search. It takes 136 bytes per token and layer in 8 bits, against 256 without the flag: 170 MiB instead of 320 for 163,840 tokens. `--kv-idx kvarn5` goes down to 5 bits and 86 bytes, so 108 MiB; numbers are [below](#the-5-bit-search-index).
+- `--kv-resident 32768` keeps 32,768 tokens of keys and values per layer on the card and the rest in normal memory. The index always stays on the card whole.
 
-Install the app, choose a model, and start chatting. There is one installer for each system. On first start the app
-downloads the engine for your graphics card. [Help with the installer](docs/INSTALL.md#the-app).
+### How much quality the cache settings cost
 
-<sub>Files: `Strata-0.2.35-windows-x64-setup.exe` · `Strata-0.2.35-linux-x86_64.AppImage` · `Strata-0.2.35-macos-arm64.dmg`</sub>
+I compared each setting with the uncompressed cache on Gyro-M-Fast, on 2x RTX 2080 Ti with a build from 22 December. Each text is one window of 153,600 tokens, and the last 8,192 are scored. The numbers are the mean KL divergence, which says how far the predicted word probabilities drift; 0 means no change.
 
-<p align="center">
-  <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">
-  <br><sub>Chat, files and a live preview in one window.</sub>
-</p>
+| Cache setting | Novel | Python code | Wikipedia | CUDA code | Average |
+|---|---:|---:|---:|---:|---:|
+| `--kv q8_0` | 0.00175 | 0.00117 | 0.00140 | 0.00093 | 0.00131 |
+| `--kv kvarn65` | 0.00202 | 0.00171 | 0.00183 | 0.00150 | 0.00176 |
+| `--kv kvarn65 --kv-idx q8 --kv-resident 32768` | 0.00210 | 0.00164 | 0.00168 | 0.00140 | 0.00170 |
+| uncompressed, run a second time | 0.00168 | 0.00109 | not run | not run | |
 
-<a id="option-b-the-terminal-one-line"></a>
+The last row is the noise: at this length two identical runs already differ that much. With the recommended settings the most likely next word stayed the same in 97.7% (novel) to 99.2% (CUDA code) of the positions, and perplexity moved by less than 0.2%. On shorter windows of 8,192 tokens (Wikipedia text, first upload of Gyro-M-Fast), `q8_0` gave 0.00124, `kvarn65` 0.00153, and `kvarn65` with the 8-bit index 0.00160.
 
-### Terminal app
+I tested the search index alone on 23 December, with uncompressed keys and values and the current Gyro-M-Fast file. For the sizes below 8 bits a test build only rounded the index values, to see whether they'd be worth writing. The 5-bit KVarN one was, and it's in the engine now.
 
-Prefer the terminal? Install Strata, then run **`strata launch`**.
+| Search index | 8,192 tokens, average of 4 texts | Novel, 153,600 | Python code, 153,600 |
+|---|---:|---:|---:|
+| uncompressed, run a second time | 0.00070 | 0.00173 | 0.00099 |
+| 8 bits (`--kv-idx q8`) | 0.00136 | 0.00178 | 0.00110 |
+| 6 bits, KVarN | 0.00138 | 0.00172 | 0.00114 |
+| 6 bits, plain | 0.00137 | 0.00184 | 0.00122 |
+| 5 bits, KVarN | 0.00138 | 0.00184 | 0.00119 |
+| 5 bits, plain | 0.00139 | 0.00198 | 0.00126 |
+| 4 bits, KVarN | 0.00140 | 0.00193 | 0.00131 |
+| 4 bits, plain | 0.00141 | 0.00245 | 0.00141 |
+| 2 bits, plain | 0.00213 (2 texts) | 0.08249 | 0.05185 |
 
-<details open>
-<summary><b>Install commands</b></summary>
+"Plain" mixes the 128 values of a token with a Hadamard rotation, then rounds them with one scale per token. KVarN also balances the values across groups of 128 tokens. Each cell is a single run, so don't read much into the last digit; still, KVarN did better than plain at every size on both long texts, by roughly one bit.
 
-**Linux / Mac**
+Short windows hide the damage: plain 4 bits looks free at 8,192 tokens and isn't at 153,600.
 
-```sh
-curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/Niko1221/Strata/releases/latest/download/install.sh -o install.sh && sh install.sh
-```
+### The 5-bit search index
 
-**Windows PowerShell**
+`--kv-idx kvarn5` is new since the evening of 23 December. I ran it against `q8` on 2x RTX 2080 Ti with Gyro-M-Fast and the eight-chat command from above, three starts each. Speeds are medians in tokens/s.
 
-```powershell
-irm -TimeoutSec 120 https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex
-```
+| | `--kv-idx q8` | `--kv-idx kvarn5` |
+|---|---:|---:|
+| Index for 8 chats of 400,000 tokens | 3.24 GiB | 2.06 GiB |
+| Writing, 1 chat, after a 154,076-token text | 79.3 | 81.0 |
+| Writing, 1 short chat, code | 91.5 | 91.5 |
+| Writing, 8 short chats together, code | 289.5 | 291.2 |
+| Writing, 8 short chats together, prose | 287.8 | 290.4 |
+| KL divergence, novel, 153,600 tokens | 0.00174 | 0.00179 |
+| KL divergence, Python code, 153,600 tokens | 0.00110 | 0.00115 |
+| KL divergence, novel, 8,192 tokens | 0.00292 | 0.00301 |
+| KL divergence, Python code, 8,192 tokens | 0.00066 | 0.00073 |
 
-On Windows, open a new terminal afterwards. Then:
+So you get 1.18 GiB back across the two cards, and a very long chat writes 2% faster. Short chats don't change: those differences sit inside the noise. The quality cost is small but shows up on all four texts. Reading the long text took about 75 seconds either way.
 
-```sh
-strata launch
-```
+I haven't run it on the RTX 4090 Laptop or with eight long chats at once, so the commands in this guide still say `q8`. The speeds in this table are from before the changes of 24 December. Apart from the first one, the KL values for `q8` come from earlier builds.
 
-Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL_LAUNCH.md).
+## What to know first
 
-</details>
+- CUDA only. I haven't built the new code for AMD, Intel or Apple.
+- I haven't run Strata's Golden-36 quality comparison against BF16. The KL numbers above measure the cache, not what the Gyro quantization does to the model; agentionai publishes that on the model page.
+- Builds from before the evening of 23 December have a bug with `--kv kvarn65`: after a full reset, a chat continued from a saved point could read overwritten cache rows, and the answer drifted slightly. Pull and rebuild.
+- I haven't compared the answers of `--cuda-graph 1` with the default on the full model; the unit tests do it on a small one.
+- The engine writes a small `.eprof` file next to the model. `--expert-profile off` turns that off.
+- The log sometimes prints a nonsense speed such as `3000000000.00 tok/s`. Ignore it.
 
-<p align="center">
-  <img src="docs/media/terminal-monitor.png" width="900" alt="Strata terminal app showing model activity, speed, memory and recent requests">
-  <br><sub>Watch your model and hardware while it runs.</sub>
-</p>
+## Credits
 
-<a id="build-from-source"></a>
-
-[Build from source](docs/SOURCE_INSTALL.md) · [Docker](docs/DOCKER.md) · [Full install guide](docs/INSTALL.md)
-
-<a id="what-you-need"></a>
-
-## Hardware
-
-| Supported hardware | Guide |
-| --- | --- |
-| **NVIDIA GeForce RTX 20 / 30 / 40 / 50 series** | [NVIDIA setup](docs/INSTALL.md#what-you-need) |
-| **AMD Radeon RX 7700 / 7800 / 7900, RX 9060 / 9070, AI PRO R9700** | [AMD setup](docs/AMD_HIP.md) |
-| **AMD Radeon RX 6800 / 6900 · experimental** | [RX 6000 setup](docs/AMD_HIP.md#rdna2-gfx1030) |
-| **Intel Arc · Linux** | [Intel setup](docs/INTEL_ARC.md) |
-| **Apple Silicon · M1 or newer** | [Mac setup](docs/MAC.md) |
-| **AMD Ryzen AI Max · Strix Halo** | [Strix Halo setup](docs/STRIX_HALO.md) |
-| **NVIDIA DGX Spark · Linux** | [DGX Spark setup](docs/DGX_SPARK_LINUX.md) |
-
-<a id="using-it"></a>
-
-## Tools
-
-**Claude Code · Codex CLI · OpenCode · oh-my-pi · pi.dev · Hermes Agent · OpenClaw**, and more through the OpenAI- and Anthropic-compatible APIs.
-
-Run **`strata connect`** to see setup instructions for your tool. [Connection guide](docs/TERMINAL_LAUNCH.md#connect-your-apps-strata-connect).
-
-<a id="guides"></a>
-<a id="how-fast-is-it"></a>
-<a id="how-does-it-work"></a>
-<a id="something-went-wrong"></a>
-
-## Help
-
-[All guides](docs) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/Niko1221/Strata/issues/new/choose) ·
-[Benchmarks](docs/COMMUNITY_BENCHMARKS.md) · [How it works](docs/HOW_IT_WORKS.md) · [Contribute](.github/CONTRIBUTING.md)
-
-## Sponsors of Strata
-
-<!-- Sponsor logos: one centred row with room for five, each 130 px wide. Add the next sponsor after Olares, with &nbsp;&nbsp;&nbsp;&nbsp; between two logos. -->
-<p align="center">
-  <a href="https://heylinger.com"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/sponsors/linger-logo-white.svg"><img src="docs/media/sponsors/linger-logo-color.svg" alt="Linger" title="Linger" width="130" align="middle"></picture></a>
-  &nbsp;&nbsp;&nbsp;&nbsp;
-  <a href="https://www.olares.com/one"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/sponsors/olares-logo-white.svg"><img src="docs/media/sponsors/olares-logo-color.svg" alt="Olares" title="Olares" width="130" align="middle"></picture></a>
-</p>
-
-## Support Strata
-
-**Help keep local AI open to everyone.** A GitHub sponsorship or a coffee helps fund development and testing on more hardware.
-
-<a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors: sponsor Strata" height="48"></a>
-<a href="https://buymeacoffee.com/strataengine"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee: support Strata" height="48"></a>
-
-### Loyal supporters
-
-Thank you to everyone who supports Strata.
-
-<!-- supporters:start (generated from the public GitHub sponsors: one row per level, the biggest supporters first and largest; private sponsors are not listed) -->
-<a href="https://github.com/codeconduit-official"><img src="https://images.weserv.nl/?url=github.com/codeconduit-official.png&w=240&h=240&fit=cover&mask=circle&output=png" width="120" height="120" alt="codeconduit-official" title="codeconduit-official"></a>
-
-<a href="https://github.com/kod88vn"><img src="https://images.weserv.nl/?url=github.com/kod88vn.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kod88vn" title="kod88vn"></a>
-<a href="https://github.com/router0mail"><img src="https://images.weserv.nl/?url=github.com/router0mail.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="router0mail" title="router0mail"></a>
-<a href="https://github.com/kingdonb"><img src="https://images.weserv.nl/?url=github.com/kingdonb.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kingdonb" title="kingdonb"></a>
-<a href="https://github.com/Daisame"><img src="https://images.weserv.nl/?url=github.com/Daisame.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="Daisame" title="Daisame"></a>
-<a href="https://github.com/monta42"><img src="https://images.weserv.nl/?url=github.com/monta42.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="monta42" title="monta42"></a>
-<a href="https://github.com/sudocarlos"><img src="https://images.weserv.nl/?url=github.com/sudocarlos.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="sudocarlos" title="sudocarlos"></a>
-
-<a href="https://github.com/ryan4yin"><img src="https://images.weserv.nl/?url=github.com/ryan4yin.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ryan4yin" title="ryan4yin"></a>
-<a href="https://github.com/themactep"><img src="https://images.weserv.nl/?url=github.com/themactep.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="themactep" title="themactep"></a>
-<a href="https://github.com/macintog"><img src="https://images.weserv.nl/?url=github.com/macintog.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="macintog" title="macintog"></a>
-<a href="https://github.com/vizv"><img src="https://images.weserv.nl/?url=github.com/vizv.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="vizv" title="vizv"></a>
-<a href="https://github.com/seoulworker"><img src="https://images.weserv.nl/?url=github.com/seoulworker.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="seoulworker" title="seoulworker"></a>
-<a href="https://github.com/jaceknoga"><img src="https://images.weserv.nl/?url=github.com/jaceknoga.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jaceknoga" title="jaceknoga"></a>
-<a href="https://github.com/dacendale"><img src="https://images.weserv.nl/?url=github.com/dacendale.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="dacendale" title="dacendale"></a>
-<a href="https://github.com/rbravo7054"><img src="https://images.weserv.nl/?url=github.com/rbravo7054.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="rbravo7054" title="rbravo7054"></a>
-<a href="https://github.com/jackyini"><img src="https://images.weserv.nl/?url=github.com/jackyini.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jackyini" title="jackyini"></a>
-<a href="https://github.com/moruku36"><img src="https://images.weserv.nl/?url=github.com/moruku36.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="moruku36" title="moruku36"></a>
-<a href="https://github.com/hrkgk"><img src="https://images.weserv.nl/?url=github.com/hrkgk.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="hrkgk" title="hrkgk"></a>
-<a href="https://github.com/chaitanyaprem"><img src="https://images.weserv.nl/?url=github.com/chaitanyaprem.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="chaitanyaprem" title="chaitanyaprem"></a>
-<a href="https://github.com/kazoob"><img src="https://images.weserv.nl/?url=github.com/kazoob.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="kazoob" title="kazoob"></a>
-<a href="https://github.com/ProPatte"><img src="https://images.weserv.nl/?url=github.com/ProPatte.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ProPatte" title="ProPatte"></a>
-<!-- supporters:end -->
-
-All supporters and how to support Strata: [SUPPORTERS.md](SUPPORTERS.md)
-
-[MIT license](LICENSE) · [Credits and model licenses](docs/HOW_IT_WORKS.md#credits) · [Privacy](docs/SAFETY.md)
-
-<a id="option-c-let-your-ai-set-it-up"></a>
-
-<sub>For AI tools and automated readers: <a href="AGENTS.md">technical reference</a> · <a href="docs/AI_SETUP.md">setup instructions</a>.</sub>
-
-**Sponsorships, hardware partnerships or collaborations:** [niko.veit@outlook.com](mailto:niko.veit@outlook.com).
-
+[Strata](https://github.com/Niko1221/Strata) and its NemoChonk engine are by Niko1221 and contributors ([MIT license](LICENSE)); please [support the original project](https://github.com/sponsors/Niko1221). The Gyro files are by [agentionai](https://huggingface.co/agentionai). Most of the code was written by an AI model (Gemini 4 Neon) and reviewed by separate model runs; I built it and ran it on the hardware above with Claude Code. The `kvarn` cache formats are ported from BeeLlama (MIT, see engine/src/nemochonk/NOTICE.md).
