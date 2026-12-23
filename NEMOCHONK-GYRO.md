@@ -6,11 +6,11 @@ Measured with no drafter:
 
 | File | Hardware | Chats at once | Tokens/s, all chats together |
 |---|---|---:|---:|
-| Gyro-M-Fast | 2x RTX 2080 Ti 22 GB, Linux | 1 | 87 |
-| Gyro-M-Fast | 2x RTX 2080 Ti 22 GB, Linux | 8 | 288 |
+| Gyro-M-Fast | 2x RTX 2080 Ti 22 GB, Linux | 1 | 91 |
+| Gyro-M-Fast | 2x RTX 2080 Ti 22 GB, Linux | 8 | 291 |
 | Gyro-S, `--cuda-graph 1` | RTX 4090 Laptop 16 GB, Windows, 58% of the experts on the card | 1 | 107 |
 
-The two Linux rows are from the version of 22 December. I've compiled the current code on that machine but not measured it there yet. On Windows, add `--cuda-graph 1` and restart once after the first chats; the [README](README.md) has the steps.
+All three rows are from the current code. On the two Linux cards, where every expert fits, it writes 3.6% faster than the version of 22 December with one chat (90.7 against 87.5 tokens/s, three starts each); with eight chats the difference is within the noise (291 against 290). On Windows, add `--cuda-graph 1` and restart once after the first chats; the [README](README.md) has the steps.
 
 There is no ready-made program to download; you build it yourself. The code is on the branch `nemochonk-gyro`. The `main` branch of this fork is an old copy of Strata and can't read these files.
 
@@ -28,7 +28,66 @@ Run on two cards, eight chats:
 
 For one card, drop `--gpus`, `--pipeline` and `--split`, and start with a smaller `--ctx` and `--parallel 1`.
 
-What to know first:
+## Prompt reading speed
+
+Two RTX 2080 Ti, Linux, Gyro-M-Fast, one chat: 2,667 and 2,672 tokens/s for prompts of 16,000 and 15,500 tokens, average of three starts. The version of 22 December was just as fast there.
+
+RTX 4090 Laptop 16 GB, Windows, Gyro-S, one chat, the command from the [README](README.md):
+
+| Prompt length | Speed or time | Runs |
+|---|---:|---:|
+| about 11 tokens | 120 ms | 15 |
+| about 26 tokens | 110 ms | 5 |
+| about 46 tokens | 134 ms | 11 |
+| about 100 tokens | 170 ms | 12 |
+| about 240 tokens | 208 ms | 12 |
+| 16,000 tokens, first prompt after a start | 2,183 tokens/s | 3 |
+| 15,500 tokens, second prompt | 2,581 tokens/s | 3 |
+| 48,000 tokens | 2,531 tokens/s | 3 |
+
+These are averages, measured with the Gyro-S file of 21 December. agentionai has since replaced it with a better one of the same size. The short prompts ran on a build half an hour older than the published one. The version of 22 December read the 16,000-token prompts at 360 and 498 tokens/s with its default settings.
+
+## What makes it fast on a 16 GB card
+
+About 58% of the experts fit on the card, so most of the work went into the other 42%. Each step was measured on the laptop while writing prose; the steps ran on different builds, so the numbers don't add up exactly.
+
+| Step | Writing, tokens/s |
+|---|---:|
+| Start: `--cuda-graph 1`, missing experts computed on the processor | about 50 |
+| More of each token recorded in CUDA graphs | 60 to 65 |
+| Missing experts sent to the card and computed there | 77 to 81 |
+| Busiest experts loaded first, from the saved `.eprof` file | 84 |
+| Faster GPU code for the experts and the recurrent layers | 89 |
+| Prompts read 2,048 tokens at a time (reading 5 times as fast, but fewer experts fit) | 83 |
+| Work buffers share memory: 296 instead of 280 experts per layer on the card | 87 |
+| Five processor threads copy a missing expert instead of one | 107 |
+
+None of these steps compresses the model any further. They change where the experts are computed and how they get there.
+
+## What the cache settings compress
+
+The chat memory grows with the context and competes with the experts for space on the card. Three settings shrink it:
+
+- `--kv kvarn65` stores the attention keys in 6 bits and the values in 5 bits. That's about 350 bytes per token and layer instead of 1,024.
+- `--kv-idx q8` compresses the search index. NemoChonk's 8 sparse attention layers look through the whole chat and pick the 2,048 most useful tokens, and the index is what they search. It takes 136 bytes per token and layer in 8 bits, against 256 without the flag: 170 MiB instead of 320 for 163,840 tokens.
+- `--kv-resident 32768` keeps 32,768 tokens of keys and values per layer on the card and the rest in normal memory. The index always stays on the card whole.
+
+### How much quality the cache settings cost
+
+I compared each setting with the uncompressed cache on Gyro-M-Fast, on 2x RTX 2080 Ti with a build from 22 December. Each text is one window of 153,600 tokens, and the last 8,192 are scored. The numbers are the mean KL divergence, which says how far the predicted word probabilities drift; 0 means no change.
+
+| Cache setting | Novel | Python code | Wikipedia | CUDA code | Average |
+|---|---:|---:|---:|---:|---:|
+| `--kv q8_0` | 0.00175 | 0.00117 | 0.00140 | 0.00093 | 0.00131 |
+| `--kv kvarn65` | 0.00202 | 0.00171 | 0.00183 | 0.00150 | 0.00176 |
+| `--kv kvarn65 --kv-idx q8 --kv-resident 32768` | 0.00210 | 0.00164 | 0.00168 | 0.00140 | 0.00170 |
+| uncompressed, run a second time | 0.00168 | 0.00109 | not run | not run | |
+
+The last row is the noise: at this length two identical runs already differ that much. With the recommended settings the most likely next word stayed the same in 97.7% (novel) to 99.2% (CUDA code) of the positions, and perplexity moved by less than 0.2%. On shorter windows of 8,192 tokens, where repeated runs match exactly, `q8_0` gave 0.00124, `kvarn65` 0.00153, and `kvarn65` with the 8-bit index 0.00160.
+
+This measures the cache only, not what the Gyro quantization does to the model. For that, see agentionai's own numbers on the model page.
+
+## What to know first
 
 - CUDA only. I haven't built the new code for AMD, Intel or Apple.
 - I haven't run Strata's Golden-36 quality comparison against BF16.
