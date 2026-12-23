@@ -3342,6 +3342,410 @@ static bool test_dsa_indexer_tc_parity() {
                 pass ? "PASS/CHECK" : "FAIL", T, kv_len, K, mismatch, ref_ms * 0.2f, tc_ms * 0.2f, ref_ms / (tc_ms + 1e-6f));
     return pass;
 }
+
+// Independent double-precision CPU helpers for KVarN-5 indexer unit tests.
+static double idx_kvarn5_f16_bits_to_f64(uint16_t h) {
+    const uint32_t sign = (uint32_t)(h >> 15) & 1u;
+    const uint32_t exp  = (uint32_t)(h >> 10) & 0x1Fu;
+    const uint32_t frac = (uint32_t)h & 0x3FFu;
+    double val = 0.0;
+    if (exp == 0u) {
+        val = std::ldexp((double)frac, -24);
+    } else if (exp == 31u) {
+        val = (frac == 0u) ? INFINITY : NAN;
+    } else {
+        val = std::ldexp(1.0 + (double)frac / 1024.0, (int)exp - 15);
+    }
+    return sign ? -val : val;
+}
+
+static void idx_kvarn5_cpu_fwht128_f64(double x[128]) {
+    for (int len = 1; len < 128; len <<= 1) {
+        for (int i = 0; i < 128; i += 2 * len) {
+            for (int j = 0; j < len; ++j) {
+                const double a = x[i + j];
+                const double b = x[i + j + len];
+                x[i + j] = a + b;
+                x[i + j + len] = a - b;
+            }
+        }
+    }
+    const double inv = 1.0 / std::sqrt(128.0);
+    for (int i = 0; i < 128; ++i) x[i] *= inv;
+}
+
+static void idx_kvarn5_cpu_ref_scores(const uint16_t* q_bf16, const uint16_t* w_bf16,
+                                      const uint8_t* h_groups, const uint16_t* h_stage,
+                                      const int32_t h_meta[4],
+                                      int pos_start, int T, int H,
+                                      std::vector<double>& out_scores) {
+    const int max_kv = pos_start + T;
+    const int num_sealed = h_meta[0];
+    const double w_scale = 1.0 / std::sqrt((double)(128 * H));
+    out_scores.assign((size_t)T * (size_t)max_kv, 0.0);
+
+    for (int t = 0; t < T; ++t) {
+        const int q_pos = pos_start + t;
+        double q_rot[8][128];
+        double w_val[8];
+        for (int h = 0; h < H; ++h) {
+            w_val[h] = (double)bf16_to_f32(w_bf16[(size_t)t * H + h]) * w_scale;
+            for (int d = 0; d < 128; ++d) {
+                q_rot[h][d] = (double)bf16_to_f32(q_bf16[((size_t)t * H + h) * 128 + d]);
+            }
+            idx_kvarn5_cpu_fwht128_f64(q_rot[h]);
+        }
+
+        for (int j = 0; j <= q_pos; ++j) {
+            const int g = j >> 7;
+            const int c = j & 127;
+            double k_dec[128];
+            if (g < num_sealed) {
+                const uint8_t* gp = h_groups + (size_t)g * NC_IDX_KVARN5_GROUP_BYTES;
+                const uint4* lo4 = reinterpret_cast<const uint4*>(gp);
+                const uint4* hi1 = reinterpret_cast<const uint4*>(gp + 8192);
+                const uint16_t* col = reinterpret_cast<const uint16_t*>(gp + 10240);
+                const uint16_t* sc  = reinterpret_cast<const uint16_t*>(gp + 10496);
+                const uint16_t* zp  = reinterpret_cast<const uint16_t*>(gp + 10752);
+                const double col_c = idx_kvarn5_f16_bits_to_f64(col[c]);
+                const uint32_t* hi_p = reinterpret_cast<const uint32_t*>(&hi1[c]);
+                for (int b = 0; b < 4; ++b) {
+                    const uint32_t* lo_p = reinterpret_cast<const uint32_t*>(&lo4[b * 128 + c]);
+                    for (int i = 0; i < 32; ++i) {
+                        const int d = b * 32 + i;
+                        const uint32_t lo_nib = (lo_p[i >> 3] >> ((i & 7) * 4)) & 0xFu;
+                        const uint32_t hi_bit = (hi_p[b] >> i) & 1u;
+                        const double q = (double)(lo_nib | (hi_bit << 4));
+                        k_dec[d] = col_c * (idx_kvarn5_f16_bits_to_f64(sc[d]) * q + idx_kvarn5_f16_bits_to_f64(zp[d]));
+                    }
+                }
+            } else {
+                const int slot = g % NC_IDX_KVARN5_STAGE_GROUPS;
+                const uint16_t* row = h_stage + ((size_t)slot * 128u + (size_t)c) * 128u;
+                for (int d = 0; d < 128; ++d) k_dec[d] = idx_kvarn5_f16_bits_to_f64(row[d]);
+            }
+
+            double tot = 0.0;
+            for (int h = 0; h < H; ++h) {
+                double dot = 0.0;
+                for (int d = 0; d < 128; ++d) dot += q_rot[h][d] * k_dec[d];
+                if (dot > 0.0) tot += w_val[h] * dot;
+            }
+            out_scores[(size_t)t * max_kv + j] = tot;
+        }
+    }
+}
+
+static bool test_dsa_idx_kvarn5() {
+    const int D = 128;
+    const size_t stage_el = (size_t)NC_IDX_KVARN5_STAGE_GROUPS * 128u * 128u;
+    const size_t stage_b = stage_el * sizeof(uint16_t);
+    auto alloc_state = [&](int max_ctx, NcIdxKvarn5State& st) {
+        st.max_ctx = max_ctx;
+        const size_t grp_b = nc_idx_kv_buffer_bytes(max_ctx, D, NcIdxKvType::KVARN5);
+        cudaMalloc(&st.groups, grp_b);
+        cudaMalloc(&st.stage, stage_b);
+        cudaMalloc(&st.meta, NC_IDX_KVARN5_META_INTS * sizeof(int32_t));
+        cudaMemset(st.groups, 0, grp_b);
+        cudaMemset(st.stage, 0, stage_b);
+        nc_idx_kvarn5_init_state(st, nullptr);
+    };
+    auto free_state = [&](NcIdxKvarn5State& st) {
+        if (st.groups) cudaFree(st.groups);
+        if (st.stage)  cudaFree(st.stage);
+        if (st.meta)   cudaFree(st.meta);
+        st = {};
+    };
+
+    bool ok = true;
+    const int N_ALL = 1400;
+    std::mt19937 rng(777);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<uint16_t> h_k((size_t)N_ALL * D);
+    for (int j = 0; j < N_ALL; ++j) {
+        if (j == 0 || j == 128 || j == 300) {
+            for (int d = 0; d < D; ++d) h_k[(size_t)j * D + d] = 0u; // zero rows
+        } else {
+            float norm2 = 0.0f;
+            float tmp[128];
+            for (int d = 0; d < D; ++d) { tmp[d] = nd(rng); norm2 += tmp[d] * tmp[d]; }
+            const float inv = 1.0f / std::sqrt(norm2 + 1e-12f);
+            for (int d = 0; d < D; ++d) h_k[(size_t)j * D + d] = f32_to_bf16(tmp[d] * inv);
+        }
+    }
+    __nv_bfloat16* d_k = nullptr;
+    cudaMalloc(&d_k, h_k.size() * sizeof(uint16_t));
+    cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+
+    // 1. Append chunking invariance: one shot vs pieces of {1, 7, 127, 128, 129, 1000}.
+    NcIdxKvarn5State st_one, st_pie;
+    alloc_state(N_ALL, st_one);
+    alloc_state(N_ALL, st_pie);
+    nc_idx_kvarn5_append(d_k, st_one, 0, N_ALL, nullptr);
+    const int pieces[] = {1, 7, 127, 128, 129, 1000};
+    int pos = 0;
+    for (int sz : pieces) {
+        if (pos >= N_ALL) break;
+        const int cnt = std::min(sz, N_ALL - pos);
+        nc_idx_kvarn5_append(d_k + (size_t)pos * D, st_pie, pos, cnt, nullptr);
+        pos += cnt;
+    }
+    if (pos < N_ALL) nc_idx_kvarn5_append(d_k + (size_t)pos * D, st_pie, pos, N_ALL - pos, nullptr);
+    cudaDeviceSynchronize();
+
+    const size_t sealed_b = (size_t)(N_ALL >> 7) * NC_IDX_KVARN5_GROUP_BYTES;
+    std::vector<uint8_t> g1(sealed_b), g2(sealed_b);
+    std::vector<uint16_t> s1(stage_el), s2(stage_el);
+    int32_t m1[4] = {}, m2[4] = {};
+    cudaMemcpy(g1.data(), st_one.groups, sealed_b, cudaMemcpyDeviceToHost);
+    cudaMemcpy(g2.data(), st_pie.groups, sealed_b, cudaMemcpyDeviceToHost);
+    cudaMemcpy(s1.data(), st_one.stage, stage_b, cudaMemcpyDeviceToHost);
+    cudaMemcpy(s2.data(), st_pie.stage, stage_b, cudaMemcpyDeviceToHost);
+    cudaMemcpy(m1, st_one.meta, sizeof(m1), cudaMemcpyDeviceToHost);
+    cudaMemcpy(m2, st_pie.meta, sizeof(m2), cudaMemcpyDeviceToHost);
+
+    bool chunk_ok = (std::memcmp(g1.data(), g2.data(), sealed_b) == 0) &&
+                    (std::memcmp(m1, m2, sizeof(m1)) == 0);
+    // Compare live stage rows for each tagged group in the ring.
+    if (chunk_ok) {
+        for (int sl = 0; sl < NC_IDX_KVARN5_STAGE_GROUPS; ++sl) {
+            const int g = m1[1 + sl];
+            if (g < 0) continue;
+            const int valid_rows = std::min(128, N_ALL - g * 128);
+            const size_t off = (size_t)sl * 128u * 128u;
+            const size_t cmp_b = (size_t)valid_rows * 128u * sizeof(uint16_t);
+            if (std::memcmp(s1.data() + off, s2.data() + off, cmp_b) != 0) {
+                chunk_ok = false;
+                break;
+            }
+        }
+    }
+    if (!chunk_ok) ok = false;
+    std::printf("[%s] DSA Indexer KVarN5 chunking invariance (1,7,127,128,129,1000 vs single)\n",
+                chunk_ok ? "PASS" : "FAIL");
+    free_state(st_one);
+    free_state(st_pie);
+
+    // 2. Rewind by 1, 5 (over the group border at 1024), 130 (to a border), 131 (all inside the stage ring) and 700 (beyond the ring,
+    // restored from 5-bit codes). The rows appended after it finish and seal the rewound group again. Only the
+    // restored group may differ: its scales are computed anew from restored rows.
+    const int rew_deltas[] = {1, 5, 130, 131, 700};
+    const int total_rw = 1026;
+    const int add_after = 130;
+    std::vector<uint16_t> h_q1((size_t)1 * 4 * D), h_w1((size_t)1 * 4);
+    for (auto& v : h_q1) v = f32_to_bf16(nd(rng));
+    for (auto& v : h_w1) v = f32_to_bf16(0.5f + 0.3f * nd(rng));
+    __nv_bfloat16 *d_q1 = nullptr, *d_w1 = nullptr;
+    float *d_sc_rw = nullptr, *d_sc_rf = nullptr;
+    cudaMalloc(&d_q1, h_q1.size() * 2);
+    cudaMalloc(&d_w1, h_w1.size() * 2);
+    cudaMalloc(&d_sc_rw, (size_t)(total_rw + add_after) * sizeof(float));
+    cudaMalloc(&d_sc_rf, (size_t)(total_rw + add_after) * sizeof(float));
+    cudaMemcpy(d_q1, h_q1.data(), h_q1.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_w1, h_w1.data(), h_w1.size() * 2, cudaMemcpyHostToDevice);
+
+    std::vector<uint16_t> h_k_new((size_t)add_after * D);
+    for (auto& v : h_k_new) v = f32_to_bf16(nd(rng) * (1.0f / std::sqrt((float)D)));
+    __nv_bfloat16* d_k_new = nullptr;
+    cudaMalloc(&d_k_new, h_k_new.size() * 2);
+    cudaMemcpy(d_k_new, h_k_new.data(), h_k_new.size() * 2, cudaMemcpyHostToDevice);
+
+    bool rewind_ok = true;
+    for (int delta : rew_deltas) {
+        const int upto = total_rw - delta;
+        const int end_p = upto + add_after;
+        NcIdxKvarn5State st_rw, st_rf;
+        alloc_state(total_rw + add_after, st_rw);
+        alloc_state(total_rw + add_after, st_rf);
+        nc_idx_kvarn5_append(d_k, st_rw, 0, total_rw, nullptr);
+        nc_idx_kvarn5_rewind(st_rw, upto, nullptr);
+        nc_idx_kvarn5_append(d_k_new, st_rw, upto, add_after, nullptr);
+        nc_idx_kvarn5_append(d_k, st_rf, 0, upto, nullptr);
+        nc_idx_kvarn5_append(d_k_new, st_rf, upto, add_after, nullptr);
+
+        nc_dsa_indexer_scores_kvarn5_ref(d_q1, d_w1, st_rw, d_sc_rw, end_p - 1, 1, 4, D, nullptr);
+        nc_dsa_indexer_scores_kvarn5_ref(d_q1, d_w1, st_rf, d_sc_rf, end_p - 1, 1, 4, D, nullptr);
+        cudaDeviceSynchronize();
+        std::vector<float> a(end_p), b(end_p);
+        cudaMemcpy(a.data(), d_sc_rw, (size_t)end_p * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(b.data(), d_sc_rf, (size_t)end_p * sizeof(float), cudaMemcpyDeviceToHost);
+        float max_d = 0.0f, max_grp = 0.0f; // outside / inside the group that holds upto
+        for (int j = 0; j < end_p; ++j) {
+            float& m = ((j >> 7) == (upto >> 7)) ? max_grp : max_d;
+            m = std::max(m, std::fabs(a[j] - b[j]));
+        }
+        const bool in_ring = (delta <= 131);
+        const bool pass = (max_d == 0.0f) && (in_ring ? (max_grp == 0.0f) : (max_grp > 0.0f && max_grp < 0.05f));
+        if (!pass) rewind_ok = false;
+        std::printf("[%s] DSA Indexer KVarN5 rewind delta=%d (upto=%d, in_ring=%d): max_diff=%.6g, in its group %.6g\n",
+                    pass ? "PASS" : "FAIL", delta, upto, (int)in_ring, max_d, max_grp);
+        free_state(st_rw);
+        free_state(st_rf);
+    }
+    if (!rewind_ok) ok = false;
+    cudaFree(d_q1); cudaFree(d_w1); cudaFree(d_sc_rw); cudaFree(d_sc_rf); cudaFree(d_k_new);
+
+    // 3. Independent double-precision CPU reference for both vec and tc scorers.
+    struct RefCase { const char* name; int n_kv; int pos_start; int T; };
+    const RefCase cases[] = {
+        {"lt128",    73,  10, 24},
+        {"border",  256, 112, 32},
+        {"sealed",  300,  50, 24},
+        {"stage",   300, 276, 24},
+    };
+    bool ref_ok = true;
+    float* d_q_rot = nullptr;
+    cudaMalloc(&d_q_rot, (size_t)32 * 8 * D * sizeof(float));
+    for (const auto& cs : cases) {
+        NcIdxKvarn5State st;
+        alloc_state(cs.n_kv, st);
+        nc_idx_kvarn5_append(d_k, st, 0, cs.n_kv, nullptr);
+        cudaDeviceSynchronize();
+        const size_t grp_b = nc_idx_kv_buffer_bytes(cs.n_kv, D, NcIdxKvType::KVARN5);
+        std::vector<uint8_t> h_grp(grp_b);
+        std::vector<uint16_t> h_stg(stage_el);
+        int32_t h_meta[4] = {};
+        cudaMemcpy(h_grp.data(), st.groups, grp_b, cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_stg.data(), st.stage, stage_b, cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_meta, st.meta, sizeof(h_meta), cudaMemcpyDeviceToHost);
+
+        for (int H = 1; H <= 8; ++H) {
+            std::vector<uint16_t> hq((size_t)cs.T * H * D), hw((size_t)cs.T * H);
+            for (auto& v : hq) v = f32_to_bf16(nd(rng));
+            for (int i = 0; i < cs.T * H; ++i) {
+                hw[i] = f32_to_bf16((i % 3 == 0) ? -std::fabs(nd(rng)) : std::fabs(nd(rng))); // negative w
+            }
+            const int max_kv = cs.pos_start + cs.T;
+            __nv_bfloat16 *dq = nullptr, *dw = nullptr;
+            float* dsc = nullptr;
+            cudaMalloc(&dq, hq.size() * 2);
+            cudaMalloc(&dw, hw.size() * 2);
+            cudaMalloc(&dsc, (size_t)cs.T * max_kv * sizeof(float));
+            cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice);
+
+            std::vector<double> ref;
+            idx_kvarn5_cpu_ref_scores(hq.data(), hw.data(), h_grp.data(), h_stg.data(), h_meta,
+                                      cs.pos_start, cs.T, H, ref);
+
+            // Sentinel fill to verify rows after q_pos are never written.
+            const float sentinel = -123456.0f;
+            std::vector<float> init_sc((size_t)cs.T * max_kv, sentinel);
+
+            auto check_one = [&](bool use_tc) {
+                cudaMemcpy(dsc, init_sc.data(), init_sc.size() * sizeof(float), cudaMemcpyHostToDevice);
+                bool ran_tc = false;
+                if (use_tc) {
+                    ran_tc = nc_dsa_indexer_scores_kvarn5_tc(dq, dw, st, d_q_rot, dsc, cs.pos_start, cs.T, H, D, nullptr);
+                } else {
+                    nc_dsa_indexer_scores_kvarn5_ref(dq, dw, st, dsc, cs.pos_start, cs.T, H, D, nullptr);
+                }
+                cudaDeviceSynchronize();
+                std::vector<float> got(init_sc.size());
+                cudaMemcpy(got.data(), dsc, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                double max_err = 0.0;
+                bool causal_ok = true;
+                for (int t = 0; t < cs.T; ++t) {
+                    const int qp = cs.pos_start + t;
+                    for (int j = 0; j < max_kv; ++j) {
+                        const float gval = got[(size_t)t * max_kv + j];
+                        if (j > qp) {
+                            if (gval != sentinel) causal_ok = false;
+                        } else {
+                            if (!std::isfinite(gval)) causal_ok = false;
+                            max_err = std::max(max_err, std::fabs((double)gval - ref[(size_t)t * max_kv + j]));
+                        }
+                    }
+                }
+                const double tol = ran_tc ? 5e-3 : 5e-4;
+                if (!causal_ok || max_err > tol) {
+                    std::printf("[FAIL] KVarN5 %s %s H=%d: max_err=%.6g causal_ok=%d\n",
+                                cs.name, ran_tc ? "tc" : "vec", H, max_err, (int)causal_ok);
+                    ref_ok = false;
+                }
+            };
+            check_one(false);
+            check_one(true);
+            cudaFree(dq); cudaFree(dw); cudaFree(dsc);
+        }
+        free_state(st);
+    }
+    cudaFree(d_q_rot);
+    if (!ref_ok) ok = false;
+    std::printf("[%s] DSA Indexer KVarN5 vec/tc vs independent double CPU reference (H=1..8)\n",
+                ref_ok ? "PASS" : "FAIL");
+
+    // 4. Top-2048 overlap with BF16 and planted near-match recall.
+    const int KV = 4096, KTOP = 2048, H = 4;
+    std::vector<uint16_t> h_kp((size_t)KV * D), h_qp((size_t)H * D), h_wp((size_t)H);
+    for (int j = 0; j < KV; ++j) {
+        float norm2 = 0.0f, tmp[128];
+        for (int d = 0; d < D; ++d) { tmp[d] = nd(rng); norm2 += tmp[d] * tmp[d]; }
+        const float inv = 1.0f / std::sqrt(norm2 + 1e-12f);
+        for (int d = 0; d < D; ++d) h_kp[(size_t)j * D + d] = f32_to_bf16(tmp[d] * inv);
+    }
+    for (int h = 0; h < H; ++h) {
+        float norm2 = 0.0f, tmp[128];
+        for (int d = 0; d < D; ++d) { tmp[d] = nd(rng); norm2 += tmp[d] * tmp[d]; }
+        const float inv = 1.0f / std::sqrt(norm2 + 1e-12f);
+        for (int d = 0; d < D; ++d) h_qp[(size_t)h * D + d] = f32_to_bf16(tmp[d] * inv);
+        h_wp[h] = f32_to_bf16(1.0f);
+    }
+    std::vector<int> planted = {3, 127, 128, 255, 512, 1023, 1024, 1500, 2047, 2500, 3000, 3333, 3583, 3840, 4000, 4090};
+    for (int idx : planted) {
+        for (int d = 0; d < D; ++d) {
+            const float v = bf16_to_f32(h_qp[d]) + 0.02f * nd(rng);
+            h_kp[(size_t)idx * D + d] = f32_to_bf16(v);
+        }
+    }
+    __nv_bfloat16 *d_kp = nullptr, *d_qp = nullptr, *d_wp = nullptr, *d_bf16 = nullptr;
+    float *d_sb = nullptr, *d_sk = nullptr;
+    int32_t *d_tb = nullptr, *d_tk = nullptr;
+    uint32_t* d_tscr = nullptr;
+    const size_t tscr_u32 = nc_dsa_topk_scratch_u32(KV);
+    cudaMalloc(&d_kp, h_kp.size() * 2);
+    cudaMalloc(&d_qp, h_qp.size() * 2);
+    cudaMalloc(&d_wp, h_wp.size() * 2);
+    cudaMalloc(&d_bf16, h_kp.size() * 2);
+    cudaMalloc(&d_sb, (size_t)KV * sizeof(float));
+    cudaMalloc(&d_sk, (size_t)KV * sizeof(float));
+    cudaMalloc(&d_tb, (size_t)KTOP * sizeof(int32_t));
+    cudaMalloc(&d_tk, (size_t)KTOP * sizeof(int32_t));
+    cudaMalloc(&d_tscr, tscr_u32 * sizeof(uint32_t));
+    cudaMemcpy(d_kp, h_kp.data(), h_kp.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_qp, h_qp.data(), h_qp.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_wp, h_wp.data(), h_wp.size() * 2, cudaMemcpyHostToDevice);
+
+    NcIdxKvarn5State st_ov;
+    alloc_state(KV, st_ov);
+    nc_idx_k_cache_append(d_kp, d_bf16, 0, KV, D, nullptr, NcIdxKvType::BF16);
+    nc_idx_kvarn5_append(d_kp, st_ov, 0, KV, nullptr);
+    nc_dsa_indexer_topk(d_qp, d_wp, d_bf16, d_sb, d_tb, KV - 1, 1, H, D, KTOP, nullptr, d_tscr, false, false, NcIdxKvType::BF16);
+    nc_dsa_indexer_topk(d_qp, d_wp, st_ov.groups, d_sk, d_tk, KV - 1, 1, H, D, KTOP, nullptr, d_tscr, false, false, NcIdxKvType::KVARN5, &st_ov, nullptr);
+    cudaDeviceSynchronize();
+
+    std::vector<int32_t> h_tb(KTOP), h_tk(KTOP);
+    cudaMemcpy(h_tb.data(), d_tb, (size_t)KTOP * sizeof(int32_t), cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_tk.data(), d_tk, (size_t)KTOP * sizeof(int32_t), cudaMemcpyDeviceToHost);
+    std::vector<char> in_b(KV, 0), in_k(KV, 0);
+    for (int id : h_tb) if (id >= 0 && id < KV) in_b[id] = 1;
+    for (int id : h_tk) if (id >= 0 && id < KV) in_k[id] = 1;
+    int overlap = 0;
+    for (int j = 0; j < KV; ++j) if (in_b[j] && in_k[j]) ++overlap;
+    int found_planted = 0;
+    for (int id : planted) if (in_k[id]) ++found_planted;
+    const double ov_frac = (double)overlap / (double)KTOP;
+    const bool ov_ok = (found_planted == (int)planted.size()) && (ov_frac >= 0.90);
+    if (!ov_ok) ok = false;
+    std::printf("[%s] DSA Indexer KVarN5 top-2048 overlap=%.4f planted=%d/%zu\n",
+                ov_ok ? "PASS" : "FAIL", ov_frac, found_planted, planted.size());
+
+    free_state(st_ov);
+    cudaFree(d_k); cudaFree(d_kp); cudaFree(d_qp); cudaFree(d_wp); cudaFree(d_bf16);
+    cudaFree(d_sb); cudaFree(d_sk); cudaFree(d_tb); cudaFree(d_tk); cudaFree(d_tscr);
+    return ok;
+}
+
 static bool test_dsa_idx_k_q8_quant_and_topk() {
     const int T = 16, kv_len = 512, H = 4, D = 128, K = 32;
     const int pos_start = kv_len - T;
@@ -7593,6 +7997,9 @@ static bool test_moe_gpu_route() {
     // ------------------------------------------------------------------------
     bool evict_ok = true;
     {
+        // Each load measures the PCIe speed; near the 10 GB/s limit the two engines could run the evicted expert on
+        // different devices, so the choice is fixed here.
+        ScopedEnvVar cold_dec("STRATA_NC_COLD_GPU", "0");
         NcEngine eng_old, eng_new;
         std::string e_old, e_new;
         {
@@ -9210,6 +9617,9 @@ int main(int argc, char** argv) {
     ok &= test_mmproj_gguf();
     ok &= test_dsa_indexer_tc_parity();
     ok &= test_dsa_idx_k_q8_quant_and_topk();
+#if !defined(STRATA_USE_HIP)
+    ok &= test_dsa_idx_kvarn5();
+#endif
     ok &= test_dense_bf16_prefill_cache();
     ok &= test_dsa_kv_quant_parity();
     ok &= test_mtp_spec_sampling_single_step();

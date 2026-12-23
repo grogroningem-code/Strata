@@ -118,7 +118,7 @@ struct NcEngineOpts {
     int kv_resident_chunk = 4096;       // --kv-resident-chunk N: rows per lazily pinned host chunk (page-aligned)
     bool kv_resident_stats = false;     // --kv-resident-stats: print per-layer/slot resident KV stats to stderr
     NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0 | kvarn5 | kvarn65 | kvarn56)
-    NcIdxKvType idx_kv_type = NcIdxKvType::BF16; // --kv-idx: DSA indexer K cache format (bf16 | q8)
+    NcIdxKvType idx_kv_type = NcIdxKvType::BF16; // --kv-idx: DSA indexer K cache format (bf16 | q8 | kvarn5)
     std::vector<NcKvType> kv_type_layers;        // --kv-layers CSV: optional per-DSA-layer K/V override (MTP last)
     std::vector<NcIdxKvType> idx_kv_type_layers; // --kv-idx-layers CSV: optional per-DSA-layer indexer K override (MTP last)
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector

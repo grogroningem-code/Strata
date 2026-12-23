@@ -95,6 +95,7 @@ bool parse_idx_kv_type_str(const std::string& raw, NcIdxKvType& out) {
     for (char& ch : v) ch = (char)std::tolower((unsigned char)ch);
     if (v == "bf16" || v == "f16" || v == "fp16") { out = NcIdxKvType::BF16; return true; }
     if (v == "q8" || v == "q8_0" || v == "int8")  { out = NcIdxKvType::Q8; return true; }
+    if (v == "kvarn5")                            { out = NcIdxKvType::KVARN5; return true; }
     return false;
 }
 
@@ -181,7 +182,7 @@ void print_usage() {
         "  --kv-resident-chunk N  Rows per lazily pinned --kv-resident host chunk (default: 4096)\n"
         "  --kv-resident-stats    Print per-layer/slot --kv-resident hit/miss/copy stats to stderr after each request\n"
         "  --kv bf16|q8_0|q4_0|kvarn5|kvarn65|kvarn56  DSA K/V cache quantization format (default: bf16)\n"
-        "  --kv-idx bf16|q8       DSA indexer K cache format: bf16 or per-row symmetric int8 q8 (default: bf16)\n"
+        "  --kv-idx bf16|q8|kvarn5 DSA indexer K cache format: bf16, q8, or 5-bit KVarN (default: bf16)\n"
         "  --kv-layers CSV        Per-DSA-layer --kv override (one entry per DSA layer, MTP last)\n"
         "  --kv-idx-layers CSV    Per-DSA-layer --kv-idx override (one entry per DSA layer, MTP last)\n"
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
@@ -961,7 +962,7 @@ int main(int argc, char** argv) {
         else if (a == "--kv-idx") {
             std::string v = nx();
             if (!parse_idx_kv_type_str(v, opts.idx_kv_type)) {
-                std::fprintf(stderr, "Unknown --kv-idx format '%s' (expected bf16 or q8)\n", v.c_str());
+                std::fprintf(stderr, "Unknown --kv-idx format '%s' (expected bf16, q8, or kvarn5)\n", v.c_str());
                 return 2;
             }
         }
@@ -993,7 +994,7 @@ int main(int argc, char** argv) {
             for (const auto& tok_s : items) {
                 NcIdxKvType ikt = NcIdxKvType::BF16;
                 if (!parse_idx_kv_type_str(tok_s, ikt)) {
-                    std::fprintf(stderr, "Unknown --kv-idx-layers entry '%s' (expected bf16 or q8)\n", tok_s.c_str());
+                    std::fprintf(stderr, "Unknown --kv-idx-layers entry '%s' (expected bf16, q8, or kvarn5)\n", tok_s.c_str());
                     return 2;
                 }
                 opts.idx_kv_type_layers.push_back(ikt);

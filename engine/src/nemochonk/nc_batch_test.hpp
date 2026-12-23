@@ -533,8 +533,10 @@ inline bool test_slot_router() {
     return true;
 }
 
-inline bool test_batched_decode_parity(const std::string& model_dir, NcKvType kv_type, int n_slots) {
-    const char* kv_name = kv_type_label(kv_type);
+inline bool test_batched_decode_parity(const std::string& model_dir, NcKvType kv_type, int n_slots,
+                                       NcIdxKvType idx_type = NcIdxKvType::BF16) {
+    const std::string label = std::string(kv_type_label(kv_type)) + (idx_type == NcIdxKvType::KVARN5 ? " idx=kvarn5" : "");
+    const char* kv_name = label.c_str();
     std::printf("[nc_batch_test] 2. Batched decode parity (%d slots, kv=%s)...\n", n_slots, kv_name);
 
     // Prompts of different lengths (spanning both < dsa_topk=8 and > dsa_topk=8)
@@ -544,7 +546,10 @@ inline bool test_batched_decode_parity(const std::string& model_dir, NcKvType kv
         {1, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52},
         {1, 60, 62, 64, 66, 68, 70, 72, 74, 76, 78, 80, 82, 84, 86, 88, 90, 92, 94},
     };
-    const int steps = 6;
+    // KVarN5 index: 100 fixed tokens, different per slot, so that keys written to the wrong slot change what is selected.
+    const bool fixed_tokens = idx_type == NcIdxKvType::KVARN5;
+    const int steps = fixed_tokens ? 100 : 6;
+    auto fixed_tok = [](int s, int k) { return 1 + ((k * 7 + s * 31) % 120); };
 
     // Step 1: Solo N=1 reference runs
     std::vector<std::vector<int>> ref_tokens((size_t)n_slots);
@@ -555,6 +560,7 @@ inline bool test_batched_decode_parity(const std::string& model_dir, NcKvType kv
         opts.max_ctx = 128;
         opts.max_chunk = 32;
         opts.kv_type = kv_type;
+        opts.idx_kv_type = idx_type;
         opts.max_slots = 1;
         opts.gpu_ids = {0};
 
@@ -576,7 +582,7 @@ inline bool test_batched_decode_parity(const std::string& model_dir, NcKvType kv
             ref_tokens[(size_t)s].push_back(next_id);
             ref_logits[(size_t)s].push_back(lg);
             for (int k = 0; k < steps; ++k) {
-                int tid = next_id;
+                int tid = fixed_tokens ? fixed_tok(s, k) : next_id;
                 if (!eng.forward_tokens(&tid, 1, true, &lg, &next_id, err)) {
                     std::fprintf(stderr, "FAIL: solo decode slot %d step %d: %s\n", s, k, err.c_str());
                     return false;
@@ -594,6 +600,7 @@ inline bool test_batched_decode_parity(const std::string& model_dir, NcKvType kv
         opts.max_ctx = 128;
         opts.max_chunk = 32;
         opts.kv_type = kv_type;
+        opts.idx_kv_type = idx_type;
         opts.max_slots = n_slots;
         opts.gpu_ids = {0};
 
@@ -622,6 +629,7 @@ inline bool test_batched_decode_parity(const std::string& model_dir, NcKvType kv
 
         for (int k = 0; k < steps; ++k) {
             std::vector<int> in_tok = cur_tok;
+            if (fixed_tokens) for (int s = 0; s < n_slots; ++s) in_tok[(size_t)s] = fixed_tok(s, k);
             std::vector<std::vector<float>> out_lg((size_t)n_slots);
             std::vector<NcBatchItem> items((size_t)n_slots);
             for (int s = 0; s < n_slots; ++s) {
@@ -3505,6 +3513,252 @@ inline bool test_kv_idx_q8_resident_lazy_mtp(const std::string& mtp_model_dir, N
 
     std::printf("[nc_batch_test] PASS: kv-idx=q8 + --kv-resident lazy + MTP + chunk border (kv=%s, slots=%d, idx=%.4f MiB vs %.4f MiB bf16)\n",
                 kv_name, n_slots, eng.placement().slot_idx_cache_mib, bf16_idx_mib);
+    return true;
+}
+
+
+inline bool test_kv_idx_kvarn5_resident_lazy_mtp(const std::string& mtp_model_dir, NcKvType kv_type, int n_slots, int max_ctx) {
+    const char* kv_name = nc_kv_type_name(kv_type);
+    const int kv_res = 16;
+    const int chunk = 16;
+    const size_t stage_meta_b = (size_t)NC_IDX_KVARN5_STAGE_GROUPS * 128u * 128u * sizeof(uint16_t) +
+                                (size_t)NC_IDX_KVARN5_META_INTS * sizeof(int32_t);
+    const double exp_kvarn5_idx_mib =
+        (double)(2u * (nc_idx_kv_buffer_bytes(max_ctx, 128, NcIdxKvType::KVARN5) + stage_meta_b)) / (1024.0 * 1024.0);
+
+    std::vector<std::vector<int>> prompts((size_t)n_slots);
+    for (int s = 0; s < n_slots; ++s) {
+        prompts[(size_t)s].resize(140); // crosses 128-token KVarN-5 group border
+        for (int i = 0; i < 140; ++i) prompts[(size_t)s][(size_t)i] = 1 + ((i * 7 + s * 19) % 120);
+    }
+
+    NcEngine eng;
+    NcEngineOpts opts;
+    opts.model_dir = mtp_model_dir;
+    opts.max_ctx = max_ctx;
+    opts.max_slots = n_slots;
+    opts.max_chunk = chunk;
+    opts.kv_type = kv_type;
+    opts.idx_kv_type = NcIdxKvType::KVARN5;
+    opts.kv_resident = kv_res;
+    opts.kv_resident_lazy = true;
+    opts.kv_resident_chunk = 8;
+    opts.load_mtp = true;
+    opts.promote_thresh = 0;
+    opts.quiet = true;
+    std::string err;
+    if (!eng.load(opts, err)) {
+        std::fprintf(stderr, "FAIL (kvarn5_idx_lazy_mtp %s %ds ctx=%d): load: %s\n", kv_name, n_slots, max_ctx, err.c_str());
+        return false;
+    }
+    if (std::fabs(eng.placement().slot_idx_cache_mib - exp_kvarn5_idx_mib) > 1e-9) {
+        std::fprintf(stderr, "FAIL (kvarn5_idx_lazy_mtp %s %ds ctx=%d): idx_cache_mib=%.6f expected %.6f\n",
+                     kv_name, n_slots, max_ctx, eng.placement().slot_idx_cache_mib, exp_kvarn5_idx_mib);
+        return false;
+    }
+
+    std::vector<int> last_tok((size_t)n_slots, 1);
+    for (int s = 0; s < n_slots; ++s) {
+        std::vector<float> lg;
+        int gid = -1;
+        if (n_slots == 1) {
+            if (!eng.forward_tokens_slot(0, prompts[0].data(), 100, false, nullptr, nullptr, err) ||
+                !eng.save_prefix_checkpoint_slot(0) ||
+                !eng.forward_tokens_slot(0, prompts[0].data() + 100, 40, true, &lg, &gid, err)) {
+                std::fprintf(stderr, "FAIL (kvarn5_idx_lazy_mtp %s 1s ctx=%d): prefill: %s\n", kv_name, max_ctx, err.c_str());
+                return false;
+            }
+        } else {
+            if (!eng.forward_tokens_slot(s, prompts[(size_t)s].data(), 140, true, &lg, &gid, err)) {
+                std::fprintf(stderr, "FAIL (kvarn5_idx_lazy_mtp %s %ds ctx=%d): prefill slot %d: %s\n", kv_name, n_slots, max_ctx, s, err.c_str());
+                return false;
+            }
+        }
+        for (float v : lg) {
+            if (!std::isfinite(v)) {
+                std::fprintf(stderr, "FAIL (kvarn5_idx_lazy_mtp %s %ds ctx=%d): non-finite logit slot %d\n", kv_name, n_slots, max_ctx, s);
+                return false;
+            }
+        }
+        last_tok[(size_t)s] = gid;
+    }
+
+    if (n_slots == 1) {
+        for (int step = 0; step < 3; ++step) {
+            std::vector<int> out_toks;
+            if (!eng.step_mtp_greedy(last_tok[0], 2, out_toks, err) || out_toks.empty()) {
+                std::fprintf(stderr, "FAIL (kvarn5_idx_lazy_mtp %s 1s ctx=%d): step_mtp_greedy %d: %s\n", kv_name, max_ctx, step, err.c_str());
+                return false;
+            }
+            last_tok[0] = out_toks.back();
+        }
+        // Rewind from >128 across the group border back to pos 100 and compare with a fresh engine.
+        if (!eng.rewind_slot(0, 100, err)) {
+            std::fprintf(stderr, "FAIL (kvarn5_idx_lazy_mtp %s 1s ctx=%d): rewind_slot: %s\n", kv_name, max_ctx, err.c_str());
+            return false;
+        }
+        std::vector<int> cont(36);
+        for (int i = 0; i < 36; ++i) cont[(size_t)i] = 1 + ((i * 11 + 5) % 120);
+        std::vector<float> lg, lg_ref;
+        if (!eng.forward_tokens_slot(0, cont.data(), 36, true, &lg, nullptr, err)) {
+            std::fprintf(stderr, "FAIL (kvarn5_idx_lazy_mtp %s 1s ctx=%d): post-rewind prefill: %s\n", kv_name, max_ctx, err.c_str());
+            return false;
+        }
+        NcEngine eng_ref;
+        if (!eng_ref.load(opts, err) ||
+            !eng_ref.forward_tokens_slot(0, prompts[0].data(), 100, false, nullptr, nullptr, err) ||
+            !eng_ref.forward_tokens_slot(0, cont.data(), 36, true, &lg_ref, nullptr, err)) {
+            std::fprintf(stderr, "FAIL (kvarn5_idx_lazy_mtp %s 1s ctx=%d): ref run: %s\n", kv_name, max_ctx, err.c_str());
+            return false;
+        }
+        float rw_diff = 0.0f;
+        for (size_t i = 0; i < lg.size(); ++i) rw_diff = std::max(rw_diff, std::fabs(lg[i] - lg_ref[i]));
+        if (rw_diff != 0.0f) {
+            std::fprintf(stderr, "FAIL (kvarn5_idx_lazy_mtp %s 1s ctx=%d): post-rewind diff=%.6g\n", kv_name, max_ctx, rw_diff);
+            return false;
+        }
+    } else {
+        for (int step = 0; step < 2; ++step) {
+            std::vector<NcMtpBatchSlot> batch((size_t)n_slots);
+            for (int s = 0; s < n_slots; ++s) {
+                batch[(size_t)s].slot = s;
+                batch[(size_t)s].last_token = last_tok[(size_t)s];
+                batch[(size_t)s].depth = 2;
+            }
+            if (!eng.step_mtp_batch(batch, err)) {
+                std::fprintf(stderr, "FAIL (kvarn5_idx_lazy_mtp %s %ds ctx=%d): step_mtp_batch %d: %s\n", kv_name, n_slots, max_ctx, step, err.c_str());
+                return false;
+            }
+            for (int s = 0; s < n_slots; ++s) {
+                if (batch[(size_t)s].out_tokens.empty()) return false;
+                last_tok[(size_t)s] = batch[(size_t)s].out_tokens.back();
+            }
+        }
+    }
+
+    std::printf("[nc_batch_test] PASS: kv-idx=kvarn5 + lazy + MTP + rewind (kv=%s, slots=%d, max_ctx=%d, idx=%.4f MiB)\n",
+                kv_name, n_slots, max_ctx, eng.placement().slot_idx_cache_mib);
+    return true;
+}
+
+// A checkpoint inside a 128-token group that is not full yet lives only in the uncompressed stage rows. A reset gives
+// those rows up, so the checkpoint must not be offered again; the one in a full group before it still must.
+// after_other_text: another text filled and compressed the same group first, so its old codes are still there.
+inline bool test_checkpoint_in_unsealed_group(const std::string& mtp_model_dir, NcKvType kv_type, NcIdxKvType idx_type,
+                                              bool after_other_text) {
+    const std::string name = std::string(nc_kv_type_name(kv_type)) + (idx_type == NcIdxKvType::KVARN5 ? " idx=kvarn5" : " idx=bf16") +
+                             (after_other_text ? ", after another text" : "");
+    std::vector<int> prompt(250);
+    for (int i = 0; i < 250; ++i) prompt[(size_t)i] = 1 + ((i * 7 + 3) % 120);
+    std::vector<int> other(160);
+    for (int i = 0; i < 160; ++i) other[(size_t)i] = 1 + ((i * 11 + 5) % 120);
+    NcEngineOpts opts;
+    opts.model_dir = mtp_model_dir;
+    opts.max_ctx = 300;
+    opts.max_slots = 1;
+    opts.max_chunk = 32;
+    opts.kv_type = kv_type;
+    opts.idx_kv_type = idx_type;
+    opts.load_mtp = true;
+    opts.promote_thresh = 0;
+    opts.quiet = true;
+    std::string err;
+    NcEngine eng, eng_ref;
+    std::vector<float> lg, lg_ref;
+    if (!eng.load(opts, err) ||
+        !eng.forward_tokens_slot(0, prompt.data(), 100, false, nullptr, nullptr, err) ||
+        !eng.save_prefix_checkpoint_slot(0) ||
+        (after_other_text && (!eng.forward_tokens_slot(0, other.data(), 160, false, nullptr, nullptr, err) ||
+                              eng.reuse_prefix_slot(0, prompt.data(), 250, err) != 100)) ||
+        !eng.forward_tokens_slot(0, prompt.data() + 100, 140, false, nullptr, nullptr, err) ||
+        !eng.save_prefix_checkpoint_slot(0)) {
+        std::fprintf(stderr, "FAIL (unsealed_checkpoint %s): setup: %s\n", name.c_str(), err.c_str());
+        return false;
+    }
+    eng.reset_slot(0);
+    const int reused = eng.reuse_prefix_slot(0, prompt.data(), 250, err);
+    if (reused < 0 || !eng.forward_tokens_slot(0, prompt.data() + reused, 250 - reused, true, &lg, nullptr, err) ||
+        !eng_ref.load(opts, err) ||
+        !eng_ref.forward_tokens_slot(0, prompt.data(), reused, false, nullptr, nullptr, err) ||
+        !eng_ref.forward_tokens_slot(0, prompt.data() + reused, 250 - reused, true, &lg_ref, nullptr, err)) {
+        std::fprintf(stderr, "FAIL (unsealed_checkpoint %s): continue from %d: %s\n", name.c_str(), reused, err.c_str());
+        return false;
+    }
+    const float diff = batch_test_detail::max_abs_diff(lg, lg_ref);
+    if (reused != 100 || diff != 0.0f) {
+        std::fprintf(stderr, "FAIL (unsealed_checkpoint %s): reused=%d (expected 100), diff=%.6g\n", name.c_str(), reused, diff);
+        return false;
+    }
+    std::printf("[nc_batch_test] PASS: checkpoint in an unsealed group is dropped (%s)\n", name.c_str());
+    return true;
+}
+
+inline bool test_kv_idx_kvarn5_per_layer_and_elastic(const std::string& mtp_model_dir) {
+    const int max_ctx = 197; // non-multiple of 128
+    const size_t stage_meta_b = (size_t)NC_IDX_KVARN5_STAGE_GROUPS * 128u * 128u * sizeof(uint16_t) +
+                                (size_t)NC_IDX_KVARN5_META_INTS * sizeof(int32_t);
+    const double exp_mix_mib =
+        (double)(nc_idx_kv_buffer_bytes(max_ctx, 128, NcIdxKvType::KVARN5) + stage_meta_b +
+                 nc_idx_kv_buffer_bytes(max_ctx, 128, NcIdxKvType::BF16)) / (1024.0 * 1024.0);
+    std::vector<int> prompt(140);
+    for (int i = 0; i < 140; ++i) prompt[(size_t)i] = 1 + ((i * 5 + 3) % 120);
+
+    NcEngine eng;
+    NcEngineOpts opts;
+    opts.model_dir = mtp_model_dir;
+    opts.max_ctx = max_ctx;
+    opts.max_slots = 1;
+    opts.max_chunk = 32;
+    opts.kv_type = NcKvType::BF16;
+    opts.idx_kv_type = NcIdxKvType::BF16;
+    opts.idx_kv_type_layers = {NcIdxKvType::KVARN5, NcIdxKvType::BF16};
+    opts.load_mtp = true;
+    opts.promote_thresh = 0;
+    opts.quiet = true;
+    std::string err;
+    if (!eng.load(opts, err)) {
+        std::fprintf(stderr, "FAIL (kvarn5_per_layer): load: %s\n", err.c_str());
+        return false;
+    }
+    if (std::fabs(eng.placement().slot_idx_cache_mib - exp_mix_mib) > 1e-9) {
+        std::fprintf(stderr, "FAIL (kvarn5_per_layer): idx_mib=%.6f expected %.6f\n",
+                     eng.placement().slot_idx_cache_mib, exp_mix_mib);
+        return false;
+    }
+    std::vector<float> lg;
+    if (!eng.forward_tokens(prompt.data(), 140, true, &lg, nullptr, err)) {
+        std::fprintf(stderr, "FAIL (kvarn5_per_layer): prefill: %s\n", err.c_str());
+        return false;
+    }
+    for (float v : lg) if (!std::isfinite(v)) return false;
+
+    // Elastic VMM test with max_ctx not a multiple of 128.
+    NcEngine eng_el;
+    NcEngineOpts opts_el = opts;
+    opts_el.max_ctx = 300;
+    opts_el.idx_kv_type = NcIdxKvType::KVARN5;
+    opts_el.idx_kv_type_layers.clear();
+    opts_el.elastic = true;
+    opts_el.kv_init_tokens = 128;
+    if (!eng_el.load(opts_el, err)) {
+        std::fprintf(stderr, "FAIL (kvarn5_elastic): load: %s\n", err.c_str());
+        return false;
+    }
+    // More than the 256 tokens mapped at the start, so the index buffer grows here and shrinks in reset_slot.
+    std::vector<int> prompt_el(280);
+    for (int i = 0; i < 280; ++i) prompt_el[(size_t)i] = 1 + ((i * 5 + 3) % 120);
+    if (!eng_el.forward_tokens(prompt_el.data(), 280, true, &lg, nullptr, err)) {
+        std::fprintf(stderr, "FAIL (kvarn5_elastic): prefill: %s\n", err.c_str());
+        return false;
+    }
+    for (float v : lg) if (!std::isfinite(v)) return false;
+    eng_el.reset_slot(0);
+    if (!eng_el.forward_tokens(prompt_el.data(), 20, true, &lg, nullptr, err)) {
+        std::fprintf(stderr, "FAIL (kvarn5_elastic): prefill after reset: %s\n", err.c_str());
+        return false;
+    }
+    for (float v : lg) if (!std::isfinite(v)) return false;
+    std::printf("[nc_batch_test] PASS: kv-idx=kvarn5 per-layer override (max_ctx=%d) + elastic (max_ctx=300)\n", max_ctx);
     return true;
 }
 
@@ -8926,6 +9180,20 @@ inline int run_nc_batch_tests() {
         ok = ok && test_kv_idx_q8_resident_lazy_mtp(tmp_mtp_dir, NcKvType::KVARN65, 1);
         ok = ok && test_kv_idx_q8_resident_lazy_mtp(tmp_mtp_dir, NcKvType::KVARN65, 2);
         ok = ok && test_kv_idx_per_layer_override(tmp_mtp_dir);
+        for (bool after_other_text : {false, true}) {
+            ok = test_checkpoint_in_unsealed_group(tmp_mtp_dir, NcKvType::KVARN65, NcIdxKvType::BF16, after_other_text) && ok;
+#if !defined(STRATA_USE_HIP)
+            ok = test_checkpoint_in_unsealed_group(tmp_mtp_dir, NcKvType::BF16, NcIdxKvType::KVARN5, after_other_text) && ok;
+#endif
+        }
+#if !defined(STRATA_USE_HIP)
+        ok = ok && test_batched_decode_parity(tmp_mtp_dir, NcKvType::BF16, 4, NcIdxKvType::KVARN5);
+        ok = ok && test_kv_idx_kvarn5_resident_lazy_mtp(tmp_mtp_dir, NcKvType::BF16, 1, 197);
+        ok = ok && test_kv_idx_kvarn5_resident_lazy_mtp(tmp_mtp_dir, NcKvType::BF16, 2, 197);
+        ok = ok && test_kv_idx_kvarn5_resident_lazy_mtp(tmp_mtp_dir, NcKvType::KVARN65, 1, 197);
+        ok = ok && test_kv_idx_kvarn5_resident_lazy_mtp(tmp_mtp_dir, NcKvType::KVARN65, 2, 197);
+        ok = ok && test_kv_idx_kvarn5_per_layer_and_elastic(tmp_mtp_dir);
+#endif
         ok = ok && test_kld_tool_synthetic(tmp_dir, tmp_kld_dir);
 
         // ---- Two-stage 2-GPU decode pipeline (--pipeline 1) tests ----

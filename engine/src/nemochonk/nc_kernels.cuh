@@ -312,12 +312,24 @@ inline const char* nc_kv_type_name(NcKvType kv_type) {
 }
 
 enum class NcIdxKvType : uint8_t {
-    BF16 = 0,
-    Q8   = 1,   // per-row symmetric int8 (idx_dim int8s + float scale, 8-byte aligned)
+    BF16   = 0,
+    Q8     = 1, // per-row symmetric int8 (idx_dim int8s + float scale, 8-byte aligned)
+    KVARN5 = 2, // sealed 128-token KVarN 5-bit groups (11,008 B/group = 86 B/token) + FP16 stage
 };
+
+inline constexpr int    NC_IDX_KVARN5_GROUP        = 128;
+inline constexpr int    NC_IDX_KVARN5_STAGE_GROUPS = 3;
+inline constexpr size_t NC_IDX_KVARN5_GROUP_BYTES  = 128u * 86u; // 11,008 B
+inline constexpr int    NC_IDX_KVARN5_META_INTS    = 4; // [0]=num_sealed_groups, [1..3]=group tag per tail slot
+
+inline int nc_idx_kvarn5_num_groups(int tokens) noexcept {
+    return (tokens > 0) ? ((tokens + NC_IDX_KVARN5_GROUP - 1) / NC_IDX_KVARN5_GROUP) : 0;
+}
 
 inline size_t nc_idx_kv_row_bytes(int idx_dim, NcIdxKvType idx_kv_type) {
     switch (idx_kv_type) {
+        case NcIdxKvType::KVARN5:
+            return 86u; // 11,008 B per 128-token group (idx_dim == 128)
         case NcIdxKvType::Q8:
             // idx_dim int8 values + float scale (4 B), rounded up to 8-byte alignment (136 B for idx_dim=128)
             return (((size_t)idx_dim + sizeof(float) + 7u) & ~size_t(7u));
@@ -327,13 +339,36 @@ inline size_t nc_idx_kv_row_bytes(int idx_dim, NcIdxKvType idx_kv_type) {
     }
 }
 
+inline size_t nc_idx_kv_buffer_bytes(int tokens, int idx_dim, NcIdxKvType idx_kv_type) noexcept {
+    if (tokens <= 0) return 0u;
+    if (idx_kv_type == NcIdxKvType::KVARN5) {
+        return (size_t)nc_idx_kvarn5_num_groups(tokens) * NC_IDX_KVARN5_GROUP_BYTES;
+    }
+    return (size_t)tokens * nc_idx_kv_row_bytes(idx_dim, idx_kv_type);
+}
+
 inline const char* nc_idx_kv_type_name(NcIdxKvType idx_kv_type) {
     switch (idx_kv_type) {
-        case NcIdxKvType::Q8:   return "q8";
+        case NcIdxKvType::KVARN5: return "kvarn5";
+        case NcIdxKvType::Q8:     return "q8";
         case NcIdxKvType::BF16:
-        default:                return "bf16";
+        default:                  return "bf16";
     }
 }
+
+// Per-DSA-layer KVarN-5 indexer state (idx_dim == 128).
+// groups aliases DsaCache::idx_k_cache (dev_alloc or elastic idx_vmm), rounded up to whole 128-token groups.
+// stage and meta are small per-layer, per-slot device allocations owned by GpuCtx.
+struct NcIdxKvarn5State {
+    uint8_t*  groups  = nullptr; // [num_groups * 11,008 B] (Kvarn5Group)
+    uint16_t* stage   = nullptr; // [3 * 128 * 128] FP16 rotated rows (tail ring, slot = g % 3)
+    int32_t*  meta    = nullptr; // [4]: [0]=num_sealed_groups, [1..3]=group tag per tail slot (-1=invalid)
+    int       max_ctx = 0;
+
+    bool active() const noexcept {
+        return groups != nullptr && stage != nullptr && meta != nullptr;
+    }
+};
 
 void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
                         void* k_cache, void* v_cache,
@@ -347,13 +382,20 @@ void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, void* idx_k_cache,
                            int pos_start, int T, int idx_dim, cudaStream_t stream,
                            NcIdxKvType idx_kv_type = NcIdxKvType::BF16);
 
+void nc_idx_kvarn5_init_state(const NcIdxKvarn5State& st, cudaStream_t stream);
+void nc_idx_kvarn5_rewind(const NcIdxKvarn5State& st, int upto_pos, cudaStream_t stream);
+void nc_idx_kvarn5_append(const __nv_bfloat16* k_idx, const NcIdxKvarn5State& st,
+                          int pos_start, int T, cudaStream_t stream);
+
 void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          const void* idx_k_cache,
                          float* score_scratch, int32_t* topk_out,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
                          cudaStream_t stream, uint32_t* topk_scratch = nullptr,
                          bool use_tc = false, bool scores_only = false,
-                         NcIdxKvType idx_kv_type = NcIdxKvType::BF16);  // nc-fastmtp: scores_only leaves the selection to the caller
+                         NcIdxKvType idx_kv_type = NcIdxKvType::BF16,
+                         const NcIdxKvarn5State* idx_kvarn5 = nullptr,
+                         float* idx_kvarn5_q_rot = nullptr);  // nc-fastmtp: scores_only leaves the selection to the caller
 
 // Scratch size (uint32_t elements) for nc_dsa_indexer_topk:
 //   T == 1: 2052 + max_ctx uint32_t
@@ -378,6 +420,12 @@ void nc_dsa_indexer_scores_q8_ref(const __nv_bfloat16* q_idx, const __nv_bfloat1
 bool nc_dsa_indexer_scores_q8_tc(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                                  const void* idx_k_cache, float* score_scratch,
                                  int pos_start, int T, int idx_heads, int idx_dim, cudaStream_t stream);
+void nc_dsa_indexer_scores_kvarn5_ref(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+                                      const NcIdxKvarn5State& st, float* score_scratch,
+                                      int pos_start, int T, int idx_heads, int idx_dim, cudaStream_t stream);
+bool nc_dsa_indexer_scores_kvarn5_tc(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+                                     const NcIdxKvarn5State& st, float* q_rot_scratch, float* score_scratch,
+                                     int pos_start, int T, int idx_heads, int idx_dim, cudaStream_t stream);
 
 void nc_mqa_attention(const __nv_bfloat16* q,
                       const void* k_cache, const void* v_cache,

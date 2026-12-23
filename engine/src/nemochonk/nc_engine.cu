@@ -318,6 +318,7 @@ struct DsaCache {
     NcIdxKvType idx_kv_type = NcIdxKvType::BF16;
     void* idx_k_cache = nullptr;
     NcVmmRange idx_vmm;
+    NcIdxKvarn5State idx_kvarn5;
 };
 
 // Single indexed K/V access point per slot for DSA attention reads.
@@ -483,6 +484,7 @@ struct GpuCtx {
     int32_t*       d_idx_topk = nullptr;
     float*         d_attn_split_o = nullptr;
     float*         d_attn_split_ml = nullptr;
+    float*         d_idx_kvarn5_q_rot = nullptr;
     float*         d_kvarn_k_rot = nullptr;
     float*         d_kvarn_v_rot = nullptr;
 
@@ -1144,6 +1146,11 @@ struct NcEngine::Impl {
         const uint64_t bytes = (uint64_t)tokens * (uint64_t)row_bytes;
         return (int64_t)((bytes + gran - 1) / gran);
     }
+    static int64_t kv_chunks_for_idx(int tokens, int idx_dim, NcIdxKvType idx_kv_type, uint64_t gran) {
+        if (tokens <= 0 || gran == 0) return 0;
+        const uint64_t bytes = (uint64_t)nc_idx_kv_buffer_bytes(tokens, idx_dim, idx_kv_type);
+        return (int64_t)((bytes + gran - 1) / gran);
+    }
 
     static void sync_elastic_moe_slots(GpuCtx& g) {
         const uint64_t mapped_b = g.elastic_exp_vmm.mapped_bytes();
@@ -1187,8 +1194,7 @@ struct NcEngine::Impl {
         const size_t v_row_b = nc_kv_v_row_bytes(cfg.head_dim, dc.kv_type);
         const int64_t ck = kv_chunks_for_bytes(tokens, k_row_b, gran);
         const int64_t cv = kv_chunks_for_bytes(tokens, v_row_b, gran);
-        const size_t idx_row_b = nc_idx_kv_row_bytes(cfg.dsa_head_dim, dc.idx_kv_type);
-        const int64_t ci = kv_chunks_for_bytes(tokens, idx_row_b, gran);
+        const int64_t ci = kv_chunks_for_idx(tokens, cfg.dsa_head_dim, dc.idx_kv_type, gran);
         auto take_fn = [&]() -> uint64_t {
             uint64_t h = nc_vmm_chunk_new(g.dev_id, gran);
             if (h != 0) return h;
@@ -1236,6 +1242,19 @@ struct NcEngine::Impl {
         return true;
     }
 
+    bool alloc_idx_kvarn5_aux(GpuCtx& g, DsaCache& dc, const NcEngineOpts& opts, std::string& err) {
+        if (dc.idx_kv_type != NcIdxKvType::KVARN5) return true;
+        auto& ik = dc.idx_kvarn5;
+        ik.groups  = static_cast<uint8_t*>(dc.idx_k_cache);
+        ik.max_ctx = opts.max_ctx;
+        const size_t stage_el = (size_t)NC_IDX_KVARN5_STAGE_GROUPS *
+                                (size_t)NC_IDX_KVARN5_GROUP * 128u;
+        if (!(ik.stage = g.dev_alloc<uint16_t>(stage_el, err))) return false;
+        if (!(ik.meta  = g.dev_alloc<int32_t>(NC_IDX_KVARN5_META_INTS, err))) return false;
+        nc_idx_kvarn5_init_state(ik, g.stream);
+        return true;
+    }
+
     static NcKvType resolve_layer_kv_type(int dsa_layer_idx, const NcEngineOpts& opts) {
         if (dsa_layer_idx >= 0 && dsa_layer_idx < (int)opts.kv_type_layers.size()) {
             return opts.kv_type_layers[(size_t)dsa_layer_idx];
@@ -1257,7 +1276,7 @@ struct NcEngine::Impl {
         dc.idx_kv_type = layer_idx_kv_type;
         const size_t k_row_b = nc_kv_k_row_bytes(cfg.head_dim, dc.kv_type);
         const size_t v_row_b = nc_kv_v_row_bytes(cfg.head_dim, dc.kv_type);
-        const size_t idx_row_b = nc_idx_kv_row_bytes(cfg.dsa_head_dim, dc.idx_kv_type);
+        const size_t idx_buf_b = nc_idx_kv_buffer_bytes(opts.max_ctx, cfg.dsa_head_dim, dc.idx_kv_type);
         if (active_kv_resident > 0) {
             dc.streamed = true;
             dc.resident_rows = active_kv_resident;
@@ -1268,7 +1287,7 @@ struct NcEngine::Impl {
 
             if (!(dc.k_cache     = g.dev_alloc<uint8_t>((size_t)active_kv_resident * k_row_b, err))) return false;
             if (!(dc.v_cache     = g.dev_alloc<uint8_t>((size_t)active_kv_resident * v_row_b, err))) return false;
-            if (!(dc.idx_k_cache = g.dev_alloc<uint8_t>((size_t)opts.max_ctx * idx_row_b, err))) return false;
+            if (!(dc.idx_k_cache = g.dev_alloc<uint8_t>(idx_buf_b, err))) return false;
 
             const size_t map_b = nc_kv_stream_map_bytes(opts.max_ctx, active_kv_resident);
             uint8_t* map_arena = g.dev_alloc<uint8_t>(map_b, err);
@@ -1306,6 +1325,7 @@ struct NcEngine::Impl {
             }
 
             if (!alloc_kvarn_aux(g, dc, cfg, opts, host_tok_meta_ptr, err)) return false;
+            if (!alloc_idx_kvarn5_aux(g, dc, opts, err)) return false;
 
             dc.copy_runs = NcKvCopyRuns{};
             dc.copy_runs.src[0] = static_cast<const uint8_t*>(dc.host_k_cache);
@@ -1326,8 +1346,9 @@ struct NcEngine::Impl {
         if (!opts.elastic) {
             if (!(dc.k_cache     = g.dev_alloc<uint8_t>((size_t)opts.max_ctx * k_row_b, err))) return false;
             if (!(dc.v_cache     = g.dev_alloc<uint8_t>((size_t)opts.max_ctx * v_row_b, err))) return false;
-            if (!(dc.idx_k_cache = g.dev_alloc<uint8_t>((size_t)opts.max_ctx * idx_row_b, err))) return false;
-            return alloc_kvarn_aux(g, dc, cfg, opts, nullptr, err);
+            if (!(dc.idx_k_cache = g.dev_alloc<uint8_t>(idx_buf_b, err))) return false;
+            if (!alloc_kvarn_aux(g, dc, cfg, opts, nullptr, err)) return false;
+            return alloc_idx_kvarn5_aux(g, dc, opts, err);
         }
         if (nc_vmm_granularity(g.dev_id) == 0) {
             err = "CUDA VMM (--elastic) is not supported on GPU " + std::to_string(g.dev_id);
@@ -1335,7 +1356,7 @@ struct NcEngine::Impl {
         }
         if (!dc.k_vmm.reserve(g.dev_id, (uint64_t)opts.max_ctx * k_row_b) ||
             !dc.v_vmm.reserve(g.dev_id, (uint64_t)opts.max_ctx * v_row_b) ||
-            !dc.idx_vmm.reserve(g.dev_id, (uint64_t)opts.max_ctx * idx_row_b)) {
+            !dc.idx_vmm.reserve(g.dev_id, (uint64_t)idx_buf_b)) {
             err = "CUDA VMM reserve failed for DSA KV cache on GPU " + std::to_string(g.dev_id);
             return false;
         }
@@ -1345,9 +1366,29 @@ struct NcEngine::Impl {
         const int init_tok = std::min(opts.max_ctx, std::max(256, opts.kv_init_tokens));
         if (!map_dsa_to_tokens(g, dc, cfg, init_tok, nullptr, err)) return false;
         if (!alloc_kvarn_aux(g, dc, cfg, opts, nullptr, err)) return false;
+        if (!alloc_idx_kvarn5_aux(g, dc, opts, err)) return false;
         sl.elastic_dsas[(size_t)gi].push_back(&dc);
         sl.kv_mapped_tokens[(size_t)gi] = std::max(sl.kv_mapped_tokens[(size_t)gi], init_tok);
         return true;
+    }
+
+    // KVarN keeps the rows of a group that is not full yet only in its uncompressed stage. A reset gives those rows
+    // up, so checkpoints that end inside such a group cannot be restored any more.
+    // kv_tokens / mtp_kv_tokens cover every row written so far: a group they cover fully has been compressed.
+    static void drop_unsealed_checkpoints(SlotState& sl) {
+        auto uses_kvarn = [](const DsaCache& dc) {
+            return nc_kv_is_kvarn(dc.kv_type) || dc.idx_kv_type == NcIdxKvType::KVARN5;
+        };
+        if (!uses_kvarn(sl.mtp_cache) && std::none_of(sl.dsa_caches.begin(), sl.dsa_caches.end(), uses_kvarn)) return;
+        auto lost = [](int cp_pos, size_t written) {
+            return (cp_pos & 127) != 0 && written < (size_t)(cp_pos | 127) + 1;
+        };
+        sl.checkpoints.erase(
+            std::remove_if(sl.checkpoints.begin(), sl.checkpoints.end(), [&](const PrefixCheckpoint& c) {
+                return lost(c.pos, sl.prefix_kv.kv_tokens.size()) ||
+                       lost(c.mtp_pos, sl.prefix_kv.mtp_kv_tokens.size());
+            }),
+            sl.checkpoints.end());
     }
 
     static void drain_elastic_gpu(GpuCtx& g) {
@@ -1414,7 +1455,13 @@ struct NcEngine::Impl {
                 };
                 shrink_one(dc->k_vmm, k_row_b);
                 shrink_one(dc->v_vmm, v_row_b);
-                shrink_one(dc->idx_vmm, nc_idx_kv_row_bytes(cfg.dsa_head_dim, dc->idx_kv_type));
+                {
+                    const int64_t keep = kv_chunks_for_idx(init_tok, cfg.dsa_head_dim, dc->idx_kv_type, gran);
+                    for (int64_t c = dc->idx_vmm.chunks() - 1; c >= keep; --c) {
+                        uint64_t h = dc->idx_vmm.unmap(c);
+                        if (h != 0) freed.push_back(h);
+                    }
+                }
             }
             sl.kv_mapped_tokens[(size_t)gi] = init_tok;
             if (!freed.empty() && g.elastic_exp_vmm.chunks() > 0) {
@@ -3056,7 +3103,11 @@ struct NcEngine::Impl {
         } else {
             nc_kv_cache_append(ptrs.p_k, ptrs.p_v, c.k_cache, c.v_cache, pos_start, T, cfg.head_dim, g.stream, c.kv_type);
         }
-        nc_idx_k_cache_append(g.d_idx_kn, c.idx_k_cache, pos_start, T, idx_k_dim, g.stream, c.idx_kv_type);
+        if (c.idx_kv_type == NcIdxKvType::KVARN5) {
+            nc_idx_kvarn5_append(g.d_idx_kn, c.idx_kvarn5, pos_start, T, g.stream);
+        } else {
+            nc_idx_k_cache_append(g.d_idx_kn, c.idx_k_cache, pos_start, T, idx_k_dim, g.stream, c.idx_kv_type);
+        }
 
         const int32_t* sparse_ptr = nullptr;
         if (sparse_active) {
@@ -3070,8 +3121,10 @@ struct NcEngine::Impl {
                                     g.d_idx_topk + (size_t)t0 * cfg.dsa_topk,
                                     pos_start + t0, tc, cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk,
                                     g.stream, g.d_idx_topk_scratch,
-                                    (c.idx_kv_type == NcIdxKvType::Q8) ? nc_imma_ok(g.sm_version) : nc_tc_ok(g.sm_version),
-                                    false, c.idx_kv_type);
+                                    (c.idx_kv_type == NcIdxKvType::Q8 || c.idx_kv_type == NcIdxKvType::KVARN5) ? nc_imma_ok(g.sm_version) : nc_tc_ok(g.sm_version),
+                                    false, c.idx_kv_type,
+                                    (c.idx_kv_type == NcIdxKvType::KVARN5) ? &c.idx_kvarn5 : nullptr,
+                                    g.d_idx_kvarn5_q_rot);
             }
             sparse_ptr = g.d_idx_topk;
         }
@@ -3294,7 +3347,11 @@ struct NcEngine::Impl {
                 nc_kv_cache_append(p_k + (size_t)off * kv_dim, p_v + (size_t)off * kv_dim,
                                    c.k_cache, c.v_cache, pos_s, cnt, cfg.head_dim, g.stream, c.kv_type);
             }
-            nc_idx_k_cache_append(g.d_idx_kn + (size_t)off * idx_k_dim, c.idx_k_cache, pos_s, cnt, idx_k_dim, g.stream, c.idx_kv_type);
+            if (c.idx_kv_type == NcIdxKvType::KVARN5) {
+                nc_idx_kvarn5_append(g.d_idx_kn + (size_t)off * idx_k_dim, c.idx_kvarn5, pos_s, cnt, g.stream);
+            } else {
+                nc_idx_k_cache_append(g.d_idx_kn + (size_t)off * idx_k_dim, c.idx_k_cache, pos_s, cnt, idx_k_dim, g.stream, c.idx_kv_type);
+            }
 
             const int32_t* sparse_ptr = nullptr;
             if (pos_s + cnt > cfg.dsa_topk) {
@@ -3307,8 +3364,10 @@ struct NcEngine::Impl {
                                         g.d_idx_topk + (size_t)t0 * cfg.dsa_topk,
                                         pos_s + t0, tc, cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk,
                                         g.stream, g.d_idx_topk_scratch,
-                                        (c.idx_kv_type == NcIdxKvType::Q8) ? nc_imma_ok(g.sm_version) : nc_tc_ok(g.sm_version),
-                                        false, c.idx_kv_type);
+                                        (c.idx_kv_type == NcIdxKvType::Q8 || c.idx_kv_type == NcIdxKvType::KVARN5) ? nc_imma_ok(g.sm_version) : nc_tc_ok(g.sm_version),
+                                        false, c.idx_kv_type,
+                                        (c.idx_kv_type == NcIdxKvType::KVARN5) ? &c.idx_kvarn5 : nullptr,
+                                        g.d_idx_kvarn5_q_rot);
                 }
                 sparse_ptr = g.d_idx_topk;
             }
@@ -5211,12 +5270,14 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     bool any_layer_kvarn = nc_kv_is_kvarn(opts.kv_type);
     bool any_layer_q8_q4 = (opts.kv_type == NcKvType::Q8_0 || opts.kv_type == NcKvType::Q4_0);
     bool any_layer_idx_q8 = (opts.idx_kv_type == NcIdxKvType::Q8);
+    bool any_layer_idx_kvarn5 = (opts.idx_kv_type == NcIdxKvType::KVARN5);
     for (int di = 0; di < n_dsa_with_mtp; ++di) {
         const NcKvType lkv = Impl::resolve_layer_kv_type(di, opts);
         const NcIdxKvType lidx = Impl::resolve_layer_idx_kv_type(di, opts);
         if (nc_kv_is_kvarn(lkv)) any_layer_kvarn = true;
         if (lkv == NcKvType::Q8_0 || lkv == NcKvType::Q4_0) any_layer_q8_q4 = true;
         if (lidx == NcIdxKvType::Q8) any_layer_idx_q8 = true;
+        if (lidx == NcIdxKvType::KVARN5) any_layer_idx_kvarn5 = true;
     }
     if (any_layer_kvarn) {
         if (cfg_.head_dim != 256 || cfg_.n_kv_heads != 1) {
@@ -5229,11 +5290,17 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         err = "Quantized KV cache (--kv q8_0/q4_0) requires head_dim % 32 == 0 (got " + std::to_string(cfg_.head_dim) + ")";
         return false;
     }
-    if (any_layer_idx_q8 && (cfg_.dsa_head_dim != 128 || cfg_.dsa_n_heads < 1 || cfg_.dsa_n_heads > 8)) {
-        err = "Quantized indexer K cache (--kv-idx q8) requires dsa_head_dim == 128 and 1..8 indexer heads (got head_dim " +
+    if ((any_layer_idx_q8 || any_layer_idx_kvarn5) && (cfg_.dsa_head_dim != 128 || cfg_.dsa_n_heads < 1 || cfg_.dsa_n_heads > 8)) {
+        err = "Quantized indexer K cache (--kv-idx q8/kvarn5) requires dsa_head_dim == 128 and 1..8 indexer heads (got head_dim " +
               std::to_string(cfg_.dsa_head_dim) + ", heads " + std::to_string(cfg_.dsa_n_heads) + ")";
         return false;
     }
+#if defined(STRATA_USE_HIP)
+    if (any_layer_idx_kvarn5) {
+        err = "KVarN-5 indexer K cache (--kv-idx kvarn5) is not supported on HIP builds";
+        return false;
+    }
+#endif
     {
         const int min_kv_res = std::max(1, cfg_.dsa_topk);
         if (opts.kv_resident > 0 && opts.kv_resident < min_kv_res) {
@@ -5548,8 +5615,12 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             const NcIdxKvType lidx = Impl::resolve_layer_idx_kv_type(di, opts);
             const size_t k_row_b = nc_kv_k_row_bytes(cfg_.head_dim, lkv);
             const size_t v_row_b = nc_kv_v_row_bytes(cfg_.head_dim, lkv);
-            const size_t idx_row_b = nc_idx_kv_row_bytes(cfg_.dsa_head_dim, lidx);
-            per_slot_kv_est += kv_vram_rows * (k_row_b + v_row_b) + eff_ctx * idx_row_b;
+            size_t idx_b = nc_idx_kv_buffer_bytes((int)eff_ctx, cfg_.dsa_head_dim, lidx);
+            if (lidx == NcIdxKvType::KVARN5) {
+                idx_b += (size_t)NC_IDX_KVARN5_STAGE_GROUPS * (size_t)NC_IDX_KVARN5_GROUP * 128u * sizeof(uint16_t) +
+                         (size_t)NC_IDX_KVARN5_META_INTS * sizeof(int32_t);
+            }
+            per_slot_kv_est += kv_vram_rows * (k_row_b + v_row_b) + idx_b;
             if (active_kv_res > 0) {
                 per_slot_kv_est += nc_kv_stream_map_bytes(opts.max_ctx, active_kv_res);
             }
@@ -5726,6 +5797,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         const size_t max_split_slots = nc_mqa_min_split_slots(Tmax);
         if (!(g.d_attn_split_o  = g.dev_alloc<float>(max_split_slots * cfg_.n_heads * cfg_.head_dim, err))) return false;
         if (!(g.d_attn_split_ml = g.dev_alloc<float>(max_split_slots * cfg_.n_heads * 2, err))) return false;
+        if (any_layer_idx_kvarn5) {
+            const size_t q_rot_el = (size_t)GpuCtx::IDX_TILE * (size_t)cfg_.dsa_n_heads * (size_t)cfg_.dsa_head_dim;
+            if (!(g.d_idx_kvarn5_q_rot = g.dev_alloc<float>(q_rot_el, err))) return false;
+        }
         if (any_layer_kvarn) {
             if (!(g.d_kvarn_k_rot = g.dev_alloc<float>((size_t)Tmax * cfg_.head_dim, err))) return false;
             if (!(g.d_kvarn_v_rot = g.dev_alloc<float>((size_t)Tmax * cfg_.head_dim, err))) return false;
@@ -6040,8 +6115,11 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             const NcIdxKvType lidx = Impl::resolve_layer_idx_kv_type(dsa_layer_idx, opts);
             const size_t k_row_b = nc_kv_k_row_bytes(cfg_.head_dim, lkv);
             const size_t v_row_b = nc_kv_v_row_bytes(cfg_.head_dim, lkv);
-            const size_t idx_row_b = nc_idx_kv_row_bytes(cfg_.dsa_head_dim, lidx);
-            out_idx_b = idx_vram_ctx * idx_row_b;
+            out_idx_b = nc_idx_kv_buffer_bytes((int)idx_vram_ctx, cfg_.dsa_head_dim, lidx);
+            if (lidx == NcIdxKvType::KVARN5) {
+                out_idx_b += (size_t)NC_IDX_KVARN5_STAGE_GROUPS * (size_t)NC_IDX_KVARN5_GROUP * 128u * sizeof(uint16_t) +
+                             (size_t)NC_IDX_KVARN5_META_INTS * sizeof(int32_t);
+            }
             size_t b = kv_vram_rows * (k_row_b + v_row_b) + out_idx_b;
             if (active_kv_res > 0) {
                 b += nc_kv_stream_map_bytes(opts.max_ctx, active_kv_res);
@@ -7011,11 +7089,15 @@ void NcEngine::reset_slot(int slot) {
             if (nc_kv_is_kvarn(dc.kv_type)) {
                 nc_kvarn_rewind(dc.kvarn, 0, g.stream);
             }
+            if (dc.idx_kv_type == NcIdxKvType::KVARN5) {
+                nc_idx_kvarn5_rewind(dc.idx_kvarn5, 0, g.stream);
+            }
         }
     }
     if (impl_->mtp.loaded) {
         sl.mtp_pos = 0;
-        if (sl.mtp_cache.streamed || nc_kv_is_kvarn(sl.mtp_cache.kv_type)) {
+        if (sl.mtp_cache.streamed || nc_kv_is_kvarn(sl.mtp_cache.kv_type) ||
+            sl.mtp_cache.idx_kv_type == NcIdxKvType::KVARN5) {
             auto& gl = impl_->gpus.back();
             cudaSetDevice(gl.dev_id);
             if (sl.mtp_cache.streamed) {
@@ -7026,8 +7108,12 @@ void NcEngine::reset_slot(int slot) {
             if (nc_kv_is_kvarn(sl.mtp_cache.kv_type)) {
                 nc_kvarn_rewind(sl.mtp_cache.kvarn, 0, gl.stream);
             }
+            if (sl.mtp_cache.idx_kv_type == NcIdxKvType::KVARN5) {
+                nc_idx_kvarn5_rewind(sl.mtp_cache.idx_kvarn5, 0, gl.stream);
+            }
         }
     }
+    impl_->drop_unsealed_checkpoints(sl);
     impl_->shrink_kv_to_init_slot(sl, cfg_, opts_, stats_);
     for (auto& g : impl_->gpus) {
         cudaSetDevice(g.dev_id);
@@ -7706,9 +7792,14 @@ int NcEngine::reuse_prefix_slot(int slot, const int* token_ids, int prompt_len, 
             if (!cuda_chk(cudaMemcpyAsync(gs.ssm,    snap.ssm.data(),    s_bytes, cudaMemcpyHostToDevice, g.stream))) return -1;
         } else if (bw.spec.mixer == MixerKind::DSA_MQA) {
             auto& dc = sl.dsa_caches[(size_t)bw.spec.dsa_idx];
-            if (nc_kv_is_kvarn(dc.kv_type)) {
+            if (nc_kv_is_kvarn(dc.kv_type) || dc.idx_kv_type == NcIdxKvType::KVARN5) {
                 if (!cuda_chk(cudaSetDevice(g.dev_id))) return -1;
-                nc_kvarn_rewind(dc.kvarn, best->pos, g.stream);
+                if (nc_kv_is_kvarn(dc.kv_type)) {
+                    nc_kvarn_rewind(dc.kvarn, best->pos, g.stream);
+                }
+                if (dc.idx_kv_type == NcIdxKvType::KVARN5) {
+                    nc_idx_kvarn5_rewind(dc.idx_kvarn5, best->pos, g.stream);
+                }
                 if (!cuda_chk(cudaGetLastError())) return -1;
             }
         }
@@ -7718,6 +7809,10 @@ int NcEngine::reuse_prefix_slot(int slot, const int* token_ids, int prompt_len, 
     if (!cuda_chk(cudaSetDevice(gl.dev_id))) return -1;
     if (impl_->mtp.loaded && nc_kv_is_kvarn(sl.mtp_cache.kv_type)) {
         nc_kvarn_rewind(sl.mtp_cache.kvarn, best->mtp_pos, gl.stream);
+        if (!cuda_chk(cudaGetLastError())) return -1;
+    }
+    if (impl_->mtp.loaded && sl.mtp_cache.idx_kv_type == NcIdxKvType::KVARN5) {
+        nc_idx_kvarn5_rewind(sl.mtp_cache.idx_kvarn5, best->mtp_pos, gl.stream);
         if (!cuda_chk(cudaGetLastError())) return -1;
     }
     if (!cuda_chk(cudaMemcpyAsync(sl.d_saved_last_h, best->saved_last_h.data(),
@@ -7743,8 +7838,8 @@ int NcEngine::reuse_prefix_slot(int slot, const int* token_ids, int prompt_len, 
     sl.mtp_eff_depth = opts_.mtp_depth;
     sl.mtp_cooldown = 0;
     const int keep_rows = impl_->mtp.loaded ? std::max(sl.cur_pos, sl.mtp_pos) : sl.cur_pos;
-    impl_->shrink_kv_host_pinned_slot(sl, keep_rows, /*force_exact=*/false);
-    return best->pos;
+    impl_->shrink_kv_host_pinned_slot(sl, keep_rows, /*force_exact=*/false); // may move or drop checkpoints
+    return sl.cur_pos;
 }
 
 bool NcEngine::rewind_slot(int slot, int target_pos, std::string& err) {
@@ -7794,9 +7889,14 @@ bool NcEngine::rewind_slot(int slot, int target_pos, std::string& err) {
             NC_CUDA_CHECK(cudaMemcpyAsync(gs.ssm,    snap.ssm.data(),    s_bytes, cudaMemcpyHostToDevice, g.stream));
         } else if (bw.spec.mixer == MixerKind::DSA_MQA) {
             auto& dc = sl.dsa_caches[(size_t)bw.spec.dsa_idx];
-            if (nc_kv_is_kvarn(dc.kv_type)) {
+            if (nc_kv_is_kvarn(dc.kv_type) || dc.idx_kv_type == NcIdxKvType::KVARN5) {
                 NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
-                nc_kvarn_rewind(dc.kvarn, found->pos, g.stream);
+                if (nc_kv_is_kvarn(dc.kv_type)) {
+                    nc_kvarn_rewind(dc.kvarn, found->pos, g.stream);
+                }
+                if (dc.idx_kv_type == NcIdxKvType::KVARN5) {
+                    nc_idx_kvarn5_rewind(dc.idx_kvarn5, found->pos, g.stream);
+                }
                 NC_CUDA_CHECK(cudaGetLastError());
             }
         }
@@ -7806,6 +7906,10 @@ bool NcEngine::rewind_slot(int slot, int target_pos, std::string& err) {
     NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
     if (impl_->mtp.loaded && nc_kv_is_kvarn(sl.mtp_cache.kv_type)) {
         nc_kvarn_rewind(sl.mtp_cache.kvarn, found->mtp_pos, gl.stream);
+        NC_CUDA_CHECK(cudaGetLastError());
+    }
+    if (impl_->mtp.loaded && sl.mtp_cache.idx_kv_type == NcIdxKvType::KVARN5) {
+        nc_idx_kvarn5_rewind(sl.mtp_cache.idx_kvarn5, found->mtp_pos, gl.stream);
         NC_CUDA_CHECK(cudaGetLastError());
     }
     NC_CUDA_CHECK(cudaMemcpyAsync(sl.d_saved_last_h, found->saved_last_h.data(),
@@ -10300,10 +10404,11 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             const auto& bw = impl_->blocks[(size_t)b];
             if (bw.spec.mixer != MixerKind::DSA_MQA) continue;
             auto& dc = sl.dsa_caches[(size_t)bw.spec.dsa_idx];
-            if (!nc_kv_is_kvarn(dc.kv_type)) continue;
+            if (!nc_kv_is_kvarn(dc.kv_type) && dc.idx_kv_type != NcIdxKvType::KVARN5) continue;
             auto& g = impl_->gpus[(size_t)bw.gpu_slot];
             NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
-            nc_kvarn_rewind(dc.kvarn, sl.cur_pos, g.stream);
+            if (nc_kv_is_kvarn(dc.kv_type)) nc_kvarn_rewind(dc.kvarn, sl.cur_pos, g.stream);
+            if (dc.idx_kv_type == NcIdxKvType::KVARN5) nc_idx_kvarn5_rewind(dc.idx_kvarn5, sl.cur_pos, g.stream);
             NC_CUDA_CHECK(cudaGetLastError());
         }
         NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
@@ -10321,9 +10426,12 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             } else {
                 const int prev_mtp_pos = sl.mtp_pos;
                 sl.mtp_pos = saved_mtp_pos + accepted + 1;
-                if (nc_kv_is_kvarn(sl.mtp_cache.kv_type) && sl.mtp_pos < prev_mtp_pos) {
-                    nc_kvarn_rewind(sl.mtp_cache.kvarn, sl.mtp_pos, gl.stream);
-                    NC_CUDA_CHECK(cudaGetLastError());
+                if (sl.mtp_pos < prev_mtp_pos) {
+                    if (nc_kv_is_kvarn(sl.mtp_cache.kv_type)) nc_kvarn_rewind(sl.mtp_cache.kvarn, sl.mtp_pos, gl.stream);
+                    if (sl.mtp_cache.idx_kv_type == NcIdxKvType::KVARN5) nc_idx_kvarn5_rewind(sl.mtp_cache.idx_kvarn5, sl.mtp_pos, gl.stream);
+                    if (nc_kv_is_kvarn(sl.mtp_cache.kv_type) || sl.mtp_cache.idx_kv_type == NcIdxKvType::KVARN5) {
+                        NC_CUDA_CHECK(cudaGetLastError());
+                    }
                 }
             }
         }
@@ -10344,9 +10452,12 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         } else if (accepted > 0) {
             const int prev_mtp_pos = sl.mtp_pos;
             sl.mtp_pos = saved_mtp_pos + accepted;
-            if (nc_kv_is_kvarn(sl.mtp_cache.kv_type) && sl.mtp_pos < prev_mtp_pos) {
-                nc_kvarn_rewind(sl.mtp_cache.kvarn, sl.mtp_pos, gl.stream);
-                NC_CUDA_CHECK(cudaGetLastError());
+            if (sl.mtp_pos < prev_mtp_pos) {
+                if (nc_kv_is_kvarn(sl.mtp_cache.kv_type)) nc_kvarn_rewind(sl.mtp_cache.kvarn, sl.mtp_pos, gl.stream);
+                if (sl.mtp_cache.idx_kv_type == NcIdxKvType::KVARN5) nc_idx_kvarn5_rewind(sl.mtp_cache.idx_kvarn5, sl.mtp_pos, gl.stream);
+                if (nc_kv_is_kvarn(sl.mtp_cache.kv_type) || sl.mtp_cache.idx_kv_type == NcIdxKvType::KVARN5) {
+                    NC_CUDA_CHECK(cudaGetLastError());
+                }
             }
             if (sl.mtp_pos < opts_.max_ctx) {
                 impl_->run_mtp_step_slot(sl, gl, cfg_, draft_ids.back(), gl.d_final_h + (size_t)(accepted - 1) * H,
@@ -10356,9 +10467,12 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             // Step 0 already wrote last_token into sl.mtp_cache at saved_mtp_pos; keep sl.mtp_pos = saved_mtp_pos + 1.
             const int prev_mtp_pos = sl.mtp_pos;
             sl.mtp_pos = saved_mtp_pos + 1;
-            if (nc_kv_is_kvarn(sl.mtp_cache.kv_type) && sl.mtp_pos < prev_mtp_pos) {
-                nc_kvarn_rewind(sl.mtp_cache.kvarn, sl.mtp_pos, gl.stream);
-                NC_CUDA_CHECK(cudaGetLastError());
+            if (sl.mtp_pos < prev_mtp_pos) {
+                if (nc_kv_is_kvarn(sl.mtp_cache.kv_type)) nc_kvarn_rewind(sl.mtp_cache.kvarn, sl.mtp_pos, gl.stream);
+                if (sl.mtp_cache.idx_kv_type == NcIdxKvType::KVARN5) nc_idx_kvarn5_rewind(sl.mtp_cache.idx_kvarn5, sl.mtp_pos, gl.stream);
+                if (nc_kv_is_kvarn(sl.mtp_cache.kv_type) || sl.mtp_cache.idx_kv_type == NcIdxKvType::KVARN5) {
+                    NC_CUDA_CHECK(cudaGetLastError());
+                }
             }
         }
     }
@@ -10798,10 +10912,11 @@ bool NcEngine::step_mtp_batch(std::vector<NcMtpBatchSlot>& batch, std::string& e
                 const auto& bw = impl_->blocks[(size_t)b];
                 if (bw.spec.mixer != MixerKind::DSA_MQA) continue;
                 auto& dc = sl.dsa_caches[(size_t)bw.spec.dsa_idx];
-                if (!nc_kv_is_kvarn(dc.kv_type)) continue;
+                if (!nc_kv_is_kvarn(dc.kv_type) && dc.idx_kv_type != NcIdxKvType::KVARN5) continue;
                 auto& g = impl_->gpus[(size_t)bw.gpu_slot];
                 NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
-                nc_kvarn_rewind(dc.kvarn, sl.cur_pos, g.stream);
+                if (nc_kv_is_kvarn(dc.kv_type)) nc_kvarn_rewind(dc.kvarn, sl.cur_pos, g.stream);
+                if (dc.idx_kv_type == NcIdxKvType::KVARN5) nc_idx_kvarn5_rewind(dc.idx_kvarn5, sl.cur_pos, g.stream);
                 NC_CUDA_CHECK(cudaGetLastError());
             }
             NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
@@ -10821,9 +10936,12 @@ bool NcEngine::step_mtp_batch(std::vector<NcMtpBatchSlot>& batch, std::string& e
                 } else if (!used_lookup[i]) {
                     const int prev_mtp_pos = sl.mtp_pos;
                     sl.mtp_pos = saved_mtp_pos[i] + accepted[i] + 1;
-                    if (nc_kv_is_kvarn(sl.mtp_cache.kv_type) && sl.mtp_pos < prev_mtp_pos) {
-                        nc_kvarn_rewind(sl.mtp_cache.kvarn, sl.mtp_pos, gl.stream);
-                        NC_CUDA_CHECK(cudaGetLastError());
+                    if (sl.mtp_pos < prev_mtp_pos) {
+                        if (nc_kv_is_kvarn(sl.mtp_cache.kv_type)) nc_kvarn_rewind(sl.mtp_cache.kvarn, sl.mtp_pos, gl.stream);
+                        if (sl.mtp_cache.idx_kv_type == NcIdxKvType::KVARN5) nc_idx_kvarn5_rewind(sl.mtp_cache.idx_kvarn5, sl.mtp_pos, gl.stream);
+                        if (nc_kv_is_kvarn(sl.mtp_cache.kv_type) || sl.mtp_cache.idx_kv_type == NcIdxKvType::KVARN5) {
+                            NC_CUDA_CHECK(cudaGetLastError());
+                        }
                     }
                 }
             }
@@ -10847,9 +10965,12 @@ bool NcEngine::step_mtp_batch(std::vector<NcMtpBatchSlot>& batch, std::string& e
             } else if (!draft_ids[i].empty()) {
                 const int prev_mtp_pos = sl.mtp_pos;
                 sl.mtp_pos = saved_mtp_pos[i] + accepted[i];
-                if (nc_kv_is_kvarn(sl.mtp_cache.kv_type) && sl.mtp_pos < prev_mtp_pos) {
-                    nc_kvarn_rewind(sl.mtp_cache.kvarn, sl.mtp_pos, gl.stream);
-                    NC_CUDA_CHECK(cudaGetLastError());
+                if (sl.mtp_pos < prev_mtp_pos) {
+                    if (nc_kv_is_kvarn(sl.mtp_cache.kv_type)) nc_kvarn_rewind(sl.mtp_cache.kvarn, sl.mtp_pos, gl.stream);
+                    if (sl.mtp_cache.idx_kv_type == NcIdxKvType::KVARN5) nc_idx_kvarn5_rewind(sl.mtp_cache.idx_kvarn5, sl.mtp_pos, gl.stream);
+                    if (nc_kv_is_kvarn(sl.mtp_cache.kv_type) || sl.mtp_cache.idx_kv_type == NcIdxKvType::KVARN5) {
+                        NC_CUDA_CHECK(cudaGetLastError());
+                    }
                 }
                 if (sl.mtp_pos < opts_.max_ctx && accepted[i] > 0) {
                     impl_->run_mtp_step_slot(sl, gl, cfg_, draft_ids[i].back(),
@@ -10859,9 +10980,12 @@ bool NcEngine::step_mtp_batch(std::vector<NcMtpBatchSlot>& batch, std::string& e
             } else if (mtp_steps_run[i] > 0) {
                 const int prev_mtp_pos = sl.mtp_pos;
                 sl.mtp_pos = saved_mtp_pos[i] + 1;
-                if (nc_kv_is_kvarn(sl.mtp_cache.kv_type) && sl.mtp_pos < prev_mtp_pos) {
-                    nc_kvarn_rewind(sl.mtp_cache.kvarn, sl.mtp_pos, gl.stream);
-                    NC_CUDA_CHECK(cudaGetLastError());
+                if (sl.mtp_pos < prev_mtp_pos) {
+                    if (nc_kv_is_kvarn(sl.mtp_cache.kv_type)) nc_kvarn_rewind(sl.mtp_cache.kvarn, sl.mtp_pos, gl.stream);
+                    if (sl.mtp_cache.idx_kv_type == NcIdxKvType::KVARN5) nc_idx_kvarn5_rewind(sl.mtp_cache.idx_kvarn5, sl.mtp_pos, gl.stream);
+                    if (nc_kv_is_kvarn(sl.mtp_cache.kv_type) || sl.mtp_cache.idx_kv_type == NcIdxKvType::KVARN5) {
+                        NC_CUDA_CHECK(cudaGetLastError());
+                    }
                 }
             } else if (saved_pos[i] > 0 && sl.mtp_pos < opts_.max_ctx && gl.d_mtp_prev_h != nullptr) {
                 // Plain 1-token decode inside a mixed MTP batch: keep this slot's MTP cache aligned

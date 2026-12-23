@@ -4493,15 +4493,950 @@ bool nc_dsa_indexer_scores_q8_tc(const __nv_bfloat16* q_idx, const __nv_bfloat16
     return false;
 }
 
+
+// ============================================================================
+// KVarN 5-bit DSA indexer cache: sealed 128-token groups + 3-slot FP16 stage
+// Kernels taken from nc_idx_bench.cu (vec and one-part centered TC scorer).
+// ============================================================================
+
+static constexpr int   kIdxKvarn5Dim        = 128;
+static constexpr int   kIdxKvarn5Group      = NC_IDX_KVARN5_GROUP;        // 128
+static constexpr int   kIdxKvarn5Sinkhorn   = 16;
+static constexpr int   kIdxKvarn5TileStride = kIdxKvarn5Group + 2;        // 130 (bank-conflict-free)
+static constexpr float kIdxKvarn5InvSqrt128 = 0.08838834764831844f;
+
+// Split 4-bit low nibble + 1-bit MSB plane (11,008 B = 86 B/token).
+struct alignas(16) IdxKvarn5Group {
+    uint4    lo4[4][128]; //  8,192 B (64 B/tok)
+    uint4    hi1[128];    //  2,048 B (16 B/tok)
+    uint16_t col[128];    //    256 B ( 2 B/tok), FP16 raw bits, col > 0
+    uint16_t sc[128];     //    256 B ( 2 B/tok), FP16 raw bits
+    uint16_t zp[128];     //    256 B ( 2 B/tok), FP16 raw bits
+};
+static_assert(sizeof(IdxKvarn5Group) == NC_IDX_KVARN5_GROUP_BYTES, "IdxKvarn5Group must be 86 B/token");
+
+__device__ __forceinline__ int idx_kvarn5_stage_slot(int g) {
+    return g % NC_IDX_KVARN5_STAGE_GROUPS;
+}
+
+__device__ __forceinline__ float idx_kvarn5_f16_to_f32(uint16_t bits) {
+    __half h;
+    memcpy(&h, &bits, 2);
+    return __half2float(h);
+}
+
+// Orthonormal 128-point Walsh-Hadamard transform (H_128 / sqrt(128)) across one warp.
+// Lane L (0..31) holds elements [4*L, 4*L+1, 4*L+2, 4*L+3] in (v0, v1, v2, v3).
+__device__ __forceinline__ void idx_kvarn5_fwht128_warp_4x(
+    float& v0, float& v1, float& v2, float& v3, int lane) {
+    const float a0 = v0 + v1, b0 = v0 - v1;
+    const float a1 = v2 + v3, b1 = v2 - v3;
+    v0 = a0 + a1;
+    v2 = a0 - a1;
+    v1 = b0 + b1;
+    v3 = b0 - b1;
+
+    #pragma unroll
+    for (int mask = 1; mask <= 16; mask <<= 1) {
+        const float o0 = __shfl_xor_sync(0xFFFFFFFFu, v0, mask);
+        const float o1 = __shfl_xor_sync(0xFFFFFFFFu, v1, mask);
+        const float o2 = __shfl_xor_sync(0xFFFFFFFFu, v2, mask);
+        const float o3 = __shfl_xor_sync(0xFFFFFFFFu, v3, mask);
+        const bool hi = (lane & mask) != 0;
+        v0 = hi ? (o0 - v0) : (v0 + o0);
+        v1 = hi ? (o1 - v1) : (v1 + o1);
+        v2 = hi ? (o2 - v2) : (v2 + o2);
+        v3 = hi ? (o3 - v3) : (v3 + o3);
+    }
+
+    v0 *= kIdxKvarn5InvSqrt128;
+    v1 *= kIdxKvarn5InvSqrt128;
+    v2 *= kIdxKvarn5InvSqrt128;
+    v3 *= kIdxKvarn5InvSqrt128;
+}
+
+// Standalone query rotation kernel (1 warp per (t, h) vector).
+__global__ void k_idx_kvarn5_fwht_128_bf16_to_f32(const __nv_bfloat16* __restrict__ q_in,
+                                                  float* __restrict__ q_out,
+                                                  int num_vecs) {
+    const int vec = (int)blockIdx.x;
+    if (vec >= num_vecs) return;
+    const int lane = (int)threadIdx.x; // 0..31
+    const uint2 qb = __ldg(reinterpret_cast<const uint2*>(q_in + (int64_t)vec * 128) + lane);
+    const float2 q01 = nc_bf162_to_f32x2_dev(qb.x);
+    const float2 q23 = nc_bf162_to_f32x2_dev(qb.y);
+    float v0 = q01.x, v1 = q01.y, v2 = q23.x, v3 = q23.y;
+    idx_kvarn5_fwht128_warp_4x(v0, v1, v2, v3, lane);
+    reinterpret_cast<float4*>(q_out + (int64_t)vec * 128)[lane] = make_float4(v0, v1, v2, v3);
+}
+
+__global__ void k_idx_kvarn5_init_meta(int32_t* __restrict__ meta) {
+    meta[0] = 0;
+    meta[1] = -1;
+    meta[2] = -1;
+    meta[3] = -1;
+}
+
+__device__ __forceinline__ float idx_kvarn5_col_std(const uint16_t* __restrict__ sm_tile,
+                                                    const float* __restrict__ sm_inv_r,
+                                                    int col, float inv_c) {
+    float sum = 0.0f;
+    #pragma unroll 4
+    for (int r = 0; r < kIdxKvarn5Dim; ++r) {
+        sum += idx_kvarn5_f16_to_f32(sm_tile[r * kIdxKvarn5TileStride + col]) * sm_inv_r[r];
+    }
+    const float mean = sum * (1.0f / (float)kIdxKvarn5Dim);
+    float var_sum = 0.0f;
+    #pragma unroll 4
+    for (int r = 0; r < kIdxKvarn5Dim; ++r) {
+        const float v = idx_kvarn5_f16_to_f32(sm_tile[r * kIdxKvarn5TileStride + col]) * sm_inv_r[r];
+        const float diff = v - mean;
+        var_sum = fmaf(diff, diff, var_sum);
+    }
+    return sqrtf(fmaxf(var_sum * (1.0f / (float)(kIdxKvarn5Dim - 1)), 0.0f)) * inv_c;
+}
+
+__device__ __forceinline__ float idx_kvarn5_row_std(const uint16_t* __restrict__ sm_tile,
+                                                    const float* __restrict__ sm_inv_c,
+                                                    int row, float inv_r) {
+    float sum = 0.0f;
+    #pragma unroll 4
+    for (int c = 0; c < kIdxKvarn5Group; ++c) {
+        sum += idx_kvarn5_f16_to_f32(sm_tile[row * kIdxKvarn5TileStride + c]) * sm_inv_c[c];
+    }
+    const float mean = sum * (1.0f / (float)kIdxKvarn5Group);
+    float var_sum = 0.0f;
+    #pragma unroll 4
+    for (int c = 0; c < kIdxKvarn5Group; ++c) {
+        const float v = idx_kvarn5_f16_to_f32(sm_tile[row * kIdxKvarn5TileStride + c]) * sm_inv_c[c];
+        const float diff = v - mean;
+        var_sum = fmaf(diff, diff, var_sum);
+    }
+    return sqrtf(fmaxf(var_sum * (1.0f / (float)(kIdxKvarn5Group - 1)), 0.0f)) * inv_r;
+}
+
+// Seals every complete 128-token group [g_seal_first, g_seal_first + gridDim.x).
+// Rows < pos_start come from the untouched FP16 stage ring; rows >= pos_start are rotated
+// directly from BF16 k_idx with FWHT-128 and rounded to FP16.
+__global__ void k_idx_kvarn5_seal_batch(const __nv_bfloat16* __restrict__ k_idx,
+                                        const uint16_t* __restrict__ stage,
+                                        IdxKvarn5Group* __restrict__ groups,
+                                        int g_seal_first, int pos_start) {
+    __shared__ uint16_t sm_tile[kIdxKvarn5Dim * kIdxKvarn5TileStride];
+    __shared__ float sm_log_r[kIdxKvarn5Dim];
+    __shared__ float sm_log_c[kIdxKvarn5Group];
+    __shared__ float sm_inv_r[kIdxKvarn5Dim];
+    __shared__ float sm_inv_c[kIdxKvarn5Group];
+    __shared__ float sm_best_r[kIdxKvarn5Dim];
+    __shared__ float sm_best_c[kIdxKvarn5Group];
+    __shared__ float sm_sd_r[kIdxKvarn5Dim];
+    __shared__ float sm_sd_c[kIdxKvarn5Group];
+    __shared__ float sm_red[4][4];
+    __shared__ float sm_best_imb;
+    __shared__ int sm_take_best;
+
+    const int seal_g = g_seal_first + (int)blockIdx.x;
+    const int tid = (int)threadIdx.x; // 0..127
+    const int wid = tid >> 5;          // 0..3
+    const int lane = tid & 31;         // 0..31
+    const uint16_t* stage_base = stage + (size_t)idx_kvarn5_stage_slot(seal_g) * (size_t)(kIdxKvarn5Group * kIdxKvarn5Dim);
+
+    // Load 128 tokens (4 warps x 32 tokens) into sm_tile[d * stride + c] as FP16 rotated values.
+    const int d0 = lane * 4;
+    #pragma unroll 4
+    for (int ci = 0; ci < 32; ++ci) {
+        const int c = wid * 32 + ci;
+        const int cell = seal_g * kIdxKvarn5Group + c;
+        if (cell >= pos_start) {
+            const uint2 kb = __ldg(reinterpret_cast<const uint2*>(k_idx + (int64_t)(cell - pos_start) * 128) + lane);
+            const float2 k01 = nc_bf162_to_f32x2_dev(kb.x);
+            const float2 k23 = nc_bf162_to_f32x2_dev(kb.y);
+            float v0 = k01.x, v1 = k01.y, v2 = k23.x, v3 = k23.y;
+            idx_kvarn5_fwht128_warp_4x(v0, v1, v2, v3, lane);
+            sm_tile[(d0 + 0) * kIdxKvarn5TileStride + c] = __half_as_ushort(__float2half_rn(v0));
+            sm_tile[(d0 + 1) * kIdxKvarn5TileStride + c] = __half_as_ushort(__float2half_rn(v1));
+            sm_tile[(d0 + 2) * kIdxKvarn5TileStride + c] = __half_as_ushort(__float2half_rn(v2));
+            sm_tile[(d0 + 3) * kIdxKvarn5TileStride + c] = __half_as_ushort(__float2half_rn(v3));
+        } else {
+            const uint2 kh = __ldg(reinterpret_cast<const uint2*>(stage_base + (size_t)c * 128) + lane);
+            sm_tile[(d0 + 0) * kIdxKvarn5TileStride + c] = (uint16_t)(kh.x & 0xFFFFu);
+            sm_tile[(d0 + 1) * kIdxKvarn5TileStride + c] = (uint16_t)(kh.x >> 16);
+            sm_tile[(d0 + 2) * kIdxKvarn5TileStride + c] = (uint16_t)(kh.y & 0xFFFFu);
+            sm_tile[(d0 + 3) * kIdxKvarn5TileStride + c] = (uint16_t)(kh.y >> 16);
+        }
+    }
+
+    sm_log_r[tid] = 0.0f;
+    sm_log_c[tid] = 0.0f;
+    sm_inv_r[tid] = 1.0f;
+    sm_inv_c[tid] = 1.0f;
+    sm_best_r[tid] = 0.0f;
+    sm_best_c[tid] = 0.0f;
+    __syncthreads();
+
+    auto reduce_imbalance = [&](bool is_init) {
+        float cmin = sm_sd_c[tid], cmax = cmin;
+        float rmin = sm_sd_r[tid], rmax = rmin;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            cmin = fminf(cmin, __shfl_xor_sync(0xFFFFFFFFu, cmin, off));
+            cmax = fmaxf(cmax, __shfl_xor_sync(0xFFFFFFFFu, cmax, off));
+            rmin = fminf(rmin, __shfl_xor_sync(0xFFFFFFFFu, rmin, off));
+            rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, off));
+        }
+        if (lane == 0) {
+            sm_red[wid][0] = cmin; sm_red[wid][1] = cmax;
+            sm_red[wid][2] = rmin; sm_red[wid][3] = rmax;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float fcmin = sm_red[0][0], fcmax = sm_red[0][1];
+            float frmin = sm_red[0][2], frmax = sm_red[0][3];
+            #pragma unroll
+            for (int i = 1; i < 4; ++i) {
+                fcmin = fminf(fcmin, sm_red[i][0]); fcmax = fmaxf(fcmax, sm_red[i][1]);
+                frmin = fminf(frmin, sm_red[i][2]); frmax = fmaxf(frmax, sm_red[i][3]);
+            }
+            const float imb = (fcmax / fmaxf(fcmin, 1e-8f)) + (frmax / fmaxf(frmin, 1e-8f));
+            if (is_init) {
+                sm_best_imb = imb;
+                sm_take_best = 0;
+            } else if (imb <= sm_best_imb) {
+                sm_best_imb = imb;
+                sm_take_best = 1;
+            } else {
+                sm_take_best = 0;
+            }
+        }
+        __syncthreads();
+    };
+
+    // Identity candidate (log_r = log_c = 0).
+    sm_sd_c[tid] = idx_kvarn5_col_std(sm_tile, sm_inv_r, tid, 1.0f);
+    sm_sd_r[tid] = idx_kvarn5_row_std(sm_tile, sm_inv_c, tid, 1.0f);
+    __syncthreads();
+    reduce_imbalance(true);
+
+    #pragma unroll 1
+    for (int it = 0; it < kIdxKvarn5Sinkhorn; ++it) {
+        {
+            const float lc = sm_log_c[tid];
+            const float sd = fminf(fmaxf(idx_kvarn5_col_std(sm_tile, sm_inv_r, tid, sm_inv_c[tid]), 1e-3f), 1e3f);
+            const float lc_new = fminf(fmaxf(lc + logf(sd), -0.3f), 10.0f);
+            sm_log_c[tid] = lc_new;
+            sm_inv_c[tid] = expf(-lc_new);
+        }
+        __syncthreads();
+
+        {
+            const float lr = sm_log_r[tid];
+            const float sd_unscaled = idx_kvarn5_row_std(sm_tile, sm_inv_c, tid, 1.0f);
+            const float sd = fminf(fmaxf(sd_unscaled * sm_inv_r[tid], 1e-3f), 1e3f);
+            const float lr_new = fminf(fmaxf(lr + logf(sd), -0.3f), 10.0f);
+            const float inv_r_new = expf(-lr_new);
+            sm_log_r[tid] = lr_new;
+            sm_inv_r[tid] = inv_r_new;
+            sm_sd_r[tid] = sd_unscaled * inv_r_new;
+        }
+        __syncthreads();
+
+        sm_sd_c[tid] = idx_kvarn5_col_std(sm_tile, sm_inv_r, tid, sm_inv_c[tid]);
+        __syncthreads();
+        reduce_imbalance(false);
+
+        if (sm_take_best) {
+            sm_best_r[tid] = sm_log_r[tid];
+            sm_best_c[tid] = sm_log_c[tid];
+        }
+        __syncthreads();
+    }
+
+    const float sr = expf(sm_best_r[tid]);
+    const float sc = expf(sm_best_c[tid]);
+    sm_inv_r[tid] = expf(-sm_best_r[tid]);
+    sm_inv_c[tid] = expf(-sm_best_c[tid]);
+    __syncthreads();
+
+    // Per-row asymmetric 5-bit affine quantization (row = d = tid).
+    const float inv_r = sm_inv_r[tid];
+    float lo = 1e30f, hi = -1e30f;
+    #pragma unroll 4
+    for (int c = 0; c < kIdxKvarn5Group; ++c) {
+        const float bal = idx_kvarn5_f16_to_f32(sm_tile[tid * kIdxKvarn5TileStride + c]) * inv_r * sm_inv_c[c];
+        lo = fminf(lo, bal);
+        hi = fmaxf(hi, bal);
+    }
+    const float qscale = fmaxf((hi - lo) / 31.0f, 1e-10f);
+
+    IdxKvarn5Group& grp = groups[seal_g];
+    grp.col[tid] = __half_as_ushort(__float2half_rn(sc));
+    grp.sc[tid]  = __half_as_ushort(__float2half_rn(sr * qscale));
+    grp.zp[tid]  = __half_as_ushort(__float2half_rn(sr * lo));
+
+    #pragma unroll 4
+    for (int c = 0; c < kIdxKvarn5Group; ++c) {
+        const float bal = idx_kvarn5_f16_to_f32(sm_tile[tid * kIdxKvarn5TileStride + c]) * inv_r * sm_inv_c[c];
+        int q = (int)roundf((bal - lo) / qscale);
+        q = max(0, min(31, q));
+        sm_tile[tid * kIdxKvarn5TileStride + c] = (uint16_t)q;
+    }
+    __syncthreads();
+
+    // Transpose role: thread tid owns token c = tid and packs lo4[4][c] and hi1[c].
+    const int c = tid;
+    uint32_t hi_words[4] = {0u, 0u, 0u, 0u};
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const int r0 = b * 32;
+        uint32_t lo_w[4] = {0u, 0u, 0u, 0u};
+        uint32_t hw = 0u;
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            const uint32_t q = (uint32_t)sm_tile[(r0 + i) * kIdxKvarn5TileStride + c];
+            lo_w[i >> 3] |= ((q & 0xFu) << ((i & 7) * 4));
+            hw |= (((q >> 4) & 1u) << i);
+        }
+        grp.lo4[b][c] = make_uint4(lo_w[0], lo_w[1], lo_w[2], lo_w[3]);
+        hi_words[b] = hw;
+    }
+    grp.hi1[c] = make_uint4(hi_words[0], hi_words[1], hi_words[2], hi_words[3]);
+}
+
+// Writes the surviving tail span [tail_lo, tail_lo + tail_count) (at most 3 groups) into the FP16 stage ring.
+__global__ void k_idx_kvarn5_stage_write_tail(const __nv_bfloat16* __restrict__ k_idx,
+                                              uint16_t* __restrict__ stage,
+                                              int32_t* __restrict__ meta,
+                                              int tail_lo, int tail_count, int pos_start) {
+    const int tok_i = (int)blockIdx.x;
+    if (tok_i >= tail_count) return;
+    const int lane = (int)threadIdx.x; // 0..31
+    const int pos = tail_lo + tok_i;
+    const int g = pos >> 7;
+    const int tok = pos & 127;
+    const int slot = idx_kvarn5_stage_slot(g);
+
+    const uint2 kb = __ldg(reinterpret_cast<const uint2*>(k_idx + (int64_t)(pos - pos_start) * 128) + lane);
+    const float2 k01 = nc_bf162_to_f32x2_dev(kb.x);
+    const float2 k23 = nc_bf162_to_f32x2_dev(kb.y);
+    float v0 = k01.x, v1 = k01.y, v2 = k23.x, v3 = k23.y;
+    idx_kvarn5_fwht128_warp_4x(v0, v1, v2, v3, lane);
+
+    uint2 out_h;
+    out_h.x = (uint32_t)__half_as_ushort(__float2half_rn(v0)) |
+              ((uint32_t)__half_as_ushort(__float2half_rn(v1)) << 16);
+    out_h.y = (uint32_t)__half_as_ushort(__float2half_rn(v2)) |
+              ((uint32_t)__half_as_ushort(__float2half_rn(v3)) << 16);
+    uint16_t* dst = stage + ((size_t)slot * kIdxKvarn5Group + (size_t)tok) * kIdxKvarn5Dim;
+    reinterpret_cast<uint2*>(dst)[lane] = out_h;
+
+    if (tok_i == 0 && lane == 0) {
+        const int end_pos = tail_lo + tail_count;
+        const int g_first = tail_lo >> 7;
+        const int g_last = (end_pos - 1) >> 7;
+        for (int gg = g_first; gg <= g_last; ++gg) {
+            meta[1 + idx_kvarn5_stage_slot(gg)] = gg;
+        }
+        meta[0] = end_pos >> 7;
+    }
+}
+
+// The stage tags stay: they name the group whose rows each stage slot holds, and only a write changes that.
+__global__ void k_idx_kvarn5_rewind_boundary(int32_t* __restrict__ meta, int num_sealed) {
+    meta[0] = num_sealed;
+}
+
+// Single-block smart rewind to any token boundary upto_pos:
+// - if meta[1 + (g_u % 3)] == g_u, keeps the exact FP16 stage slot intact (zero loss);
+// - otherwise restores [g_u * 128, upto_pos) from sealed IdxKvarn5Group[g_u] into stage[g_u % 3].
+__global__ void k_idx_kvarn5_rewind_state(const IdxKvarn5Group* __restrict__ groups,
+                                          uint16_t* __restrict__ stage,
+                                          int32_t* __restrict__ meta,
+                                          int upto_pos) {
+    const int tid = (int)threadIdx.x; // 0..127
+    const int g_u = upto_pos >> 7;
+    const int rem = upto_pos & 127; // never 0 here: nc_idx_kvarn5_rewind sends borders to k_idx_kvarn5_rewind_boundary
+    const int s_u = idx_kvarn5_stage_slot(g_u);
+    __shared__ int s_exact;
+    if (tid == 0) s_exact = (meta[1 + s_u] == g_u) ? 1 : 0;
+    __syncthreads();
+
+    if (!s_exact) {
+        const IdxKvarn5Group& grp = groups[g_u];
+        const float sc_d = idx_kvarn5_f16_to_f32(__ldg(&grp.sc[tid]));
+        const float zp_d = idx_kvarn5_f16_to_f32(__ldg(&grp.zp[tid]));
+        const int b = tid >> 5;       // 0..3
+        const int i = tid & 31;       // 0..31
+        const int w_idx = i >> 3;     // 0..3
+        const int sh = (i & 7) * 4;   // 0..28
+        uint16_t* stg_slot = stage + (size_t)s_u * (size_t)(kIdxKvarn5Group * kIdxKvarn5Dim);
+        for (int c = 0; c < rem; ++c) {
+            const float col_c = idx_kvarn5_f16_to_f32(__ldg(&grp.col[c]));
+            const uint32_t lo_word = __ldg(reinterpret_cast<const uint32_t*>(&grp.lo4[b][c]) + w_idx);
+            const uint32_t hi_word = __ldg(reinterpret_cast<const uint32_t*>(&grp.hi1[c]) + b);
+            const uint32_t q = ((lo_word >> sh) & 0xFu) | (((hi_word >> i) & 1u) << 4);
+            const float val = col_c * fmaf(sc_d, (float)q, zp_d);
+            stg_slot[(size_t)c * kIdxKvarn5Dim + tid] = __half_as_ushort(__float2half_rn(val));
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        meta[0] = g_u;
+        meta[1 + s_u] = g_u; // the other tags stay true, their slots were not touched
+    }
+}
+
+template <int HEADS>
+__device__ __forceinline__ void idx_kvarn5_accum_4(
+    float (&acc)[HEADS], const float4 s_Qsc4[HEADS][32], int v_idx,
+    uint32_t lo_nib4, uint32_t hi_bit4) {
+    const float c0 = (float)((lo_nib4 & 0xFu)         | ((hi_bit4 & 1u) << 4));
+    const float c1 = (float)(((lo_nib4 >> 4) & 0xFu)  | ((hi_bit4 & 2u) << 3));
+    const float c2 = (float)(((lo_nib4 >> 8) & 0xFu)  | ((hi_bit4 & 4u) << 2));
+    const float c3 = (float)(((lo_nib4 >> 12) & 0xFu) | ((hi_bit4 & 8u) << 1));
+    #pragma unroll
+    for (int h = 0; h < HEADS; ++h) {
+        const float4 qv = s_Qsc4[h][v_idx];
+        acc[h] = fmaf(qv.x, c0, acc[h]);
+        acc[h] = fmaf(qv.y, c1, acc[h]);
+        acc[h] = fmaf(qv.z, c2, acc[h]);
+        acc[h] = fmaf(qv.w, c3, acc[h]);
+    }
+}
+
+// KVarN 5-bit vector scorer (from nc_idx_bench.cu).
+// Reads num_sealed = meta[0] on device so scoring inside a sealed or stage group is always exact.
+template <int HEADS>
+__global__ void __launch_bounds__(128, (HEADS <= 4) ? 8 : 4)
+k_dsa_indexer_scores_vec_kvarn5(const __nv_bfloat16* __restrict__ q_idx,
+                                const __nv_bfloat16* __restrict__ w_idx,
+                                const IdxKvarn5Group* __restrict__ groups,
+                                const uint16_t* __restrict__ stage,
+                                const int32_t* __restrict__ meta,
+                                int max_kv,
+                                float* __restrict__ scores,
+                                int pos_start, int score_stride,
+                                float w_scale) {
+    const int t = (int)blockIdx.y;
+    const int q_pos = pos_start + t;
+    const int g = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x; // 0..127
+    const int wid = tid >> 5;          // 0..3
+    const int lane = tid & 31;         // 0..31
+    const int num_sealed = __ldg(&meta[0]);
+    const bool is_tail = (g >= num_sealed);
+
+    __shared__ float4 s_Qsc4[HEADS][32];
+    __shared__ float s_Qzp[HEADS];
+    __shared__ float s_w[HEADS];
+    __shared__ float s_sc[128];
+    __shared__ float s_zp[128];
+
+    const __nv_bfloat16* q_tok = q_idx + (int64_t)t * HEADS * 128;
+    const __nv_bfloat16* w_tok = w_idx + (int64_t)t * HEADS;
+
+    if (!is_tail) {
+        s_sc[tid] = idx_kvarn5_f16_to_f32(__ldg(&groups[g].sc[tid]));
+        s_zp[tid] = idx_kvarn5_f16_to_f32(__ldg(&groups[g].zp[tid]));
+    }
+    if (tid < HEADS) {
+        s_w[tid] = nc_bf16_to_f32_dev(__ldg(w_tok + tid)) * w_scale;
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int h = wid; h < HEADS; h += 4) {
+        const uint2 qb = __ldg(reinterpret_cast<const uint2*>(q_tok + (int64_t)h * 128) + lane);
+        const float2 q01 = nc_bf162_to_f32x2_dev(qb.x);
+        const float2 q23 = nc_bf162_to_f32x2_dev(qb.y);
+        float v0 = q01.x, v1 = q01.y, v2 = q23.x, v3 = q23.y;
+        idx_kvarn5_fwht128_warp_4x(v0, v1, v2, v3, lane);
+        const int d0 = lane * 4;
+        if (!is_tail) {
+            s_Qsc4[h][lane] = make_float4(v0 * s_sc[d0 + 0],
+                                          v1 * s_sc[d0 + 1],
+                                          v2 * s_sc[d0 + 2],
+                                          v3 * s_sc[d0 + 3]);
+            float zp_sum = v0 * s_zp[d0 + 0]
+                         + v1 * s_zp[d0 + 1]
+                         + v2 * s_zp[d0 + 2]
+                         + v3 * s_zp[d0 + 3];
+            zp_sum += __shfl_xor_sync(0xFFFFFFFFu, zp_sum, 16);
+            zp_sum += __shfl_xor_sync(0xFFFFFFFFu, zp_sum, 8);
+            zp_sum += __shfl_xor_sync(0xFFFFFFFFu, zp_sum, 4);
+            zp_sum += __shfl_xor_sync(0xFFFFFFFFu, zp_sum, 2);
+            zp_sum += __shfl_xor_sync(0xFFFFFFFFu, zp_sum, 1);
+            if (lane == 0) s_Qzp[h] = zp_sum;
+        } else {
+            s_Qsc4[h][lane] = make_float4(v0, v1, v2, v3);
+        }
+    }
+    __syncthreads();
+
+    if (!is_tail) {
+        const int j = g * 128 + tid;
+        if (j > q_pos) return;
+
+        float acc[HEADS];
+        #pragma unroll
+        for (int h = 0; h < HEADS; ++h) acc[h] = 0.0f;
+
+        const IdxKvarn5Group& grp = groups[g];
+        const uint4 hi_all = __ldg(&grp.hi1[tid]);
+
+        #pragma unroll 1
+        for (int b = 0; b < 4; ++b) {
+            const uint4 lo = __ldg(&grp.lo4[b][tid]);
+            const uint32_t hi = (b == 0) ? hi_all.x : ((b == 1) ? hi_all.y : ((b == 2) ? hi_all.z : hi_all.w));
+            const int v0 = b * 8;
+            idx_kvarn5_accum_4<HEADS>(acc, s_Qsc4, v0 + 0, lo.x,        hi);
+            idx_kvarn5_accum_4<HEADS>(acc, s_Qsc4, v0 + 1, lo.x >> 16,  hi >> 4);
+            idx_kvarn5_accum_4<HEADS>(acc, s_Qsc4, v0 + 2, lo.y,        hi >> 8);
+            idx_kvarn5_accum_4<HEADS>(acc, s_Qsc4, v0 + 3, lo.y >> 16,  hi >> 12);
+            idx_kvarn5_accum_4<HEADS>(acc, s_Qsc4, v0 + 4, lo.z,        hi >> 16);
+            idx_kvarn5_accum_4<HEADS>(acc, s_Qsc4, v0 + 5, lo.z >> 16,  hi >> 20);
+            idx_kvarn5_accum_4<HEADS>(acc, s_Qsc4, v0 + 6, lo.w,        hi >> 24);
+            idx_kvarn5_accum_4<HEADS>(acc, s_Qsc4, v0 + 7, lo.w >> 16,  hi >> 28);
+        }
+
+        const float col_v = idx_kvarn5_f16_to_f32(__ldg(&grp.col[tid]));
+        float total = 0.0f;
+        #pragma unroll
+        for (int h = 0; h < HEADS; ++h) {
+            total = fmaf(s_w[h], fmaxf(0.0f, acc[h] + s_Qzp[h]), total);
+        }
+        scores[(int64_t)t * score_stride + j] = total * col_v;
+    } else {
+        const int hw = tid >> 4;
+        const int slane = tid & 15;
+        const int base_j = g * 128;
+        const int tail_len = min(128, max_kv - base_j);
+        const uint16_t* tail_k = stage + (size_t)idx_kvarn5_stage_slot(g) * (size_t)(kIdxKvarn5Group * kIdxKvarn5Dim);
+        for (int k_off = 0; k_off < tail_len; k_off += 8) {
+            const int c = k_off + hw;
+            const int j = base_j + c;
+            const bool valid = (c < tail_len) && (j <= q_pos);
+            uint4 kh = make_uint4(0u, 0u, 0u, 0u);
+            if (valid) {
+                kh = __ldg(reinterpret_cast<const uint4*>(tail_k + (int64_t)c * 128) + slane);
+            }
+            __half2 h01, h23, h45, h67;
+            memcpy(&h01, &kh.x, 4);
+            memcpy(&h23, &kh.y, 4);
+            memcpy(&h45, &kh.z, 4);
+            memcpy(&h67, &kh.w, 4);
+            const float2 k01 = __half22float2(h01);
+            const float2 k23 = __half22float2(h23);
+            const float2 k45 = __half22float2(h45);
+            const float2 k67 = __half22float2(h67);
+
+            const int v0 = slane * 2;
+            float total = 0.0f;
+            #pragma unroll
+            for (int h = 0; h < HEADS; ++h) {
+                const float4 qa = s_Qsc4[h][v0 + 0];
+                const float4 qb = s_Qsc4[h][v0 + 1];
+                float dot = qa.x * k01.x + qa.y * k01.y + qa.z * k23.x + qa.w * k23.y
+                          + qb.x * k45.x + qb.y * k45.y + qb.z * k67.x + qb.w * k67.y;
+                dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 8);
+                dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
+                dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
+                dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
+                if (slane == 0) {
+                    total = fmaf(s_w[h], fmaxf(0.0f, dot), total);
+                }
+            }
+            if (valid && slane == 0) {
+                scores[(int64_t)t * score_stride + j] = total;
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ uint32_t idx_kvarn5_unpack_pair_h2(
+    uint32_t lo_w, int lo_sh, uint32_t hi_w, int hi_sh) {
+    const int a = (int)(((lo_w >> lo_sh) & 0xFu) | (((hi_w >> hi_sh) & 1u) << 4)) - 16;
+    const int b = (int)(((lo_w >> (lo_sh + 4)) & 0xFu) | (((hi_w >> (hi_sh + 1)) & 1u) << 4)) - 16;
+    return dsa_f32x2_to_h2_bits((float)a, (float)b);
+}
+
+// One-part KVarN 5-bit Tensor Core scorer (sm_75+, centered codes, SPLIT_Q = false, from nc_idx_bench.cu).
+__global__ void __launch_bounds__(128, 3)
+k_dsa_indexer_scores_tc_kvarn5(const float* __restrict__ q_rot,
+                               const __nv_bfloat16* __restrict__ w_idx,
+                               const IdxKvarn5Group* __restrict__ groups,
+                               const uint16_t* __restrict__ stage,
+                               const int32_t* __restrict__ meta,
+                               int max_kv,
+                               float* __restrict__ scores,
+                               int pos_start, int T, int score_stride,
+                               int idx_heads, float w_scale) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && !defined(STRATA_USE_HIP)
+    const int j0   = (int)blockIdx.x * 32;
+    const int t0   = (int)blockIdx.y * 32;
+    const int tid  = (int)threadIdx.x; // 0..127
+    const int wid  = tid >> 5;         // 0..3
+    const int lane = tid & 31;         // 0..31
+    const int tc   = min(32, T - t0);
+    if (tc <= 0 || j0 > pos_start + t0 + tc - 1 || j0 >= max_kv) return;
+    const int jc   = min(32, min(max_kv, pos_start + t0 + tc) - j0);
+
+    alignas(16) __shared__ uint16_t s_K[32][136];
+    alignas(16) __shared__ uint16_t s_Q[32][136];
+    __shared__ float s_W[32][8];
+    __shared__ float s_sc[128];
+    __shared__ float s_zp[128];
+    __shared__ float s_col[32];
+    __shared__ float s_qscale[32];
+    __shared__ float s_qzp[32];
+
+    if (tid < 32) {
+        for (int h = 0; h < idx_heads; ++h) {
+            s_W[tid][h] = (tid < tc)
+                ? (nc_bf16_to_f32_dev(__ldg(w_idx + (int64_t)(t0 + tid) * idx_heads + h)) * w_scale)
+                : 0.0f;
+        }
+    }
+
+    const int g = j0 >> 7;
+    const int num_sealed = __ldg(&meta[0]);
+    const bool is_tail = (g >= num_sealed);
+    if (!is_tail) {
+        const int c_base = j0 & 127;
+        const IdxKvarn5Group& grp = groups[g];
+        const float sc_v = idx_kvarn5_f16_to_f32(__ldg(&grp.sc[tid]));
+        s_sc[tid] = sc_v;
+        s_zp[tid] = fmaf(16.0f, sc_v, idx_kvarn5_f16_to_f32(__ldg(&grp.zp[tid])));
+        if (tid < 32) {
+            s_col[tid] = (tid < jc) ? idx_kvarn5_f16_to_f32(__ldg(&grp.col[c_base + tid])) : 0.0f;
+        }
+
+        uint32_t* kdst = reinterpret_cast<uint32_t*>(s_K[lane] + wid * 32);
+        if (lane < jc) {
+            const int c = c_base + lane;
+            const uint4 lo = __ldg(&grp.lo4[wid][c]);
+            const uint32_t hi = __ldg(reinterpret_cast<const uint32_t*>(&grp.hi1[c]) + wid);
+
+            kdst[0]  = idx_kvarn5_unpack_pair_h2(lo.x,  0, hi,  0);
+            kdst[1]  = idx_kvarn5_unpack_pair_h2(lo.x,  8, hi,  2);
+            kdst[2]  = idx_kvarn5_unpack_pair_h2(lo.x, 16, hi,  4);
+            kdst[3]  = idx_kvarn5_unpack_pair_h2(lo.x, 24, hi,  6);
+            kdst[4]  = idx_kvarn5_unpack_pair_h2(lo.y,  0, hi,  8);
+            kdst[5]  = idx_kvarn5_unpack_pair_h2(lo.y,  8, hi, 10);
+            kdst[6]  = idx_kvarn5_unpack_pair_h2(lo.y, 16, hi, 12);
+            kdst[7]  = idx_kvarn5_unpack_pair_h2(lo.y, 24, hi, 14);
+            kdst[8]  = idx_kvarn5_unpack_pair_h2(lo.z,  0, hi, 16);
+            kdst[9]  = idx_kvarn5_unpack_pair_h2(lo.z,  8, hi, 18);
+            kdst[10] = idx_kvarn5_unpack_pair_h2(lo.z, 16, hi, 20);
+            kdst[11] = idx_kvarn5_unpack_pair_h2(lo.z, 24, hi, 22);
+            kdst[12] = idx_kvarn5_unpack_pair_h2(lo.w,  0, hi, 24);
+            kdst[13] = idx_kvarn5_unpack_pair_h2(lo.w,  8, hi, 26);
+            kdst[14] = idx_kvarn5_unpack_pair_h2(lo.w, 16, hi, 28);
+            kdst[15] = idx_kvarn5_unpack_pair_h2(lo.w, 24, hi, 30);
+        } else {
+            #pragma unroll
+            for (int p = 0; p < 16; ++p) kdst[p] = 0u;
+        }
+    } else {
+        s_sc[tid] = 1.0f;
+        s_zp[tid] = 0.0f;
+        if (tid < 32) s_col[tid] = (tid < jc) ? 1.0f : 0.0f;
+        const uint16_t* tail_k = stage + (size_t)idx_kvarn5_stage_slot(g) * (size_t)(kIdxKvarn5Group * kIdxKvarn5Dim);
+        const int tail_base = j0 & 127;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int jr = wid * 8 + r;
+            if (jr < jc) {
+                reinterpret_cast<uint2*>(s_K[jr])[lane] = __ldg(
+                    reinterpret_cast<const uint2*>(tail_k + (int64_t)(tail_base + jr) * 128) + lane);
+            } else {
+                reinterpret_cast<uint2*>(s_K[jr])[lane] = make_uint2(0u, 0u);
+            }
+        }
+    }
+    __syncthreads();
+
+    const int wid_m  = wid >> 1;
+    const int wid_n  = wid & 1;
+    const int m_base = wid_m * 16;
+    const int n_base = wid_n * 16;
+    const int g_mma  = lane >> 2;
+    const int tg     = lane & 3;
+    const int r0     = m_base + g_mma;
+    const int r1     = m_base + g_mma + 8;
+    const int c0     = tg * 2;
+    const int c1     = c0 + 1;
+
+    float tot0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float tot1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    const int d0 = lane * 4;
+    const float sc0 = s_sc[d0 + 0], sc1 = s_sc[d0 + 1], sc2 = s_sc[d0 + 2], sc3 = s_sc[d0 + 3];
+    const float zp0 = s_zp[d0 + 0], zp1 = s_zp[d0 + 1], zp2 = s_zp[d0 + 2], zp3 = s_zp[d0 + 3];
+
+    for (int h = 0; h < idx_heads; ++h) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int qr = wid * 8 + r;
+            if (qr < tc) {
+                const float4 qv = __ldg(
+                    reinterpret_cast<const float4*>(q_rot + ((int64_t)(t0 + qr) * idx_heads + h) * 128) + lane);
+                const float qs0 = qv.x * sc0;
+                const float qs1 = qv.y * sc1;
+                const float qs2 = qv.z * sc2;
+                const float qs3 = qv.w * sc3;
+
+                float zp_sum = qv.x * zp0 + qv.y * zp1 + qv.z * zp2 + qv.w * zp3;
+                float amax = 0.0f;
+                if ((__float_as_uint(qs0) & 0x7F800000u) != 0x7F800000u) amax = fmaxf(amax, fabsf(qs0));
+                if ((__float_as_uint(qs1) & 0x7F800000u) != 0x7F800000u) amax = fmaxf(amax, fabsf(qs1));
+                if ((__float_as_uint(qs2) & 0x7F800000u) != 0x7F800000u) amax = fmaxf(amax, fabsf(qs2));
+                if ((__float_as_uint(qs3) & 0x7F800000u) != 0x7F800000u) amax = fmaxf(amax, fabsf(qs3));
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    zp_sum += __shfl_xor_sync(0xFFFFFFFFu, zp_sum, off);
+                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+                }
+                float scale_inv = 1.0f;
+                float scale_fwd = 1.0f;
+                if (amax > 0.0f) {
+                    const uint32_t abits = __float_as_uint(amax);
+                    const int e_max = (int)((abits >> 23) & 0xFFu) - 127;
+                    int E = e_max - 14;
+                    if (E < -126) E = -126;
+                    if (E > 126)  E = 126;
+                    scale_inv = __uint_as_float((uint32_t)(127 - E) << 23);
+                    scale_fwd = __uint_as_float((uint32_t)(127 + E) << 23);
+                }
+                uint2 qh;
+                qh.x = dsa_f32x2_to_h2_bits(qs0 * scale_inv, qs1 * scale_inv);
+                qh.y = dsa_f32x2_to_h2_bits(qs2 * scale_inv, qs3 * scale_inv);
+                reinterpret_cast<uint2*>(s_Q[qr])[lane] = qh;
+                if (lane == 0) {
+                    s_qscale[qr] = scale_fwd;
+                    s_qzp[qr] = zp_sum;
+                }
+            } else {
+                reinterpret_cast<uint2*>(s_Q[qr])[lane] = make_uint2(0u, 0u);
+                if (lane == 0) {
+                    s_qscale[qr] = 0.0f;
+                    s_qzp[qr] = 0.0f;
+                }
+            }
+        }
+        __syncthreads();
+
+        float d0_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float d1_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (int k = 0; k < 128; k += 8) {
+            const uint32_t a0   = *reinterpret_cast<const uint32_t*>(s_Q[r0] + k + c0);
+            const uint32_t a1   = *reinterpret_cast<const uint32_t*>(s_Q[r1] + k + c0);
+            const uint32_t b0_0 = *reinterpret_cast<const uint32_t*>(s_K[n_base + g_mma] + k + c0);
+            const uint32_t b0_1 = *reinterpret_cast<const uint32_t*>(s_K[n_base + 8 + g_mma] + k + c0);
+            dsa_mma_m16n8k8_f32_f16(d0_acc[0], d0_acc[1], d0_acc[2], d0_acc[3], a0, a1, b0_0);
+            dsa_mma_m16n8k8_f32_f16(d1_acc[0], d1_acc[1], d1_acc[2], d1_acc[3], a0, a1, b0_1);
+        }
+
+        const float qsc0 = s_qscale[r0], qsc1 = s_qscale[r1];
+        const float qzp0 = s_qzp[r0],    qzp1 = s_qzp[r1];
+        const float w0   = s_W[r0][h],   w1   = s_W[r1][h];
+        tot0[0] = fmaf(w0, fmaxf(0.0f, fmaf(d0_acc[0], qsc0, qzp0)), tot0[0]);
+        tot0[1] = fmaf(w0, fmaxf(0.0f, fmaf(d0_acc[1], qsc0, qzp0)), tot0[1]);
+        tot0[2] = fmaf(w1, fmaxf(0.0f, fmaf(d0_acc[2], qsc1, qzp1)), tot0[2]);
+        tot0[3] = fmaf(w1, fmaxf(0.0f, fmaf(d0_acc[3], qsc1, qzp1)), tot0[3]);
+        tot1[0] = fmaf(w0, fmaxf(0.0f, fmaf(d1_acc[0], qsc0, qzp0)), tot1[0]);
+        tot1[1] = fmaf(w0, fmaxf(0.0f, fmaf(d1_acc[1], qsc0, qzp0)), tot1[1]);
+        tot1[2] = fmaf(w1, fmaxf(0.0f, fmaf(d1_acc[2], qsc1, qzp1)), tot1[2]);
+        tot1[3] = fmaf(w1, fmaxf(0.0f, fmaf(d1_acc[3], qsc1, qzp1)), tot1[3]);
+        if (h + 1 < idx_heads) __syncthreads();
+    }
+
+    const int j00 = j0 + n_base + c0;
+    const int j01 = j0 + n_base + c1;
+    const int j10 = j0 + n_base + 8 + c0;
+    const int j11 = j0 + n_base + 8 + c1;
+    const float col00 = s_col[n_base + c0];
+    const float col01 = s_col[n_base + c1];
+    const float col10 = s_col[n_base + 8 + c0];
+    const float col11 = s_col[n_base + 8 + c1];
+    if (r0 < tc) {
+        const int q_pos0 = pos_start + t0 + r0;
+        float* dst0 = scores + (int64_t)(t0 + r0) * score_stride;
+        if (j00 <= q_pos0) dst0[j00] = tot0[0] * col00;
+        if (j01 <= q_pos0) dst0[j01] = tot0[1] * col01;
+        if (j10 <= q_pos0) dst0[j10] = tot1[0] * col10;
+        if (j11 <= q_pos0) dst0[j11] = tot1[1] * col11;
+    }
+    if (r1 < tc) {
+        const int q_pos1 = pos_start + t0 + r1;
+        float* dst1 = scores + (int64_t)(t0 + r1) * score_stride;
+        if (j00 <= q_pos1) dst1[j00] = tot0[2] * col00;
+        if (j01 <= q_pos1) dst1[j01] = tot0[3] * col01;
+        if (j10 <= q_pos1) dst1[j10] = tot1[2] * col10;
+        if (j11 <= q_pos1) dst1[j11] = tot1[3] * col11;
+    }
+#else
+    (void)q_rot; (void)w_idx; (void)groups; (void)stage; (void)meta;
+    (void)max_kv; (void)scores; (void)pos_start; (void)T; (void)score_stride;
+    (void)idx_heads; (void)w_scale;
+#endif
+}
+
+static bool nc_dsa_kvarn5_tc_ready(cudaStream_t stream) {
+#if defined(STRATA_USE_HIP)
+    (void)stream;
+    return false;
+#else
+    static std::atomic<uint8_t>  s_tc_state[32];
+    static std::atomic<uint32_t> s_carveout_done{0u};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) return false;
+
+    uint8_t st = s_tc_state[dev].load(std::memory_order_relaxed);
+    if (st == 0u) {
+        bool ok = false;
+        if (nc_device_sm_version(dev) >= 75) {
+            cudaFuncAttributes attr{};
+            if (cudaFuncGetAttributes(&attr, k_dsa_indexer_scores_tc_kvarn5) == cudaSuccess) {
+                const bool bin_ok = (attr.binaryVersion >= 75) || (attr.binaryVersion == 0);
+                const bool ptx_ok = (attr.ptxVersion >= 75) || (attr.ptxVersion == 0 && attr.binaryVersion >= 75);
+                ok = bin_ok && ptx_ok && (attr.binaryVersion >= 75 || attr.ptxVersion >= 75);
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
+        st = ok ? 2u : 1u;
+        s_tc_state[dev].store(st, std::memory_order_relaxed);
+    }
+    if (st != 2u) return false;
+
+    const uint32_t bit = 1u << (unsigned)dev;
+    if ((s_carveout_done.load(std::memory_order_relaxed) & bit) == 0u) {
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        const bool capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+                                cap_status != cudaStreamCaptureStatusNone);
+        if (!capturing) {
+            if (cudaFuncSetAttribute(k_dsa_indexer_scores_tc_kvarn5,
+                                     cudaFuncAttributePreferredSharedMemoryCarveout,
+                                     cudaSharedmemCarveoutMaxShared) == cudaSuccess) {
+                s_carveout_done.fetch_or(bit, std::memory_order_relaxed);
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
+    }
+    return true;
+#endif
+}
+
+void nc_idx_kvarn5_init_state(const NcIdxKvarn5State& st, cudaStream_t stream) {
+    if (!st.active()) return;
+    k_idx_kvarn5_init_meta<<<1, 1, 0, stream>>>(st.meta);
+}
+
+void nc_idx_kvarn5_rewind(const NcIdxKvarn5State& st, int upto_pos, cudaStream_t stream) {
+    if (!st.active()) return;
+    if (upto_pos <= 0 || (upto_pos & (kIdxKvarn5Group - 1)) == 0) {
+        const int num_sealed = (upto_pos > 0) ? (upto_pos >> 7) : 0;
+        k_idx_kvarn5_rewind_boundary<<<1, 1, 0, stream>>>(st.meta, num_sealed);
+        return;
+    }
+    k_idx_kvarn5_rewind_state<<<1, kIdxKvarn5Dim, 0, stream>>>(
+        reinterpret_cast<const IdxKvarn5Group*>(st.groups), st.stage, st.meta, upto_pos);
+}
+
+void nc_idx_kvarn5_append(const __nv_bfloat16* k_idx, const NcIdxKvarn5State& st,
+                          int pos_start, int T, cudaStream_t stream) {
+    if (T <= 0 || !st.active()) return;
+    // 1. Seal every complete group finished by [pos_start, pos_start + T) before overwriting stage slots.
+    const int g_seal_first = pos_start >> 7;
+    const int g_seal_end   = (pos_start + T) >> 7;
+    if (g_seal_end > g_seal_first) {
+        k_idx_kvarn5_seal_batch<<<(unsigned)(g_seal_end - g_seal_first), kIdxKvarn5Dim, 0, stream>>>(
+            k_idx, st.stage, reinterpret_cast<IdxKvarn5Group*>(st.groups), g_seal_first, pos_start);
+    }
+    // 2. Write surviving tail tokens (last up to 3 groups) into the FP16 stage ring and update tags.
+    const int end_pos = pos_start + T;
+    const int last_g  = (end_pos - 1) >> 7;
+    const int tail_lo = std::max(pos_start, std::max(0, last_g - (NC_IDX_KVARN5_STAGE_GROUPS - 1)) << 7);
+    const int tail_count = end_pos - tail_lo;
+    k_idx_kvarn5_stage_write_tail<<<(unsigned)tail_count, 32, 0, stream>>>(
+        k_idx, st.stage, st.meta, tail_lo, tail_count, pos_start);
+}
+
+void nc_dsa_indexer_scores_kvarn5_ref(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+                                      const NcIdxKvarn5State& st, float* score_scratch,
+                                      int pos_start, int T, int idx_heads, int idx_dim,
+                                      cudaStream_t stream) {
+    if (T <= 0 || pos_start + T <= 0 || !st.active() || idx_dim != 128 || idx_heads <= 0 || idx_heads > 8) return;
+    const int max_kv = pos_start + T;
+    const float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
+    const auto* groups = reinterpret_cast<const IdxKvarn5Group*>(st.groups);
+    dim3 grid((max_kv + 127) / 128, T);
+    switch (idx_heads) {
+        case 1: k_dsa_indexer_scores_vec_kvarn5<1><<<grid, 128, 0, stream>>>(q_idx, w_idx, groups, st.stage, st.meta, max_kv, score_scratch, pos_start, max_kv, w_scale); break;
+        case 2: k_dsa_indexer_scores_vec_kvarn5<2><<<grid, 128, 0, stream>>>(q_idx, w_idx, groups, st.stage, st.meta, max_kv, score_scratch, pos_start, max_kv, w_scale); break;
+        case 3: k_dsa_indexer_scores_vec_kvarn5<3><<<grid, 128, 0, stream>>>(q_idx, w_idx, groups, st.stage, st.meta, max_kv, score_scratch, pos_start, max_kv, w_scale); break;
+        case 4: k_dsa_indexer_scores_vec_kvarn5<4><<<grid, 128, 0, stream>>>(q_idx, w_idx, groups, st.stage, st.meta, max_kv, score_scratch, pos_start, max_kv, w_scale); break;
+        case 5: k_dsa_indexer_scores_vec_kvarn5<5><<<grid, 128, 0, stream>>>(q_idx, w_idx, groups, st.stage, st.meta, max_kv, score_scratch, pos_start, max_kv, w_scale); break;
+        case 6: k_dsa_indexer_scores_vec_kvarn5<6><<<grid, 128, 0, stream>>>(q_idx, w_idx, groups, st.stage, st.meta, max_kv, score_scratch, pos_start, max_kv, w_scale); break;
+        case 7: k_dsa_indexer_scores_vec_kvarn5<7><<<grid, 128, 0, stream>>>(q_idx, w_idx, groups, st.stage, st.meta, max_kv, score_scratch, pos_start, max_kv, w_scale); break;
+        case 8: k_dsa_indexer_scores_vec_kvarn5<8><<<grid, 128, 0, stream>>>(q_idx, w_idx, groups, st.stage, st.meta, max_kv, score_scratch, pos_start, max_kv, w_scale); break;
+        default: break;
+    }
+}
+
+bool nc_dsa_indexer_scores_kvarn5_tc(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+                                     const NcIdxKvarn5State& st, float* q_rot_scratch, float* score_scratch,
+                                     int pos_start, int T, int idx_heads, int idx_dim,
+                                     cudaStream_t stream) {
+    if (T <= 0 || pos_start + T <= 0 || !st.active() || idx_dim != 128 || idx_heads <= 0 || idx_heads > 8) return false;
+#if !defined(STRATA_USE_HIP)
+    if (T >= 16 && q_rot_scratch != nullptr && nc_dsa_kvarn5_tc_ready(stream)) {
+        const int max_kv = pos_start + T;
+        const float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
+        k_idx_kvarn5_fwht_128_bf16_to_f32<<<T * idx_heads, 32, 0, stream>>>(q_idx, q_rot_scratch, T * idx_heads);
+        dim3 grid_tc((max_kv + 31) / 32, (T + 31) / 32);
+        k_dsa_indexer_scores_tc_kvarn5<<<grid_tc, 128, 0, stream>>>(
+            q_rot_scratch, w_idx, reinterpret_cast<const IdxKvarn5Group*>(st.groups),
+            st.stage, st.meta, max_kv, score_scratch, pos_start, T, max_kv, idx_heads, w_scale);
+        return true;
+    }
+#else
+    (void)q_rot_scratch;
+#endif
+    nc_dsa_indexer_scores_kvarn5_ref(q_idx, w_idx, st, score_scratch,
+                                     pos_start, T, idx_heads, idx_dim, stream);
+    return false;
+}
+
 void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          const void* idx_k_cache,
                          float* score_scratch, int32_t* topk_out,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
                          cudaStream_t stream, uint32_t* topk_scratch, bool use_tc, bool scores_only,
-                         NcIdxKvType idx_kv_type) {
+                         NcIdxKvType idx_kv_type,
+                         const NcIdxKvarn5State* idx_kvarn5,
+                         float* idx_kvarn5_q_rot) {
     int max_kv = pos_start + T;
     float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
-    if (idx_kv_type == NcIdxKvType::Q8) {
+    if (idx_kv_type == NcIdxKvType::KVARN5) {
+        if (T <= 0 || max_kv <= 0) return;
+        if (idx_kvarn5 == nullptr || !idx_kvarn5->active() || idx_dim != 128 || idx_heads <= 0 || idx_heads > 8) {
+            std::fprintf(stderr,
+                "[nc] ERROR: kvarn5 indexer requires active state, idx_dim == 128 and 1 <= idx_heads <= 8 (got idx_dim=%d, idx_heads=%d)\n",
+                idx_dim, idx_heads);
+            return;
+        }
+        if (!scores_only && use_tc && T >= 16 && idx_kvarn5_q_rot != nullptr) {
+            nc_dsa_indexer_scores_kvarn5_tc(q_idx, w_idx, *idx_kvarn5, idx_kvarn5_q_rot, score_scratch,
+                                            pos_start, T, idx_heads, idx_dim, stream);
+        } else {
+            nc_dsa_indexer_scores_kvarn5_ref(q_idx, w_idx, *idx_kvarn5, score_scratch,
+                                             pos_start, T, idx_heads, idx_dim, stream);
+        }
+    } else if (idx_kv_type == NcIdxKvType::Q8) {
         if (idx_dim != 128 || idx_heads <= 0 || idx_heads > 8) {
             std::fprintf(stderr,
                 "[nc] ERROR: k_dsa_indexer_scores_vec_q8 requires idx_dim == 128 and 1 <= idx_heads <= 8 (got idx_dim=%d, idx_heads=%d)\n",
