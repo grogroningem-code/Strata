@@ -45,7 +45,7 @@ RTX 4090 Laptop 16 GB, Windows, Gyro-S, one chat, the command from the [README](
 | 15,500 tokens, second prompt | 2,581 tokens/s | 3 |
 | 48,000 tokens | 2,531 tokens/s | 3 |
 
-These are averages, measured with the Gyro-S file of 21 December. agentionai has since replaced it with a better one of the same size. The short prompts ran on a build half an hour older than the published one. The version of 22 December read the 16,000-token prompts at 360 and 498 tokens/s with its default settings.
+These are averages, measured with the Gyro-S file of 21 December. agentionai has since replaced it with a better one of the same size; two starts with that file wrote prose at 107 and 108 tokens/s and read 48,000 tokens at 2,481 tokens/s. The short prompts ran on a build half an hour older than the published one. The version of 22 December read the 16,000-token prompts at 360 and 498 tokens/s with its default settings.
 
 ## What makes it fast on a 16 GB card
 
@@ -83,7 +83,9 @@ I compared each setting with the uncompressed cache on Gyro-M-Fast, on 2x RTX 20
 | `--kv kvarn65 --kv-idx q8 --kv-resident 32768` | 0.00210 | 0.00164 | 0.00168 | 0.00140 | 0.00170 |
 | uncompressed, run a second time | 0.00168 | 0.00109 | not run | not run | |
 
-The last row is the noise: at this length two identical runs already differ that much. With the recommended settings the most likely next word stayed the same in 97.7% (novel) to 99.2% (CUDA code) of the positions, and perplexity moved by less than 0.2%. On shorter windows of 8,192 tokens, where repeated runs match exactly, `q8_0` gave 0.00124, `kvarn65` 0.00153, and `kvarn65` with the 8-bit index 0.00160.
+The last row is the noise: at this length two identical runs already differ that much. With the recommended settings the most likely next word stayed the same in 97.7% (novel) to 99.2% (CUDA code) of the positions, and perplexity moved by less than 0.2%. On shorter windows of 8,192 tokens (Wikipedia text, first upload of Gyro-M-Fast), `q8_0` gave 0.00124, `kvarn65` 0.00153, and `kvarn65` with the 8-bit index 0.00160.
+
+I tested the 8-bit index alone on 23 December, with uncompressed keys and values and the current Gyro-M-Fast file. Averaged over the same four kinds of text in 8,192-token windows it gave 0.00136, where a plain repeat of the uncompressed run already gave 0.00070.
 
 This measures the cache only, not what the Gyro quantization does to the model. For that, see agentionai's own numbers on the model page.
 
