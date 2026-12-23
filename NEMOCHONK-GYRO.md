@@ -6,11 +6,11 @@ Measured with no drafter:
 
 | File | Hardware | Chats at once | Tokens/s, all chats together |
 |---|---|---:|---:|
-| Gyro-M-Fast | 2x RTX 2080 Ti 22 GB, Linux | 1 | 91 |
-| Gyro-M-Fast | 2x RTX 2080 Ti 22 GB, Linux | 8 | 291 |
+| Gyro-M-Fast | 2x RTX 2080 Ti 22 GB, Linux | 1 | 104 |
+| Gyro-M-Fast | 2x RTX 2080 Ti 22 GB, Linux | 8 | 315 |
 | Gyro-S, `--cuda-graph 1` | RTX 4090 Laptop 16 GB, Windows, 58% of the experts on the card | 1 | 107 |
 
-All three rows are from the current code. On the two Linux cards, where every expert fits, it writes 3.6% faster than the version of 22 December with one chat (90.7 against 87.5 tokens/s, three starts each); with eight chats the difference is within the noise (291 against 290). On Windows, add `--cuda-graph 1` and restart once after the first chats; the [README](README.md) has the steps.
+The first two rows are from the current code (24 December), averages over code and prose; [what changed for the RTX 20 cards](#faster-writing-on-rtx-20-cards) is below. The laptop row was measured on 23 December, and nothing in the new code targets that card. On Windows, add `--cuda-graph 1` and restart once after the first chats; the [README](README.md) has the steps.
 
 There is no ready-made program to download; you build it yourself. The code is on the branch `nemochonk-gyro`. The `main` branch of this fork is an old copy of Strata and can't read these files.
 
@@ -63,6 +63,25 @@ About 58% of the experts fit on the card, so most of the work went into the othe
 | Five processor threads copy a missing expert instead of one | 107 |
 
 None of these steps compresses the model any further. They change where the experts are computed and how they get there.
+
+## Faster writing on RTX 20 cards
+
+New on 24 December, for cards of the RTX 20 family (compute capability 7.5). Measured on 2x RTX 2080 Ti with Gyro-M-Fast and the eight-chat command from above, two starts per column, drafting off. Averages in tokens/s; with eight chats it's the total of all of them:
+
+| | Before | Faster experts and matrices | Plus experts beside the mixer |
+|---|---:|---:|---:|
+| 1 chat, code | 91.1 | 95.5 | 104.4 |
+| 1 chat, prose | 90.8 | 95.2 | 104.0 |
+| 8 chats, code | 289 | 296 | 318 |
+| 8 chats, prose | 285 | 301 | 312 |
+
+Eight chats vary a lot between runs (275 to 335 for prose), so call that gain roughly 10%.
+
+The middle column has two changes. A single token no longer reads the experts' lookup table through a texture, which turned out slower than plain shared memory, and with two to four chats the large 4-bit and 6-bit matrices are now worked off four rows at a time. The last column runs the experts of a block on a second CUDA stream while the attention or recurrent part of the same block is still computing, because the two don't need each other's results.
+
+All of this is on by default for RTX 20 cards. Other cards keep their old code for the matrices and the second stream, since I haven't measured them there. `STRATA_NC_EXPERT_STREAM=1` turns the second stream on for any card, and `0` turns it off; it needs every expert on the card and does nothing with `--cuda-graph 1`.
+
+The answers didn't get worse: scored on 1,536 positions of a novel, the new code differs from the old by a KL divergence of 0.0059 one token at a time and 0.0052 in steps of four. Running the old code twice gives 0.0055 and 0.0050. I haven't tried it with drafting, with very long chats, or with Gyro-S on these cards.
 
 ## What the cache settings compress
 
@@ -121,7 +140,7 @@ Short windows hide the damage: plain 4 bits looks free at 8,192 tokens and isn't
 
 So you get 1.18 GiB back across the two cards, and a very long chat writes 2% faster. Short chats don't change: those differences sit inside the noise. The quality cost is small but shows up on all four texts. Reading the long text took about 75 seconds either way.
 
-I haven't run it on the RTX 4090 Laptop or with eight long chats at once, so the commands in this guide still say `q8`. Apart from the first one, the KL values for `q8` come from earlier builds.
+I haven't run it on the RTX 4090 Laptop or with eight long chats at once, so the commands in this guide still say `q8`. The speeds in this table are from before the changes of 24 December. Apart from the first one, the KL values for `q8` come from earlier builds.
 
 This measures the cache only, not what the Gyro quantization does to the model. For that, see agentionai's own numbers on the model page.
 
