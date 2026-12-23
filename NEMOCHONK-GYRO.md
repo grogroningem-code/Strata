@@ -91,11 +91,17 @@ I tested the search index alone on 23 December, with uncompressed keys and value
 |---|---:|---:|---:|
 | uncompressed, run a second time | 0.00070 | 0.00173 | 0.00099 |
 | 8 bits (`--kv-idx q8`) | 0.00136 | 0.00178 | 0.00110 |
-| 6 bits, rounded | 0.00137 | 0.00184 | 0.00122 |
-| 4 bits, rounded | 0.00141 | 0.00245 | 0.00141 |
-| 2 bits, rounded | 0.00213 (2 texts) | 0.08249 | 0.05185 |
+| 6 bits, KVarN | 0.00138 | 0.00172 | 0.00114 |
+| 6 bits, plain | 0.00137 | 0.00184 | 0.00122 |
+| 5 bits, KVarN | 0.00138 | 0.00184 | 0.00119 |
+| 5 bits, plain | 0.00139 | 0.00198 | 0.00126 |
+| 4 bits, KVarN | 0.00140 | 0.00193 | 0.00131 |
+| 4 bits, plain | 0.00141 | 0.00245 | 0.00141 |
+| 2 bits, plain | 0.00213 (2 texts) | 0.08249 | 0.05185 |
 
-Short windows hide the damage: 4 bits looks free at 8,192 tokens and isn't at 153,600.
+"Plain" mixes the 128 values of a token with a Hadamard rotation, then rounds them with one scale per token. KVarN also balances the values across groups of 128 tokens. Each cell is a single run, so don't read much into the last digit; still, KVarN did better than plain at every size on both long texts, by roughly one bit.
+
+Short windows hide the damage: plain 4 bits looks free at 8,192 tokens and isn't at 153,600.
 
 This measures the cache only, not what the Gyro quantization does to the model. For that, see agentionai's own numbers on the model page.
 
