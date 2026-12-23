@@ -6,6 +6,7 @@
 #include "nc_image_cache.hpp"
 #include "nc_slot_router.hpp"
 #include "nc_tekken.hpp"
+#include "nc_think_limit.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1503,6 +1504,713 @@ bool test_13_seat_queue_version_cached_own_slot() {
     return true;
 }
 
+int btok(unsigned char b) { return 1000 + (int)b; }
+
+bool test_26_think_limit_off() {
+    TekkenTokenizer tok = make_byte_tokenizer();
+    auto n_ids = NcThinkLimit::encode_nudge(tok, "N");
+    auto e_ids = NcThinkLimit::encode_end(tok, "E");
+    NcThinkLimit lim(0, 5, &tok, &n_ids, &e_ids);
+    std::vector<int> seq = {TekkenTokenizer::ID_THINK};
+    for (int i = 0; i < 20; ++i) seq.push_back(btok(i % 2 ? '\n' : 'a'));
+    seq.push_back(TekkenTokenizer::ID_THINK_END);
+    seq.push_back(btok('Z'));
+    for (int id : seq) {
+        if (lim.next(id) != id) {
+            std::fprintf(stderr, "FAIL T26: budget=0 modified token %d\n", id);
+            return false;
+        }
+    }
+    if (lim.triggered()) {
+        std::fprintf(stderr, "FAIL T26: budget=0 should not trigger\n");
+        return false;
+    }
+    return true;
+}
+
+int add_piece_tok(TekkenTokenizer& tok, const std::string& piece) {
+    const int id = tok.vocab_size++;
+    tok.id_to_bytes.push_back(piece);
+    tok.is_control.push_back(false);
+    return id;
+}
+
+bool feed_bytes(NcThinkLimit& lim, const std::string& s) {
+    for (unsigned char c : s) {
+        if (lim.next(btok(c)) != btok(c)) return false;
+    }
+    return true;
+}
+
+bool expect_seq(NcThinkLimit& lim, const std::vector<int>& seq, int dummy_in) {
+    for (int exp : seq) {
+        if (lim.next(dummy_in) != exp) return false;
+    }
+    return true;
+}
+
+bool test_27_think_limit_self_stop_before_and_after_nudge() {
+    TekkenTokenizer tok = make_byte_tokenizer();
+    auto n_ids = NcThinkLimit::encode_nudge(tok, "NUD");
+    auto e_ids = NcThinkLimit::encode_end(tok, "END");
+
+    {
+        NcThinkLimit lim(20, 5, &tok, &n_ids, &e_ids);
+        std::vector<int> in = {TekkenTokenizer::ID_THINK, btok('a'), btok('\n'), TekkenTokenizer::ID_THINK_END};
+        for (int i = 0; i < 20; ++i) in.push_back(btok('\n'));
+        in.push_back(btok('A'));
+        for (int id : in) {
+            if (lim.next(id) != id) {
+                std::fprintf(stderr, "FAIL T27a: self-stop before nudge altered token\n");
+                return false;
+            }
+        }
+        if (lim.triggered()) {
+            std::fprintf(stderr, "FAIL T27a: should not trigger\n");
+            return false;
+        }
+    }
+
+    {
+        NcThinkLimit lim(20, 5, &tok, &n_ids, &e_ids);
+        if (lim.next(TekkenTokenizer::ID_THINK) != TekkenTokenizer::ID_THINK) return false;
+        for (int i = 0; i < 14; ++i) {
+            if (lim.next(btok('a')) != btok('a')) return false;
+        }
+        if (lim.next(btok('\n')) != btok('\n')) return false;
+        if (!expect_seq(lim, n_ids.after_nl, btok('x'))) {
+            std::fprintf(stderr, "FAIL T27b: nudge after_nl mismatch\n");
+            return false;
+        }
+        if (lim.next(btok('k')) != btok('k')) {
+            std::fprintf(stderr, "FAIL T27b: expected free token after nudge\n");
+            return false;
+        }
+        if (lim.next(TekkenTokenizer::ID_THINK_END) != TekkenTokenizer::ID_THINK_END) {
+            std::fprintf(stderr, "FAIL T27b: self [/THINK] after nudge should win\n");
+            return false;
+        }
+        if (lim.next(btok('\n')) != btok('\n')) return false;
+        if (lim.next(btok('Z')) != btok('Z')) return false;
+        if (lim.nudge_at != 15 || lim.closed_at != 0 || lim.last_thinking_tokens() != 16) {
+            std::fprintf(stderr, "FAIL T27b: expected nudge=15 closed=0 thinking=16, got %d %d %d\n",
+                         lim.nudge_at, lim.closed_at, lim.last_thinking_tokens());
+            return false;
+        }
+    }
+
+    {
+        NcThinkLimit lim(2, 0, &tok, &n_ids, &e_ids);
+        if (lim.next(TekkenTokenizer::ID_THINK) != TekkenTokenizer::ID_THINK) return false;
+        if (lim.next(btok('a')) != btok('a')) return false;
+        if (lim.next(btok('\n')) != btok('\n')) return false;
+        if (lim.next(TekkenTokenizer::ID_EOS) != TekkenTokenizer::ID_EOS) {
+            std::fprintf(stderr, "FAIL T27c: EOS should win when nothing is being forced\n");
+            return false;
+        }
+        if (lim.closed_at != 0) {
+            std::fprintf(stderr, "FAIL T27c: closed_at should be 0 on EOS\n");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool test_28_think_limit_end_forced() {
+    TekkenTokenizer tok = make_byte_tokenizer();
+    auto n_ids = NcThinkLimit::encode_nudge(tok, "NUDGE");
+    auto e_ids = NcThinkLimit::encode_end(tok, "END");
+    NcThinkLimit lim(10, 4, &tok, &n_ids, &e_ids);
+
+    if (lim.next(TekkenTokenizer::ID_THINK) != TekkenTokenizer::ID_THINK) return false;
+    for (int i = 0; i < 5; ++i) {
+        if (lim.next(btok('a')) != btok('a')) return false;
+    }
+    if (lim.next(btok('\n')) != btok('\n')) return false;
+    if (!expect_seq(lim, n_ids.after_nl, btok('q'))) {
+        std::fprintf(stderr, "FAIL T28: nudge mismatch\n");
+        return false;
+    }
+    if (!feed_bytes(lim, "b\nb\n")) {
+        std::fprintf(stderr, "FAIL T28: expected 4 free tokens (including safe point) after nudge before budget 10\n");
+        return false;
+    }
+    if (!expect_seq(lim, e_ids.after_nl, btok('q'))) {
+        std::fprintf(stderr, "FAIL T28: end mismatch\n");
+        return false;
+    }
+    if (lim.next(btok('A')) != btok('A')) {
+        std::fprintf(stderr, "FAIL T28: answer token altered\n");
+        return false;
+    }
+    if (lim.nudge_at != 6 || lim.closed_at != 10 || lim.last_thinking_tokens() != 10) {
+        std::fprintf(stderr, "FAIL T28: expected nudge=6 closed=10 thinking=10, got %d %d %d\n",
+                     lim.nudge_at, lim.closed_at, lim.last_thinking_tokens());
+        return false;
+    }
+    return true;
+}
+
+bool test_29_think_limit_second_block_fresh_count() {
+    TekkenTokenizer tok = make_byte_tokenizer();
+    auto n_ids = NcThinkLimit::encode_nudge(tok, "N");
+    auto e_ids = NcThinkLimit::encode_end(tok, "E");
+    auto stages = NcThinkLimit::encode_revisit_stages(tok, {{2, "R"}});
+    NcThinkLimit lim(12, 2, &tok, &n_ids, &e_ids, &stages, 1);
+
+    auto run_block = [&]() -> bool {
+        if (lim.next(TekkenTokenizer::ID_THINK) != TekkenTokenizer::ID_THINK) return false;
+        if (!feed_bytes(lim, "wait\n")) return false;
+        if (!expect_seq(lim, stages[0].text.after_nl, btok('q'))) return false;
+        if (!feed_bytes(lim, "aaaa\n")) return false;
+        if (!expect_seq(lim, n_ids.after_nl, btok('q'))) return false;
+        if (!feed_bytes(lim, "b\n")) return false;
+        if (!expect_seq(lim, e_ids.after_nl, btok('q'))) return false;
+        return true;
+    };
+
+    if (!run_block()) {
+        std::fprintf(stderr, "FAIL T29: first block failed\n");
+        return false;
+    }
+    if (lim.next(btok('X')) != btok('X') || lim.next(btok('Y')) != btok('Y')) {
+        std::fprintf(stderr, "FAIL T29: tokens between blocks altered\n");
+        return false;
+    }
+    if (!run_block()) {
+        std::fprintf(stderr, "FAIL T29: second block did not start fresh\n");
+        return false;
+    }
+    if (lim.revisit_at.size() != 2 || lim.revisit_at[0] != 5 || lim.revisit_at[1] != 5) {
+        std::fprintf(stderr, "FAIL T29: expected revisit_at={5,5}, got size=%zu\n", lim.revisit_at.size());
+        return false;
+    }
+    return true;
+}
+
+bool test_30_think_limit_wait_safe_and_cap_200() {
+    TekkenTokenizer tok = make_byte_tokenizer();
+    auto n_ids = NcThinkLimit::encode_nudge(tok, "N");
+    auto e_ids = NcThinkLimit::encode_end(tok, "E");
+
+    {
+        NcThinkLimit lim(3, 0, &tok, &n_ids, &e_ids);
+        if (lim.next(TekkenTokenizer::ID_THINK) != TekkenTokenizer::ID_THINK) return false;
+        if (!feed_bytes(lim, "aaa")) return false;
+        if (lim.next(btok('b')) != btok('b')) {
+            std::fprintf(stderr, "FAIL T30a: cut into line before newline\n");
+            return false;
+        }
+        if (lim.next(btok('\n')) != btok('\n')) {
+            std::fprintf(stderr, "FAIL T30a: newline token itself should pass\n");
+            return false;
+        }
+        if (!expect_seq(lim, e_ids.after_nl, btok('c'))) {
+            std::fprintf(stderr, "FAIL T30a: should force after_nl after newline\n");
+            return false;
+        }
+        if (lim.closed_at != 5) {
+            std::fprintf(stderr, "FAIL T30a: expected closed_at=5, got %d\n", lim.closed_at);
+            return false;
+        }
+    }
+
+    {
+        NcThinkLimit lim(3, 0, &tok, &n_ids, &e_ids);
+        if (lim.next(TekkenTokenizer::ID_THINK) != TekkenTokenizer::ID_THINK) return false;
+        if (!feed_bytes(lim, "aaa")) return false;
+        for (int i = 0; i < 200; ++i) {
+            if (lim.next(btok('x')) != btok('x')) {
+                std::fprintf(stderr, "FAIL T30b: forced too early at wait %d\n", i);
+                return false;
+            }
+        }
+        if (!expect_seq(lim, e_ids.after_inline, btok('x'))) {
+            std::fprintf(stderr, "FAIL T30b: did not force after_inline after 200 wait tokens\n");
+            return false;
+        }
+        if (lim.closed_at != 203) {
+            std::fprintf(stderr, "FAIL T30b: expected closed_at=203, got %d\n", lim.closed_at);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool test_31_think_limit_wait_utf8_after_200() {
+    TekkenTokenizer tok = make_byte_tokenizer();
+    auto n_ids = NcThinkLimit::encode_nudge(tok, "N");
+    auto e_ids = NcThinkLimit::encode_end(tok, "E");
+
+    {
+        NcThinkLimit lim(2, 0, &tok, &n_ids, &e_ids);
+        if (lim.next(TekkenTokenizer::ID_THINK) != TekkenTokenizer::ID_THINK) return false;
+        if (!feed_bytes(lim, "ab")) return false;
+        for (int i = 0; i < 199; ++i) {
+            if (lim.next(btok('x')) != btok('x')) return false;
+        }
+        if (lim.next(btok(0xF0)) != btok(0xF0)) return false;
+        if (lim.next(btok(0x9F)) != btok(0x9F)) {
+            std::fprintf(stderr, "FAIL T31a: cut mid-UTF8 byte 2\n");
+            return false;
+        }
+        if (lim.next(btok(0x98)) != btok(0x98)) {
+            std::fprintf(stderr, "FAIL T31a: cut mid-UTF8 byte 3\n");
+            return false;
+        }
+        if (lim.next(btok(0x80)) != btok(0x80)) {
+            std::fprintf(stderr, "FAIL T31a: cut mid-UTF8 byte 4\n");
+            return false;
+        }
+        if (!expect_seq(lim, e_ids.after_inline, btok('z'))) {
+            std::fprintf(stderr, "FAIL T31a: should force after_inline once UTF-8 completes\n");
+            return false;
+        }
+        if (lim.closed_at != 205) {
+            std::fprintf(stderr, "FAIL T31a: expected closed_at=205, got %d\n", lim.closed_at);
+            return false;
+        }
+    }
+
+    {
+        NcThinkLimit lim(2, 0, &tok, &n_ids, &e_ids);
+        if (lim.next(TekkenTokenizer::ID_THINK) != TekkenTokenizer::ID_THINK) return false;
+        if (!feed_bytes(lim, "ab")) return false;
+        for (int i = 0; i < 199; ++i) {
+            if (lim.next(btok('x')) != btok('x')) return false;
+        }
+        if (lim.next(btok(0xF0)) != btok(0xF0)) return false;
+        for (int i = 0; i < 4; ++i) {
+            if (lim.next(btok(0xF0)) != btok(0xF0)) {
+                std::fprintf(stderr, "FAIL T31b: forced before 4 UTF-8 wait tokens (%d)\n", i);
+                return false;
+            }
+        }
+        if (!expect_seq(lim, e_ids.after_inline, btok(0x80))) {
+            std::fprintf(stderr, "FAIL T31b: did not force after 4 UTF-8 wait tokens\n");
+            return false;
+        }
+        if (lim.closed_at != 206) {
+            std::fprintf(stderr, "FAIL T31b: expected closed_at=206, got %d\n", lim.closed_at);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool test_32_think_limit_think_end_during_forced_nudge() {
+    TekkenTokenizer tok = make_byte_tokenizer();
+    auto n_ids = NcThinkLimit::encode_nudge(tok, "NUD");
+    auto e_ids = NcThinkLimit::encode_end(tok, "E");
+    NcThinkLimit lim(10, 4, &tok, &n_ids, &e_ids);
+
+    if (lim.next(TekkenTokenizer::ID_THINK) != TekkenTokenizer::ID_THINK) return false;
+    if (!feed_bytes(lim, "aaaaa\n")) return false;
+    if (lim.next(btok('x')) != n_ids.after_nl[0]) return false;
+    if (lim.next(TekkenTokenizer::ID_THINK_END) != n_ids.after_nl[1]) {
+        std::fprintf(stderr, "FAIL T32: [/THINK] should be dropped while nudge is forced\n");
+        return false;
+    }
+    if (lim.next(TekkenTokenizer::ID_EOS) != n_ids.after_nl[2]) {
+        std::fprintf(stderr, "FAIL T32: EOS should be dropped while nudge is forced\n");
+        return false;
+    }
+    if (lim.next(TekkenTokenizer::ID_THINK_END) != TekkenTokenizer::ID_THINK_END) {
+        std::fprintf(stderr, "FAIL T32: [/THINK] after nudge finished should win\n");
+        return false;
+    }
+    return true;
+}
+
+bool test_33_think_limit_budget_1() {
+    TekkenTokenizer tok = make_byte_tokenizer();
+    auto n_ids = NcThinkLimit::encode_nudge(tok, "N");
+    auto e_ids = NcThinkLimit::encode_end(tok, "E");
+    NcThinkLimit lim(1, 400, &tok, &n_ids, &e_ids);
+
+    if (lim.next(TekkenTokenizer::ID_THINK) != TekkenTokenizer::ID_THINK) return false;
+    if (lim.next(btok('\n')) != btok('\n')) {
+        std::fprintf(stderr, "FAIL T33: first token should pass with budget=1\n");
+        return false;
+    }
+    if (!expect_seq(lim, e_ids.after_nl, btok('x'))) {
+        std::fprintf(stderr, "FAIL T33: expected forced end after_nl\n");
+        return false;
+    }
+    if (lim.nudge_at != 0 || lim.closed_at != 1) {
+        std::fprintf(stderr, "FAIL T33: expected nudge=0 closed=1, got %d %d\n", lim.nudge_at, lim.closed_at);
+        return false;
+    }
+    return true;
+}
+
+bool test_34_think_limit_nudge_ge_budget() {
+    TekkenTokenizer tok = make_byte_tokenizer();
+    auto n_ids = NcThinkLimit::encode_nudge(tok, "N");
+    auto e_ids = NcThinkLimit::encode_end(tok, "E");
+
+    for (int nudge_val : {5, 400}) {
+        NcThinkLimit lim(5, nudge_val, &tok, &n_ids, &e_ids);
+        if (lim.next(TekkenTokenizer::ID_THINK) != TekkenTokenizer::ID_THINK) return false;
+        for (int i = 0; i < 5; ++i) {
+            if (lim.next(btok('\n')) != btok('\n')) {
+                std::fprintf(stderr, "FAIL T34: unexpected force before budget (nudge=%d)\n", nudge_val);
+                return false;
+            }
+        }
+        if (!expect_seq(lim, e_ids.after_nl, btok('x'))) {
+            std::fprintf(stderr, "FAIL T34: expected end (not nudge) when nudge=%d >= budget=5\n", nudge_val);
+            return false;
+        }
+        if (lim.nudge_at != 0 || lim.closed_at != 5) {
+            std::fprintf(stderr, "FAIL T34: expected nudge=0 closed=5, got %d %d\n", lim.nudge_at, lim.closed_at);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool test_35_think_limit_formatting_and_variants() {
+    TekkenTokenizer tok = make_byte_tokenizer();
+    auto n_ids = NcThinkLimit::encode_nudge(tok, "Wrap up.   \t \n\n");
+    if (tok.decode(n_ids.after_nl, false) != "Wrap up." ||
+        tok.decode(n_ids.after_inline, false) != "\n\nWrap up.") {
+        std::fprintf(stderr, "FAIL T35: nudge variants wrong: '%s' / '%s'\n",
+                     tok.decode(n_ids.after_nl, false).c_str(),
+                     tok.decode(n_ids.after_inline, false).c_str());
+        return false;
+    }
+    auto e_ids = NcThinkLimit::encode_end(tok, "Done now.   \n");
+    if (e_ids.after_nl.empty() || e_ids.after_nl.back() != TekkenTokenizer::ID_THINK_END ||
+        e_ids.after_inline.empty() || e_ids.after_inline.back() != TekkenTokenizer::ID_THINK_END) {
+        std::fprintf(stderr, "FAIL T35: end must finish with [/THINK]\n");
+        return false;
+    }
+    std::vector<int> e_nl_txt(e_ids.after_nl.begin(), e_ids.after_nl.end() - 1);
+    std::vector<int> e_in_txt(e_ids.after_inline.begin(), e_ids.after_inline.end() - 1);
+    if (tok.decode(e_nl_txt, false) != "Done now." ||
+        tok.decode(e_in_txt, false) != "\n\nDone now.") {
+        std::fprintf(stderr, "FAIL T35: end variants wrong: '%s' / '%s'\n",
+                     tok.decode(e_nl_txt, false).c_str(),
+                     tok.decode(e_in_txt, false).c_str());
+        return false;
+    }
+    if (!NcThinkLimit::encode_nudge(tok, "   \n").empty()) {
+        std::fprintf(stderr, "FAIL T35: whitespace-only nudge should be empty\n");
+        return false;
+    }
+    auto e_blank = NcThinkLimit::encode_end(tok, "   \n");
+    if (e_blank.after_nl.size() != 1 || e_blank.after_nl[0] != TekkenTokenizer::ID_THINK_END ||
+        e_blank.after_inline.size() != 1 || e_blank.after_inline[0] != TekkenTokenizer::ID_THINK_END) {
+        std::fprintf(stderr, "FAIL T35: whitespace-only end should be just [/THINK]\n");
+        return false;
+    }
+    return true;
+}
+
+bool test_36_think_limit_safe_points() {
+    TekkenTokenizer tok = make_byte_tokenizer();
+    const int t_space_Next = add_piece_tok(tok, " Next");
+    const int t_nl_Next = add_piece_tok(tok, "\nNext");
+    const int t_ws_nl = add_piece_tok(tok, "  \n ");
+    const int t_space_this = add_piece_tok(tok, " this");
+    const int t_py = add_piece_tok(tok, "py");
+    const int t_space_next = add_piece_tok(tok, " next");
+    auto n_ids = NcThinkLimit::encode_nudge(tok, "N");
+    auto e_ids = NcThinkLimit::encode_end(tok, "END");
+
+    auto check_trigger = [&](const std::string& prefix, int next_tok, bool expect_fire, bool expect_nl_variant, const char* label) -> bool {
+        NcThinkLimit lim((int)prefix.size(), 0, &tok, &n_ids, &e_ids);
+        if (lim.next(TekkenTokenizer::ID_THINK) != TekkenTokenizer::ID_THINK) return false;
+        if (!feed_bytes(lim, prefix)) {
+            std::fprintf(stderr, "FAIL T36 (%s): unexpected fire during prefix\n", label);
+            return false;
+        }
+        const int got = lim.next(next_tok);
+        if (!expect_fire) {
+            if (got != next_tok) {
+                std::fprintf(stderr, "FAIL T36 (%s): should NOT count as safe point\n", label);
+                return false;
+            }
+            return true;
+        }
+        const auto& exp_seq = expect_nl_variant ? e_ids.after_nl : e_ids.after_inline;
+        if (got != exp_seq[0]) {
+            std::fprintf(stderr, "FAIL T36 (%s): expected safe point fire (first tok %d, got %d)\n", label, exp_seq[0], got);
+            return false;
+        }
+        for (size_t i = 1; i < exp_seq.size(); ++i) {
+            if (lim.next(btok('q')) != exp_seq[i]) {
+                std::fprintf(stderr, "FAIL T36 (%s): variant mismatch at %zu\n", label, i);
+                return false;
+            }
+        }
+        return true;
+    };
+
+    if (!check_trigger("abc\n", btok('x'), true, true, "line end")) return false;
+    if (!check_trigger("abc\n   \t", btok('x'), true, true, "line end with trailing spaces")) return false;
+    if (!check_trigger("Done.", t_space_Next, true, false, "period + space Upper")) return false;
+    if (!check_trigger("Done!", t_nl_Next, true, false, "bang + nl Upper")) return false;
+    if (!check_trigger("Done?", t_ws_nl, true, false, "question + ws-with-nl")) return false;
+    if (!check_trigger("He said \"Done.\"", t_space_Next, true, false, "period + closing quote")) return false;
+    if (!check_trigger("(Done!)", t_space_Next, true, false, "bang + closing paren")) return false;
+    if (!check_trigger("[Done?]", t_space_Next, true, false, "question + closing bracket")) return false;
+
+    if (!check_trigger("version 1.", t_space_Next, false, false, "version 1. + space Upper")) return false;
+    if (!check_trigger("version 1.", t_ws_nl, false, false, "version 1. + ws-with-nl")) return false;
+    if (!check_trigger("e.g.", t_space_this, false, false, "e.g. this")) return false;
+    if (!check_trigger("e.g.", t_space_Next, false, false, "e.g. Next")) return false;
+    if (!check_trigger("Wait..", t_space_Next, false, false, "two periods + space Upper")) return false;
+    if (!check_trigger("Done. ", btok('N'), true, false, "space as its own token + Upper")) return false;
+    if (!check_trigger("x.", t_py, false, false, "x.py")) return false;
+    if (!check_trigger("Done.", t_space_next, false, false, "period + lowercase")) return false;
+    return true;
+}
+
+bool test_37_think_limit_reminder_not_counted() {
+    TekkenTokenizer tok = make_byte_tokenizer();
+    auto n_ids = NcThinkLimit::encode_nudge(tok, "This is a twenty-byte reminder");
+    auto e_ids = NcThinkLimit::encode_end(tok, "E");
+    auto stages = NcThinkLimit::encode_revisit_stages(tok, {{2, "Long take-back reminder text!!"}});
+    NcThinkLimit lim(12, 4, &tok, &n_ids, &e_ids, &stages, 1);
+
+    if (lim.next(TekkenTokenizer::ID_THINK) != TekkenTokenizer::ID_THINK) return false;
+    if (!feed_bytes(lim, "wait\n")) return false;
+    if (!expect_seq(lim, stages[0].text.after_nl, btok('q'))) {
+        std::fprintf(stderr, "FAIL T37: stage did not fire\n");
+        return false;
+    }
+    if (!feed_bytes(lim, "aa\n")) return false;
+    if (!expect_seq(lim, n_ids.after_nl, btok('q'))) {
+        std::fprintf(stderr, "FAIL T37: budget reminder did not fire at 8\n");
+        return false;
+    }
+    if (!feed_bytes(lim, "bbb\n")) return false;
+    if (!expect_seq(lim, e_ids.after_nl, btok('q'))) {
+        std::fprintf(stderr, "FAIL T37: end did not fire at 12\n");
+        return false;
+    }
+    if (lim.revisit_at.size() != 1 || lim.revisit_at[0] != 5 ||
+        lim.nudge_at != 8 || lim.closed_at != 12 || lim.last_thinking_tokens() != 12) {
+        std::fprintf(stderr, "FAIL T37: wrong counts (nudge=%d closed=%d thinking=%d)\n",
+                     lim.nudge_at, lim.closed_at, lim.last_thinking_tokens());
+        return false;
+    }
+    return true;
+}
+
+bool test_38_think_limit_end_wins_over_reminders() {
+    TekkenTokenizer tok = make_byte_tokenizer();
+    auto n_ids = NcThinkLimit::encode_nudge(tok, "NUDGE");
+    auto e_ids = NcThinkLimit::encode_end(tok, "END");
+    auto stages = NcThinkLimit::encode_revisit_stages(tok, {{2, "REV"}});
+
+    {
+        NcThinkLimit lim(10, 4, &tok, &n_ids, &e_ids);
+        if (lim.next(TekkenTokenizer::ID_THINK) != TekkenTokenizer::ID_THINK) return false;
+        if (!feed_bytes(lim, "aaaaaaaaa\n")) {
+            std::fprintf(stderr, "FAIL T38a: nudge should not force without safe point\n");
+            return false;
+        }
+        if (!expect_seq(lim, e_ids.after_nl, btok('x'))) {
+            std::fprintf(stderr, "FAIL T38a: end should win at budget 10\n");
+            return false;
+        }
+        if (lim.nudge_at != 0 || lim.closed_at != 10) {
+            std::fprintf(stderr, "FAIL T38a: expected nudge=0 closed=10, got %d %d\n", lim.nudge_at, lim.closed_at);
+            return false;
+        }
+    }
+
+    {
+        NcThinkLimit lim(10, 5, &tok, &n_ids, &e_ids, &stages, 1);
+        if (lim.next(TekkenTokenizer::ID_THINK) != TekkenTokenizer::ID_THINK) return false;
+        if (!feed_bytes(lim, "wait\n")) return false;
+        if (!expect_seq(lim, n_ids.after_nl, btok('x'))) {
+            std::fprintf(stderr, "FAIL T38b: budget reminder should win over take-back reminder\n");
+            return false;
+        }
+        if (lim.nudge_at != 5 || !lim.revisit_at.empty()) {
+            std::fprintf(stderr, "FAIL T38b: expected nudge=5 and no revisit yet\n");
+            return false;
+        }
+    }
+
+    {
+        NcThinkLimit lim(5, 0, &tok, &n_ids, &e_ids, &stages, 1);
+        if (lim.next(TekkenTokenizer::ID_THINK) != TekkenTokenizer::ID_THINK) return false;
+        if (!feed_bytes(lim, "wait\n")) return false;
+        if (!expect_seq(lim, e_ids.after_nl, btok('x'))) {
+            std::fprintf(stderr, "FAIL T38c: end should win over take-back reminder\n");
+            return false;
+        }
+        if (lim.closed_at != 5 || !lim.revisit_at.empty()) {
+            std::fprintf(stderr, "FAIL T38c: expected closed=5 and no revisit\n");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool test_39_think_limit_revisit_stages() {
+    TekkenTokenizer tok = make_byte_tokenizer();
+    auto n_ids = NcThinkLimit::encode_nudge(tok, "N");
+    auto e_ids = NcThinkLimit::encode_end(tok, "E");
+
+    {
+        auto stages = NcThinkLimit::encode_revisit_stages(tok, {{15, "wait! Stop now"}, {35, "Final check"}});
+        NcThinkLimit lim(200, 0, &tok, &n_ids, &e_ids, &stages, 2);
+        if (lim.next(TekkenTokenizer::ID_THINK) != TekkenTokenizer::ID_THINK) return false;
+
+        if (!feed_bytes(lim, "wait. wait. \n")) {
+            std::fprintf(stderr, "FAIL T39a: fired before N=15\n");
+            return false;
+        }
+        if (!lim.revisit_at.empty()) return false;
+
+        if (!feed_bytes(lim, "aa.\nwait\n")) {
+            std::fprintf(stderr, "FAIL T39a: fired after only 1 hit (K=2)\n");
+            return false;
+        }
+        if (!feed_bytes(lim, "actually\n")) {
+            std::fprintf(stderr, "FAIL T39a: altered token before safe point\n");
+            return false;
+        }
+        if (!expect_seq(lim, stages[0].text.after_nl, btok('x'))) {
+            std::fprintf(stderr, "FAIL T39a: stage 0 did not fire\n");
+            return false;
+        }
+        if (!feed_bytes(lim, "\nperhaps\n")) {
+            std::fprintf(stderr, "FAIL T39a: stage 1 fired after 1 hit (count not restarted or forced text scanned)\n");
+            return false;
+        }
+        if (!feed_bytes(lim, "maybe\n")) {
+            std::fprintf(stderr, "FAIL T39a: altered token before stage 1 safe point\n");
+            return false;
+        }
+        if (!expect_seq(lim, stages[1].text.after_nl, btok('x'))) {
+            std::fprintf(stderr, "FAIL T39a: stage 1 did not fire\n");
+            return false;
+        }
+        if (!feed_bytes(lim, "\nwait.\nactually.\nhmm.\n")) {
+            std::fprintf(stderr, "FAIL T39a: fired after all stages exhausted\n");
+            return false;
+        }
+        if (lim.revisit_at.size() != 2 || lim.revisit_at[0] != 31 || lim.revisit_at[1] != 46) {
+            std::fprintf(stderr, "FAIL T39a: expected revisit_at={31,46}, got size=%zu\n", lim.revisit_at.size());
+            return false;
+        }
+    }
+
+    {
+        auto stages = NcThinkLimit::encode_revisit_stages(tok, {{5, "S1"}, {10, "S2"}});
+        NcThinkLimit lim(100, 0, &tok, &n_ids, &e_ids, &stages, 1);
+        if (lim.next(TekkenTokenizer::ID_THINK) != TekkenTokenizer::ID_THINK) return false;
+        if (!feed_bytes(lim, "aaaaaaaaaa\n")) return false;
+        if (!feed_bytes(lim, "wait\n")) return false;
+        if (!expect_seq(lim, stages[1].text.after_nl, btok('x'))) {
+            std::fprintf(stderr, "FAIL T39b: expected latest due stage S2 to fire\n");
+            return false;
+        }
+        if (!feed_bytes(lim, "\nwait\nactually\n")) {
+            std::fprintf(stderr, "FAIL T39b: should not fire again after latest stage\n");
+            return false;
+        }
+        if (lim.revisit_at.size() != 1 || lim.revisit_at[0] != 16) {
+            std::fprintf(stderr, "FAIL T39b: expected revisit_at={16}\n");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool test_40_think_limit_revisit_sentence_start_and_split() {
+    TekkenTokenizer tok = make_byte_tokenizer();
+    const int t_bu = add_piece_tok(tok, "bu");
+    const int t_t_wait_nl = add_piece_tok(tok, "t wait\n");
+    const int t_ill_recall = add_piece_tok(tok, "I\xE2\x80\x99ll recall\n");
+    auto n_ids = NcThinkLimit::encode_nudge(tok, "N");
+    auto e_ids = NcThinkLimit::encode_end(tok, "E");
+    auto stages = NcThinkLimit::encode_revisit_stages(tok, {{1, "S1"}, {2, "S2"}});
+
+    NcThinkLimit lim(200, 0, &tok, &n_ids, &e_ids, &stages, 1);
+    if (lim.next(TekkenTokenizer::ID_THINK) != TekkenTokenizer::ID_THINK) return false;
+
+    if (!feed_bytes(lim, "I will wait and actually check.\n")) {
+        std::fprintf(stderr, "FAIL T40: mid-sentence phrases should not count\n");
+        return false;
+    }
+    if (!lim.revisit_at.empty()) return false;
+
+    if (lim.next(t_bu) != t_bu || lim.next(t_t_wait_nl) != t_t_wait_nl) {
+        std::fprintf(stderr, "FAIL T40: split phrase tokens altered\n");
+        return false;
+    }
+    if (!expect_seq(lim, stages[1].text.after_nl, btok('x'))) {
+        std::fprintf(stderr, "FAIL T40: split phrase did not trigger stage\n");
+        return false;
+    }
+
+    NcThinkLimit lim2(200, 0, &tok, &n_ids, &e_ids, &stages, 1);
+    if (lim2.next(TekkenTokenizer::ID_THINK) != TekkenTokenizer::ID_THINK) return false;
+    if (lim2.next(t_ill_recall) != t_ill_recall) return false;
+    if (!expect_seq(lim2, stages[0].text.after_nl, btok('x'))) {
+        std::fprintf(stderr, "FAIL T40: U+2019 \"i'll recall\" did not trigger\n");
+        return false;
+    }
+
+    auto custom = NcThinkLimit::parse_revisit_phrases("Pivot Now|Change Track");
+    NcThinkLimit lim3(200, 0, &tok, &n_ids, &e_ids, &stages, 1, &custom);
+    if (lim3.next(TekkenTokenizer::ID_THINK) != TekkenTokenizer::ID_THINK) return false;
+    if (!feed_bytes(lim3, "wait.\nactually.\n")) {
+        std::fprintf(stderr, "FAIL T40: built-in phrase triggered when custom phrases set\n");
+        return false;
+    }
+    if (!feed_bytes(lim3, "pivot now\n")) return false;
+    if (!expect_seq(lim3, stages[1].text.after_nl, btok('x'))) {
+        std::fprintf(stderr, "FAIL T40: custom phrase did not trigger\n");
+        return false;
+    }
+    return true;
+}
+
+bool test_41_think_limit_revisit_without_budget() {
+    TekkenTokenizer tok = make_byte_tokenizer();
+    auto n_ids = NcThinkLimit::encode_nudge(tok, "N");
+    auto e_ids = NcThinkLimit::encode_end(tok, "E");
+    auto stages = NcThinkLimit::encode_revisit_stages(tok, {{5, "Stay focused"}});
+
+    NcThinkLimit lim(0, 400, &tok, &n_ids, &e_ids, &stages, 1);
+    if (!lim.enabled()) {
+        std::fprintf(stderr, "FAIL T41: stages without budget must enable limiter\n");
+        return false;
+    }
+    if (lim.next(TekkenTokenizer::ID_THINK) != TekkenTokenizer::ID_THINK) return false;
+    if (!feed_bytes(lim, "aaaa\n")) return false;
+    if (!feed_bytes(lim, "if so\n")) return false;
+    if (!expect_seq(lim, stages[0].text.after_nl, btok('x'))) {
+        std::fprintf(stderr, "FAIL T41: stage did not fire without budget\n");
+        return false;
+    }
+    for (int i = 0; i < 300; ++i) {
+        const int t = btok(i % 10 == 9 ? '\n' : 'z');
+        if (lim.next(t) != t) {
+            std::fprintf(stderr, "FAIL T41: unexpected force at %d without budget\n", i);
+            return false;
+        }
+    }
+    if (lim.next(TekkenTokenizer::ID_THINK_END) != TekkenTokenizer::ID_THINK_END) return false;
+    if (!lim.triggered() || lim.nudge_at != 0 || lim.closed_at != 0 ||
+        lim.revisit_at.size() != 1 || lim.revisit_at[0] != 11 ||
+        lim.last_thinking_tokens() != 311 || lim.format_revisit_at() != "11") {
+        std::fprintf(stderr, "FAIL T41: unexpected stats (nudge=%d closed=%d thinking=%d rev=%s)\n",
+                     lim.nudge_at, lim.closed_at, lim.last_thinking_tokens(), lim.format_revisit_at().c_str());
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1519,6 +2227,22 @@ int main() {
     ok = test_11_probed_image_size_normalization() && ok;
     ok = test_12_single_flight_follower_bad_input() && ok;
     ok = test_13_seat_queue_version_cached_own_slot() && ok;
+    ok = test_26_think_limit_off() && ok;
+    ok = test_27_think_limit_self_stop_before_and_after_nudge() && ok;
+    ok = test_28_think_limit_end_forced() && ok;
+    ok = test_29_think_limit_second_block_fresh_count() && ok;
+    ok = test_30_think_limit_wait_safe_and_cap_200() && ok;
+    ok = test_31_think_limit_wait_utf8_after_200() && ok;
+    ok = test_32_think_limit_think_end_during_forced_nudge() && ok;
+    ok = test_33_think_limit_budget_1() && ok;
+    ok = test_34_think_limit_nudge_ge_budget() && ok;
+    ok = test_35_think_limit_formatting_and_variants() && ok;
+    ok = test_36_think_limit_safe_points() && ok;
+    ok = test_37_think_limit_reminder_not_counted() && ok;
+    ok = test_38_think_limit_end_wins_over_reminders() && ok;
+    ok = test_39_think_limit_revisit_stages() && ok;
+    ok = test_40_think_limit_revisit_sentence_start_and_split() && ok;
+    ok = test_41_think_limit_revisit_without_budget() && ok;
     if (!ok) {
         std::fprintf(stderr, "[nc_seats_test] FAILED\n");
         return 1;

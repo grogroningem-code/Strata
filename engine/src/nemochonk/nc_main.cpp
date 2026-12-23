@@ -158,6 +158,15 @@ void print_usage() {
         "  --chat TEXT            User message formatted with Mistral v15 chat + reasoning template\n"
         "  --system TEXT          Optional system prompt for --chat\n"
         "  --reasoning EFFORT     low | high | max | none (default: low)\n"
+        "  --think-budget N       Thinking token budget per block (default: 0 = off)\n"
+        "                         (--think-*: --port only, not with --mtp 1 or --lookup; a request can set\n"
+        "                         reasoning_budget_tokens, 0 = off)\n"
+        "  --think-nudge R        Force reminder message when R budget tokens remain (default: 400; off if 0 or >= N)\n"
+        "  --think-nudge-msg TEXT Override thinking reminder message text\n"
+        "  --think-end-msg TEXT   Override thinking end message text forced before [/THINK]\n"
+        "  --think-revisit N:MSG  Take-back reminder stage after N thinking tokens (repeatable)\n"
+        "  --think-revisit-count K Take-back phrases before a stage fires (default: 5)\n"
+        "  --think-revisit-phrases A|B|C Replace built-in take-back phrase list\n"
         "  --prompt TEXT          Raw text prompt (BOS + BPE, no chat tags)\n"
         "  --ids CSV              Comma-separated token IDs\n"
         "  --gen N                Max tokens to generate (default: 128)\n"
@@ -915,6 +924,44 @@ int main(int argc, char** argv) {
         else if (a == "--chat") chat_msg = nx();
         else if (a == "--system") system_msg = nx();
         else if (a == "--reasoning") reasoning_effort = nx();
+        else if (a == "--think-budget") {
+            const std::string v = nx();
+            if (!parse_i32_safe(v, http_cfg.think_budget)) { std::fprintf(stderr, "Invalid --think-budget '%s'\n", v.c_str()); return 2; }
+            if (http_cfg.think_budget < 0) http_cfg.think_budget = 0;
+        }
+        else if (a == "--think-nudge") {
+            const std::string v = nx();
+            if (!parse_i32_safe(v, http_cfg.think_nudge)) { std::fprintf(stderr, "Invalid --think-nudge '%s'\n", v.c_str()); return 2; }
+            if (http_cfg.think_nudge < 0) http_cfg.think_nudge = 0;
+        }
+        else if (a == "--think-nudge-msg") http_cfg.think_nudge_msg = nx();
+        else if (a == "--think-end-msg") http_cfg.think_end_msg = nx();
+        else if (a == "--think-revisit") {
+            const std::string v = nx();
+            const size_t colon = v.find(':');
+            int after = 0;
+            std::string msg = (colon != std::string::npos) ? NcThinkLimit::trim_trailing_spaces(v.substr(colon + 1)) : "";
+            if (colon == std::string::npos || !parse_i32_safe(v.substr(0, colon), after) || after <= 0 || msg.empty()) {
+                std::fprintf(stderr, "Invalid --think-revisit '%s' (expected N:MESSAGE with N > 0 and non-empty message)\n", v.c_str());
+                return 2;
+            }
+            http_cfg.think_revisit_raw.emplace_back(after, std::move(msg));
+        }
+        else if (a == "--think-revisit-count") {
+            const std::string v = nx();
+            if (!parse_i32_safe(v, http_cfg.think_revisit_count) || http_cfg.think_revisit_count <= 0) {
+                std::fprintf(stderr, "Invalid --think-revisit-count '%s'\n", v.c_str());
+                return 2;
+            }
+        }
+        else if (a == "--think-revisit-phrases") {
+            const std::string v = nx();
+            http_cfg.think_revisit_phrases = NcThinkLimit::parse_revisit_phrases(v);
+            if (http_cfg.think_revisit_phrases.empty()) {
+                std::fprintf(stderr, "Invalid --think-revisit-phrases '%s' (expected at least one non-empty phrase)\n", v.c_str());
+                return 2;
+            }
+        }
         else if (a == "--prompt") prompt_txt = nx();
         else if (a == "--ids") ids_csv = nx();
         else if (a == "--gen") gen_n = std::atoi(nx().c_str());
@@ -1160,6 +1207,12 @@ int main(int argc, char** argv) {
             "can still introduce ~1-ULP non-associative variance across runs.\n");
     }
 
+    if ((http_cfg.think_budget > 0 || !http_cfg.think_revisit_raw.empty()) &&
+        (opts.load_mtp || opts.lookup_min_match > 0)) {
+        std::fprintf(stderr, "ERROR: --think-budget / --think-revisit cannot be used with drafting (--mtp 1 or lookup)\n");
+        return 2;
+    }
+
     // Load tokenizer when needed
     TekkenTokenizer tok;
     const bool need_tok = do_kld
@@ -1241,6 +1294,9 @@ int main(int argc, char** argv) {
         http_cfg.default_seed = seed;
         http_cfg.default_max_tokens = (gen_n > 128) ? gen_n : 2048;
         http_cfg.use_builtin_sampler = true;
+        http_cfg.think_nudge_ids = NcThinkLimit::encode_nudge(tok, http_cfg.think_nudge_msg);
+        http_cfg.think_end_ids = NcThinkLimit::encode_end(tok, http_cfg.think_end_msg);
+        http_cfg.think_revisit_stages = NcThinkLimit::encode_revisit_stages(tok, http_cfg.think_revisit_raw);
         return run_openai_http_server(eng, tok, opts, http_cfg, sample_logits);
     }
 

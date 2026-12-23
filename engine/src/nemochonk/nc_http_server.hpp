@@ -8,6 +8,7 @@
 #include "nc_sampling.hpp"
 #include "nc_slot_router.hpp"
 #include "nc_tekken.hpp"
+#include "nc_think_limit.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -137,6 +138,16 @@ struct NcHttpServerConfig {
     uint64_t default_seed = 42;
     int default_max_tokens = 2048;
     bool use_builtin_sampler = false; // set true only when sample_fn is built-in nc_sample_logits
+    int think_budget = 0;             // --think-budget N: thinking token budget per block (0 = off)
+    int think_nudge = 400;            // --think-nudge R: force reminder when R budget tokens remain (default 400)
+    std::string think_nudge_msg = "That is enough checking. The option that holds up best is";
+    std::string think_end_msg = "I'll settle on that and answer now.";
+    NcThinkForcedText think_nudge_ids; // tokenized once at start
+    NcThinkForcedText think_end_ids;   // tokenized once at start
+    int think_revisit_count = 5;       // --think-revisit-count K: take-backs before a stage fires (default 5)
+    std::vector<std::pair<int, std::string>> think_revisit_raw; // --think-revisit N:MESSAGE
+    std::vector<std::string> think_revisit_phrases;             // --think-revisit-phrases A|B|C (empty = built-in)
+    std::vector<NcThinkRevisitStage> think_revisit_stages;      // tokenized once at start
 };
 
 // Note: run_openai_http_server_batched invokes NcSampleFn concurrently across up to 8 threads
@@ -712,6 +723,7 @@ inline int run_openai_http_server_batched(NcEngine& eng,
         size_t op_idx = 0;
         std::mt19937_64 rng;
         int last_token = -1;
+        NcThinkLimit think_limit;
         std::chrono::steady_clock::time_point t_pp0;
         std::chrono::steady_clock::time_point t_tg0;
     };
@@ -768,6 +780,12 @@ inline int run_openai_http_server_batched(NcEngine& eng,
             const NcKvResidentStats kv_rs = eng.kv_resident_stats(s);
             if (opts.kv_resident_stats && kv_rs.active) {
                 nc_print_kv_resident_stats(kv_rs, "[nc-http]");
+            }
+            if (job->think_limit.triggered()) {
+                std::fprintf(stderr, "[nc-http] #%llu think limit: take-back reminder at %s, reminder at %d, closed at %d, thinking %d\n",
+                             (unsigned long long)job->req_id, job->think_limit.format_revisit_at().c_str(),
+                             job->think_limit.nudge_at, job->think_limit.closed_at,
+                             job->think_limit.last_thinking_tokens());
             }
             {
                 std::lock_guard<std::mutex> lk(job->mu);
@@ -889,7 +907,7 @@ inline int run_openai_http_server_batched(NcEngine& eng,
                     to_finish.push_back(s);
                     continue;
                 }
-                const int tid = sampled_tids[i];
+                const int tid = job->think_limit.next(sampled_tids[i]);
                 const bool is_eos = (tid == TekkenTokenizer::ID_EOS);
                 if (!is_eos) {
                     job->gen_tokens++;
@@ -1343,6 +1361,7 @@ inline int run_openai_http_server_batched(NcEngine& eng,
                                     }
                                     job->t_tg0 = std::chrono::steady_clock::now();
                                     job->phase.store(HttpBatchJob::Phase::Decode, std::memory_order_release);
+                                    next_id = job->think_limit.next(next_id);
                                     job->last_token = next_id;
                                     const bool is_eos = (next_id == TekkenTokenizer::ID_EOS);
                                     if (!is_eos) job->gen_tokens++;
@@ -1518,7 +1537,7 @@ inline int run_openai_http_server_batched(NcEngine& eng,
                     for (size_t i = 0; i < B; ++i) {
                         const int s = plain_slots[i];
                         auto& job = active[(size_t)s];
-                        const int tid = sampled_tids[i];
+                        const int tid = job->think_limit.next(sampled_tids[i]);
                         const bool is_eos = (tid == TekkenTokenizer::ID_EOS);
                         if (!is_eos) {
                             job->gen_tokens++;
@@ -1717,6 +1736,23 @@ inline int run_openai_http_server_batched(NcEngine& eng,
             }
             if (const auto* re2 = ctk->get("reasoning_effort")) reasoning_effort = re2->as_str(reasoning_effort);
         }
+
+        int think_budget = scfg.think_budget;
+        bool req_disable_think_limit = false;
+        if (const auto* tb = jreq.get("reasoning_budget_tokens"); tb && tb->type == JVal::Num) {
+            think_budget = tb->as_int(think_budget);
+            if (think_budget <= 0) req_disable_think_limit = true;
+        } else if (const auto* tb2 = jreq.get("thinking_budget_tokens"); tb2 && tb2->type == JVal::Num) {
+            think_budget = tb2->as_int(think_budget);
+            if (think_budget <= 0) req_disable_think_limit = true;
+        }
+        const bool disable_think_limit = req_disable_think_limit || opts.load_mtp || opts.lookup_min_match > 0;
+        if (disable_think_limit || think_budget < 0) think_budget = 0;
+        const auto* revisit_stages = disable_think_limit ? nullptr : &scfg.think_revisit_stages;
+        const auto* revisit_phrases = scfg.think_revisit_phrases.empty() ? nullptr : &scfg.think_revisit_phrases;
+        job->think_limit = NcThinkLimit(think_budget, scfg.think_nudge, &tok,
+                                        &scfg.think_nudge_ids, &scfg.think_end_ids,
+                                        revisit_stages, scfg.think_revisit_count, revisit_phrases);
 
         if (const auto* js = jreq.get("stop")) {
             if (js->type == JVal::Str && !js->s.empty()) job->stop_seqs.push_back(js->s);
@@ -2575,6 +2611,17 @@ inline int run_openai_http_server(NcEngine& eng,
             if (const auto* re2 = ctk->get("reasoning_effort")) reasoning_effort = re2->as_str(reasoning_effort);
         }
 
+        int think_budget = scfg.think_budget;
+        bool req_disable_think_limit = false;
+        if (const auto* tb = jreq.get("reasoning_budget_tokens"); tb && tb->type == JVal::Num) {
+            think_budget = tb->as_int(think_budget);
+            if (think_budget <= 0) req_disable_think_limit = true;
+        } else if (const auto* tb2 = jreq.get("thinking_budget_tokens"); tb2 && tb2->type == JVal::Num) {
+            think_budget = tb2->as_int(think_budget);
+            if (think_budget <= 0) req_disable_think_limit = true;
+        }
+        if (think_budget < 0) think_budget = 0;
+
         std::vector<std::string> stop_seqs;
         if (const auto* js = jreq.get("stop")) {
             if (js->type == JVal::Str && !js->s.empty()) stop_seqs.push_back(js->s);
@@ -2926,6 +2973,14 @@ inline int run_openai_http_server(NcEngine& eng,
             return gen_cnt < max_tokens;
         };
 
+        const bool disable_think_limit = req_disable_think_limit || pl.mtp_loaded || opts.lookup_min_match > 0;
+        const int eff_think_budget = disable_think_limit ? 0 : think_budget;
+        const auto* revisit_stages = disable_think_limit ? nullptr : &scfg.think_revisit_stages;
+        const auto* revisit_phrases = scfg.think_revisit_phrases.empty() ? nullptr : &scfg.think_revisit_phrases;
+        NcThinkLimit think_limit(eff_think_budget, scfg.think_nudge, &tok,
+                                 &scfg.think_nudge_ids, &scfg.think_end_ids,
+                                 revisit_stages, scfg.think_revisit_count, revisit_phrases);
+        next_id = think_limit.next(next_id);
         while (client_alive && gen_cnt < max_tokens) {
             if (!consume_token(next_id)) break;
             if ((pl.mtp_loaded || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
@@ -2949,7 +3004,14 @@ inline int run_openai_http_server(NcEngine& eng,
                     std::fprintf(stderr, "[nc-http] decode error: %s\n", err.c_str());
                     break;
                 }
+                next_id = think_limit.next(next_id);
             }
+        }
+        if (think_limit.triggered()) {
+            std::fprintf(stderr, "[nc-http] #%llu think limit: take-back reminder at %s, reminder at %d, closed at %d, thinking %d\n",
+                         (unsigned long long)req_counter, think_limit.format_revisit_at().c_str(),
+                         think_limit.nudge_at, think_limit.closed_at,
+                         think_limit.last_thinking_tokens());
         }
         if (client_alive && !hit_stop_seq) {
             if (!utf8_pending.empty()) {
