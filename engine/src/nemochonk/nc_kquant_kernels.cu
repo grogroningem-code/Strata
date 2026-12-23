@@ -1713,6 +1713,109 @@ void nc_dequant_to_f32(NcQuantType qt, const uint8_t* src, float* dst,
     launch_dequant_t<float>(qt, src, dst, total_elems, stream);
 }
 
+#if !defined(STRATA_USE_HIP)
+namespace {
+
+struct NcKqMultiEntry {
+    const uint8_t* W;
+    __nv_bfloat16* C;
+    int N;
+    int blk_start;
+    int blk_end;
+    uint8_t qtype;
+};
+
+struct NcKqMultiDesc {
+    int n_entries;
+    NcKqMultiEntry e[6];
+};
+
+// Reaches the card's memory speed (33.4 MB in 53 us on an RTX 4090 Laptop); 1 to 4 rows per warp, 8 warps, or a version without the
+// Q6_K code give the same time.
+__global__ void __launch_bounds__(128, 4)
+k_kquant_gemv_multi_t1(NcKqMultiDesc desc,
+                       const uint8_t* __restrict__ act_img,
+                       int K, size_t col_bytes, size_t dsz) {
+    int p = 0;
+    #pragma unroll
+    for (int i = 0; i < 6; ++i) {
+        if (i < desc.n_entries && (int)blockIdx.x >= desc.e[i].blk_end) p = i + 1;
+    }
+    if (p >= desc.n_entries) return;
+
+    const NcKqMultiEntry ent = desc.e[p];
+    const int local_blk = (int)blockIdx.x - ent.blk_start;
+    const int warp_id   = (int)threadIdx.x >> 5;
+    const int lane      = (int)threadIdx.x & 31;
+    const int row0      = (local_blk * 4 + warp_id) * 2;
+    if (row0 >= ent.N) return;
+
+    auto run_qt = [&](auto qt_tag) {
+        constexpr NcQuantType QT = decltype(qt_tag)::value;
+        const size_t rb = kq_row_bytes_ct<QT>(K);
+        const uint8_t* wr[2] = {
+            ent.W + (size_t)row0 * rb,
+            ent.W + (size_t)((row0 + 1 < ent.N) ? (row0 + 1) : (ent.N - 1)) * rb
+        };
+        float acc[2][1] = {{0.0f}, {0.0f}};
+        warp_dot_dispatch<QT, 1, 2>(wr, K, dsz, act_img, col_bytes, 1, lane, acc);
+        acc[0][0] = kq_warp_sum(acc[0][0]);
+        acc[1][0] = kq_warp_sum(acc[1][0]);
+        if (lane == 0) {
+            ent.C[row0] = kq_f32_to_bf16(acc[0][0]);
+            if (row0 + 1 < ent.N) ent.C[row0 + 1] = kq_f32_to_bf16(acc[1][0]);
+        }
+    };
+
+    if (ent.qtype == static_cast<uint8_t>(NcQuantType::Q4_K)) {
+        run_qt(std::integral_constant<NcQuantType, NcQuantType::Q4_K>{});
+    } else if (ent.qtype == static_cast<uint8_t>(NcQuantType::Q6_K)) {
+        run_qt(std::integral_constant<NcQuantType, NcQuantType::Q6_K>{});
+    } else {
+        run_qt(std::integral_constant<NcQuantType, NcQuantType::Q8_0>{});
+    }
+}
+
+}  // namespace
+#endif  // !defined(STRATA_USE_HIP)
+
+bool nc_kquant_multi_t1_qtype_ok(NcQuantType qt) noexcept {
+#if defined(STRATA_USE_HIP)
+    (void)qt;
+    return false;
+#else
+    return qt == NcQuantType::Q4_K || qt == NcQuantType::Q6_K || qt == NcQuantType::Q8_0;
+#endif
+}
+
+void nc_kquant_linear_multi_t1(int n_entries,
+                               const NcQuantType* qtypes,
+                               const uint8_t* const* ws,
+                               __nv_bfloat16* const* cs,
+                               const int* ns,
+                               const uint8_t* act_img,
+                               int K, cudaStream_t stream) {
+#if defined(STRATA_USE_HIP)
+    (void)n_entries; (void)qtypes; (void)ws; (void)cs; (void)ns; (void)act_img; (void)K; (void)stream;
+    return;
+#else
+    if (n_entries <= 0 || n_entries > 6 || !act_img || K <= 0 || (K & 255) != 0) return;
+    NcKqMultiDesc desc{};
+    desc.n_entries = n_entries;
+    int total_blks = 0;
+    for (int i = 0; i < n_entries; ++i) {
+        if (!nc_kquant_multi_t1_qtype_ok(qtypes[i])) return;
+        const int nb = (ns[i] + 7) / 8;
+        desc.e[i] = NcKqMultiEntry{ws[i], cs[i], ns[i], total_blks, total_blks + nb, static_cast<uint8_t>(qtypes[i])};
+        total_blks += nb;
+    }
+    if (total_blks <= 0) return;
+    const size_t dsz = nc_act_img_dsz(K);
+    const size_t cs_b = nc_act_img_col_bytes(K);
+    k_kquant_gemv_multi_t1<<<total_blks, 128, 0, stream>>>(desc, act_img, K, cs_b, dsz);
+#endif
+}
+
 void nc_kquant_linear(cublasHandle_t handle,
                       const __nv_bfloat16* A, const uint8_t* A_act_img,
                       const NcLinearWeight& W, __nv_bfloat16* C, int M,

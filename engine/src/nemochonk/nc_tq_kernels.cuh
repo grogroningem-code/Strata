@@ -43,7 +43,8 @@ using NcTqGroupedFn = void (*)(
 struct NcTqDispatch {
     NcTqBatchedFn batched = nullptr;
     NcTqGroupedFn grouped = nullptr;
-    bool valid() const noexcept { return batched != nullptr && grouped != nullptr; }
+    NcTqGroupedFn grouped_dyn = nullptr;
+    bool valid() const noexcept { return batched != nullptr && grouped != nullptr && grouped_dyn != nullptr; }
 };
 
 // Resolve GPU kernel dispatch once per layer at load (returns invalid dispatch for unsupported pairs or TQK6/TQK7 on HIP).
@@ -69,8 +70,8 @@ void nc_tq_experts_gpu_batched(
     NcQuantType w2_qtype = NcQuantType::TQ2_T);
 
 // Preconditions on d_groups[0..n_groups-1]:
-//  - Every group has count >= 1.
-//  - If total_tasks == n_groups, every group has count == 1.
+//  - When dynamic_groups == false: every group has count >= 1, and if total_tasks == n_groups every group has count == 1.
+//  - When dynamic_groups == true: trailing groups may have count == 0 (empty pad from GPU-side routing) and n_groups is an upper bound (e.g. T * K).
 //  - If n_tokens <= 4, no group has count > 4.
 void nc_tq_experts_gpu_grouped(
     const __nv_bfloat16* latent_in, int n_tokens,
@@ -86,7 +87,8 @@ void nc_tq_experts_gpu_grouped(
     bool had_w2, const float* d_had_w2_signs,
     cudaStream_t stream,
     NcQuantType w1_qtype = NcQuantType::TQ2_T,
-    NcQuantType w2_qtype = NcQuantType::TQ2_T);
+    NcQuantType w2_qtype = NcQuantType::TQ2_T,
+    bool dynamic_groups = false);
 
 // Reference (DP4A) grouped launcher for unit-test parity & timing.
 void nc_tq_experts_gpu_grouped_ref(

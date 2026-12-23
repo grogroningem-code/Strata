@@ -1,5 +1,6 @@
 // engine/src/nemochonk/nc_unit_test.cpp - Mathematical unit tests for all NemoChonk primitives (CPU + CUDA).
 #include "nc_config.hpp"
+#include "nc_copy_crew.hpp"
 #include "nc_cpu_mxfp4.hpp"
 #include "nc_engine.hpp"
 #include "nc_elastic.hpp"
@@ -884,6 +885,8 @@ static bool test_kquant_gemv4_bitexact_and_bench() {
     const Shape shapes[] = {
         {NcQuantType::Q4_K, 131,   768,  "Q4_K_N131_K768"},
         {NcQuantType::Q4_K, 1029,  3072, "Q4_K_N1029_K3072"},
+        {NcQuantType::Q4_K, 12288, 3072, "Q4_K_N12288_K3072"},
+        {NcQuantType::Q4_K, 3072, 12288, "Q4_K_N3072_K12288"},
         {NcQuantType::Q6_K, 131,   768,  "Q6_K_N131_K768"},
         {NcQuantType::Q6_K, 16389, 3072, "Q6_K_N16389_K3072"},
     };
@@ -1866,6 +1869,34 @@ static bool test_elastic_vmm() {
     return pass;
 }
 
+static bool test_copy_crew() {
+    bool ok = true;
+    const size_t cap = 1376256;
+    std::vector<uint8_t> src(6 * cap + 7), dst(3 * (cap + 64) + 64);
+    for (size_t i = 0; i < src.size(); ++i) src[i] = (uint8_t)((i * 2654435761u) >> 13);
+    uint8_t* const d0 = (uint8_t*)(((uintptr_t)dst.data() + 63) & ~(uintptr_t)63);
+    for (int helpers : {0, 1, 4}) {
+        NcCopyCrew crew(helpers);
+        for (int it = 0; it < 400; ++it) {
+            const int n = 1 + it % 3;
+            const size_t bytes = it % 5 == 0 ? cap : (it % 5 == 1 ? 1 : (size_t)(it * 7919) % cap + 1);
+            const size_t skew = it % 7 == 3 ? 5 : 0;  // unaligned target
+            std::memset(dst.data(), 0xEE, dst.size());
+            uint8_t* d[3];
+            const uint8_t* s[3];
+            for (int i = 0; i < n; ++i) {
+                d[i] = d0 + (size_t)i * (cap + 64) + skew;
+                s[i] = src.data() + (size_t)((it + i * 2) % 5) * cap + (size_t)(it % 7);
+            }
+            crew.copy(d, s, n, bytes);
+            for (int i = 0; i < n; ++i) ok &= std::memcmp(d[i], s[i], bytes) == 0 && d[i][bytes] == 0xEE;
+            if (it % 100 == 99) std::this_thread::sleep_for(std::chrono::milliseconds(12));  // helpers fall asleep
+        }
+    }
+    std::printf("[%s] copy crew\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static bool test_eprof_peer_interleave_placement() {
     const int E = 512;
     std::vector<int> ordered((size_t)E);
@@ -2016,6 +2047,15 @@ static bool test_gpu_sampling() {
 namespace strata::nemochonk {
 uint64_t nc_tq_fast_launches() noexcept;
 uint64_t nc_tq_tex_launches() noexcept;
+uint64_t nc_tq_batched_t1_launches() noexcept;
+void nc_tq_experts_gpu_batched_ref_qt(
+    NcQuantType qt, const __nv_bfloat16* latent_in, int n_tokens,
+    const uint8_t* const* d_w1_ptrs, const uint8_t* const* d_w2_ptrs,
+    const int32_t* d_tok_idx, const float* d_weights,
+    uint8_t* latent_act_scratch, uint8_t* inter_act_scratch, float* latent_accum,
+    int n_tasks, int latent_dim, int inter_dim, float clamp_scale,
+    bool had_w1, const float* d_had_w1_signs,
+    bool had_w2, const float* d_had_w2_signs, cudaStream_t stream);
 void nc_tq_set_tex_override(int mode) noexcept;
 bool nc_tq_tex_cache_ready(int dev) noexcept;
 }
@@ -4807,7 +4847,9 @@ static bool write_mini_gguf_file(const std::string& path, uint32_t up_gt, uint32
                                  uint32_t weight_seed = 0,
                                  std::vector<uint8_t>* out_dn_bytes = nullptr,
                                  const std::vector<uint8_t>* override_dn_bytes = nullptr) {
-    const int H = 128, V = 32, HD = 32, R_m = 3;
+    const int H = 128, V = 32, R_m = 3;
+    const int HD = 256;  // the attention kernels are written for 256-wide heads; a smaller one reads unset memory
+    const int HDI = 128; // the indexer kernels assume 128
     struct TSpec { std::string name; std::vector<uint64_t> dims; uint32_t gt; size_t nbytes; };
     std::vector<TSpec> ts;
     auto add_t = [&](const std::string& n, std::vector<uint64_t> d, uint32_t gt) {
@@ -4835,11 +4877,11 @@ static bool write_mini_gguf_file(const std::string& path, uint32_t up_gt, uint32
         add_t("blk.0.attn_output.weight", {(uint64_t)HD, (uint64_t)H}, 0);
         add_t("blk.0.indexer.q_norm.weight", {(uint64_t)H}, 0);
         add_t("blk.0.indexer.q_norm.bias", {(uint64_t)H}, 0);
-        add_t("blk.0.indexer.attn_q_b.weight", {(uint64_t)H, (uint64_t)HD}, 0);
-        add_t("blk.0.indexer.attn_k.weight", {(uint64_t)H, (uint64_t)HD}, 0);
+        add_t("blk.0.indexer.attn_q_b.weight", {(uint64_t)H, (uint64_t)HDI}, 0);
+        add_t("blk.0.indexer.attn_k.weight", {(uint64_t)H, (uint64_t)HDI}, 0);
         add_t("blk.0.indexer.proj.weight", {(uint64_t)H, 1}, 0);
-        add_t("blk.0.indexer.k_norm.weight", {(uint64_t)HD}, 0);
-        add_t("blk.0.indexer.k_norm.bias", {(uint64_t)HD}, 0);
+        add_t("blk.0.indexer.k_norm.weight", {(uint64_t)HDI}, 0);
+        add_t("blk.0.indexer.k_norm.bias", {(uint64_t)HDI}, 0);
         add_t("blk.0.ffn_norm.weight", {(uint64_t)H}, 0);
         add_t("blk.0.hc_ffn_read.weight", {(uint64_t)R_m}, 0);
         add_t("blk.0.hc_ffn_write.weight", {(uint64_t)R_m}, 0);
@@ -4885,7 +4927,7 @@ static bool write_mini_gguf_file(const std::string& path, uint32_t up_gt, uint32
         wr_str("nemochonk.attention.key_length"); wr_u32(4); wr_u32(HD);
         wr_str("nemochonk.attention.value_length"); wr_u32(4); wr_u32(HD);
         wr_str("nemochonk.attention.indexer.head_count"); wr_u32(4); wr_u32(1);
-        wr_str("nemochonk.attention.indexer.key_length"); wr_u32(4); wr_u32(HD);
+        wr_str("nemochonk.attention.indexer.key_length"); wr_u32(4); wr_u32(HDI);
         wr_str("nemochonk.attention.indexer.top_k"); wr_u32(4); wr_u32(16);
         wr_str("nemochonk.hyper_connection.count"); wr_u32(4); wr_u32(R_m);
         wr_str("nemochonk.expert_count"); wr_u32(4); wr_u32(E_m);
@@ -5671,9 +5713,22 @@ static bool test_gyro_s_engine_paths() {
     std::vector<int> prompt_toks(T_prompt);
     for (int i = 0; i < T_prompt; ++i) prompt_toks[(size_t)i] = (i * 7 + 1) % 32;
 
+    // Top tokens must match unless the reference scores of the two are a near-tie. The limit is the noise that the
+    // cosine limit 0.9995 already allows: relative error sqrt(2 * (1 - 0.9995)) = 0.0316 of the RMS score, for two scores.
+    auto same_top = [](const RunResult& ref, const RunResult& got, size_t k) -> bool {
+        const int a = ref.tops[k], b = got.tops[k];
+        if (a == b) return true;
+        const auto& lr = ref.logits[k];
+        if (a < 0 || b < 0 || a >= (int)lr.size() || b >= (int)lr.size()) return false;
+        double sq = 0.0;
+        for (float v : lr) sq += (double)v * v;
+        return lr[(size_t)a] - lr[(size_t)b] <= 2.0 * 0.0316 * std::sqrt(sq / (double)lr.size());
+    };
+
     auto run_engine = [&](const std::string& mp, double vram_cap_gib, const char* pcie_cold_env) -> RunResult {
         RunResult res;
         ScopedEnvVar env_guard("STRATA_PCIE_COLD_PREFILL", pcie_cold_env);
+        ScopedEnvVar env_dec("STRATA_NC_COLD_GPU", "0");  // decode staging has its own test
         NcEngine eng;
         NcEngineOpts opts;
         opts.model_dir = mp;
@@ -5701,7 +5756,7 @@ static bool test_gyro_s_engine_paths() {
         res.tops.push_back(top);
 
         for (int s = 0; s < N_steps; ++s) {
-            const int tok = (top >= 0 && top < 32) ? top : ((s * 5 + 3) % 32);
+            const int tok = (s * 5 + 3) % 32;  // same input for every run, so each step compares like with like
             lg.clear();
             top = -1;
             if (!eng.forward_tokens(&tok, 1, true, &lg, &top, res.err)) {
@@ -5794,7 +5849,7 @@ static bool test_gyro_s_engine_paths() {
         if (pcie_match) {
             for (size_t k = 0; k < r_vram.logits.size(); ++k) {
                 const ParityStats ps = compute_parity_stats(r_pcie.logits[k].data(), r_vram.logits[k].data(), r_vram.logits[k].size());
-                if (!std::isfinite(ps.cos_sim) || ps.cos_sim <= 0.9995 || r_pcie.tops[k] != r_vram.tops[k]) {
+                if (!std::isfinite(ps.cos_sim) || ps.cos_sim <= 0.9995 || !same_top(r_vram, r_pcie, k)) {
                     pcie_match = false;
                 }
                 if (std::isfinite(ps.cos_sim)) min_cos_pcie = std::min(min_cos_pcie, ps.cos_sim);
@@ -5804,7 +5859,7 @@ static bool test_gyro_s_engine_paths() {
         if (cpu_match) {
             for (size_t k = 0; k < r_vram.logits.size(); ++k) {
                 const ParityStats ps = compute_parity_stats(r_cpu.logits[k].data(), r_vram.logits[k].data(), r_vram.logits[k].size());
-                if (!std::isfinite(ps.cos_sim) || ps.cos_sim <= 0.9995 || r_cpu.tops[k] != r_vram.tops[k]) {
+                if (!std::isfinite(ps.cos_sim) || ps.cos_sim <= 0.9995 || !same_top(r_vram, r_cpu, k)) {
                     cpu_match = false;
                 }
                 if (std::isfinite(ps.cos_sim)) min_cos_cpu = std::min(min_cos_cpu, ps.cos_sim);
@@ -7046,6 +7101,2049 @@ static bool test_forward_batch_gpu_filter_parity() {
     return ok;
 }
 
+// ============================================================================
+// Task K: GPU-side MoE routing (nc_moe_route_t1_tasks / nc_moe_route_group +
+// NcEngine end-to-end parity, counters, and VRAM-eviction fallback).
+// ============================================================================
+struct ScopedEnvVar {
+    std::string key;
+    bool had_old = false;
+    std::string old_val;
+    ScopedEnvVar(const char* k, const char* v) : key(k) {
+        const char* cur = std::getenv(k);
+        if (cur != nullptr) { had_old = true; old_val = cur; }
+        set_raw(v);
+    }
+    ~ScopedEnvVar() {
+        if (had_old) set_raw(old_val.c_str());
+        else unset_raw();
+    }
+    void set_raw(const char* v) {
+#if defined(_WIN32)
+        _putenv_s(key.c_str(), v ? v : "");
+#else
+        setenv(key.c_str(), v ? v : "", 1);
+#endif
+    }
+    void unset_raw() {
+#if defined(_WIN32)
+        _putenv_s(key.c_str(), "");
+#else
+        unsetenv(key.c_str());
+#endif
+    }
+};
+
+static bool test_moe_gpu_route() {
+    bool ok = true;
+
+    // ------------------------------------------------------------------------
+    // Part 1: Grouping kernel (nc_moe_route_group) and T=1 task kernel
+    // (nc_moe_route_t1_tasks) against exact host reference.
+    // ------------------------------------------------------------------------
+    {
+        bool k_ok = true;
+        auto chk = [&](cudaError_t ce, const char* what) -> bool {
+            if (ce != cudaSuccess) {
+                std::fprintf(stderr, "[FAIL] moe_gpu_route CUDA error at %s: %s\n", what, cudaGetErrorString(ce));
+                k_ok = false;
+                return false;
+            }
+            return true;
+        };
+
+        const int E = 512;
+        const int K = 10;
+        const int MAX_N = 8 * K; // 80 <= 128
+
+        std::vector<const uint8_t*> h_w1_tbl((size_t)E);
+        std::vector<const uint8_t*> h_w2_tbl((size_t)E);
+        for (int e = 0; e < E; ++e) {
+            h_w1_tbl[(size_t)e] = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(0x100000u + (uintptr_t)e * 0x100u));
+            h_w2_tbl[(size_t)e] = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(0x200000u + (uintptr_t)e * 0x100u));
+        }
+
+        const uint8_t** d_w1_tbl = nullptr;
+        const uint8_t** d_w2_tbl = nullptr;
+        int32_t* d_ids = nullptr;
+        float* d_wts = nullptr;
+        const uint8_t** d_t1_w1 = nullptr;
+        const uint8_t** d_t1_w2 = nullptr;
+        int32_t* d_t1_tok = nullptr;
+        float* d_t1_wt = nullptr;
+        GpuExpertGroup* d_groups = nullptr;
+        int32_t* d_tok_ids = nullptr;
+        float* d_grp_wts = nullptr;
+        int32_t* d_n_groups = nullptr;
+
+        bool alloc_ok =
+            chk(cudaMalloc(&d_w1_tbl, (size_t)E * sizeof(const uint8_t*)), "malloc d_w1_tbl") &&
+            chk(cudaMalloc(&d_w2_tbl, (size_t)E * sizeof(const uint8_t*)), "malloc d_w2_tbl") &&
+            chk(cudaMalloc(&d_ids, (size_t)MAX_N * sizeof(int32_t)), "malloc d_ids") &&
+            chk(cudaMalloc(&d_wts, (size_t)MAX_N * sizeof(float)), "malloc d_wts") &&
+            chk(cudaMalloc(&d_t1_w1, (size_t)K * sizeof(const uint8_t*)), "malloc d_t1_w1") &&
+            chk(cudaMalloc(&d_t1_w2, (size_t)K * sizeof(const uint8_t*)), "malloc d_t1_w2") &&
+            chk(cudaMalloc(&d_t1_tok, (size_t)K * sizeof(int32_t)), "malloc d_t1_tok") &&
+            chk(cudaMalloc(&d_t1_wt, (size_t)K * sizeof(float)), "malloc d_t1_wt") &&
+            chk(cudaMalloc(&d_groups, (size_t)MAX_N * sizeof(GpuExpertGroup)), "malloc d_groups") &&
+            chk(cudaMalloc(&d_tok_ids, (size_t)MAX_N * sizeof(int32_t)), "malloc d_tok_ids") &&
+            chk(cudaMalloc(&d_grp_wts, (size_t)MAX_N * sizeof(float)), "malloc d_grp_wts") &&
+            chk(cudaMalloc(&d_n_groups, sizeof(int32_t)), "malloc d_n_groups") &&
+            chk(cudaMemcpy(d_w1_tbl, h_w1_tbl.data(), (size_t)E * sizeof(const uint8_t*), cudaMemcpyHostToDevice), "h2d w1_tbl") &&
+            chk(cudaMemcpy(d_w2_tbl, h_w2_tbl.data(), (size_t)E * sizeof(const uint8_t*), cudaMemcpyHostToDevice), "h2d w2_tbl");
+
+        if (alloc_ok) {
+            // 1a. T == 1 task kernel (valid + out-of-range IDs)
+            {
+                std::vector<int32_t> ids = { 511, 0, 42, -1, 512, 17, 300, 99, 7, 255 };
+                std::vector<float> wts = { 0.11f, 0.12f, 0.09f, 0.08f, 0.07f, 0.15f, 0.10f, 0.06f, 0.13f, 0.09f };
+                chk(cudaMemcpy(d_ids, ids.data(), (size_t)K * sizeof(int32_t), cudaMemcpyHostToDevice), "t1 h2d ids");
+                chk(cudaMemcpy(d_wts, wts.data(), (size_t)K * sizeof(float), cudaMemcpyHostToDevice), "t1 h2d wts");
+                nc_moe_route_t1_tasks(d_ids, d_wts, d_w1_tbl, d_w2_tbl, E, K,
+                                      d_t1_w1, d_t1_w2, d_t1_tok, d_t1_wt, nullptr);
+                chk(cudaDeviceSynchronize(), "t1 sync");
+
+                std::vector<const uint8_t*> out_w1((size_t)K), out_w2((size_t)K);
+                std::vector<int32_t> out_tok((size_t)K);
+                std::vector<float> out_wt((size_t)K);
+                chk(cudaMemcpy(out_w1.data(), d_t1_w1, (size_t)K * sizeof(const uint8_t*), cudaMemcpyDeviceToHost), "t1 d2h w1");
+                chk(cudaMemcpy(out_w2.data(), d_t1_w2, (size_t)K * sizeof(const uint8_t*), cudaMemcpyDeviceToHost), "t1 d2h w2");
+                chk(cudaMemcpy(out_tok.data(), d_t1_tok, (size_t)K * sizeof(int32_t), cudaMemcpyDeviceToHost), "t1 d2h tok");
+                chk(cudaMemcpy(out_wt.data(), d_t1_wt, (size_t)K * sizeof(float), cudaMemcpyDeviceToHost), "t1 d2h wt");
+
+                for (int k = 0; k < K; ++k) {
+                    const bool valid = (ids[(size_t)k] >= 0 && ids[(size_t)k] < E);
+                    const int ee = valid ? ids[(size_t)k] : 0;
+                    const float ew = valid ? wts[(size_t)k] : 0.0f;
+                    if (out_w1[(size_t)k] != h_w1_tbl[(size_t)ee] ||
+                        out_w2[(size_t)k] != h_w2_tbl[(size_t)ee] ||
+                        out_tok[(size_t)k] != 0 ||
+                        std::memcmp(&out_wt[(size_t)k], &ew, sizeof(float)) != 0) {
+                        std::fprintf(stderr, "[FAIL] nc_moe_route_t1_tasks mismatch at k=%d\n", k);
+                        k_ok = false;
+                        break;
+                    }
+                }
+            }
+
+            // 1b. Grouping kernel for T = 1..8, max_group_size in {4, 8}, many shared / no shared / invalid IDs
+            std::mt19937 rng(0x5A17C0DEu);
+            for (int T = 1; T <= 8 && k_ok; ++T) {
+                const int N = T * K;
+                for (int max_g : {4, 8}) {
+                    for (int pat = 0; pat < 3 && k_ok; ++pat) {
+                        std::vector<int32_t> h_ids((size_t)N);
+                        std::vector<float> h_wts((size_t)N);
+                        for (int i = 0; i < N; ++i) {
+                            h_wts[(size_t)i] = 0.05f + 0.01f * (float)((i * 7 + pat * 3 + T) % 19);
+                        }
+                        if (pat == 0) {
+                            // Many shared experts (hot pool of 4 experts)
+                            const int hot[4] = { 5, 128, 301, 510 };
+                            for (int i = 0; i < N; ++i) h_ids[(size_t)i] = hot[rng() % 4];
+                        } else if (pat == 1) {
+                            // No shared experts (all N distinct, shuffled)
+                            std::vector<int32_t> perm((size_t)E);
+                            for (int e = 0; e < E; ++e) perm[(size_t)e] = e;
+                            std::shuffle(perm.begin(), perm.end(), rng);
+                            for (int i = 0; i < N; ++i) h_ids[(size_t)i] = perm[(size_t)i];
+                        } else {
+                            // Mixed shared + out-of-range IDs
+                            for (int i = 0; i < N; ++i) {
+                                int r = (int)(rng() % 12);
+                                if (r == 0) h_ids[(size_t)i] = -1;
+                                else if (r == 1) h_ids[(size_t)i] = E;
+                                else h_ids[(size_t)i] = (int)(rng() % 8) * 13;
+                            }
+                        }
+
+                        // Host reference (exact nc_engine.cu order: ascending e, ascending (t, k), split by max_g)
+                        std::vector<std::vector<std::pair<int32_t, float>>> buckets((size_t)E);
+                        for (int t = 0; t < T; ++t) {
+                            for (int k = 0; k < K; ++k) {
+                                const int32_t e = h_ids[(size_t)(t * K + k)];
+                                if (e < 0 || e >= E) continue;
+                                buckets[(size_t)e].push_back({t, h_wts[(size_t)(t * K + k)]});
+                            }
+                        }
+                        std::vector<GpuExpertGroup> ref_groups;
+                        std::vector<int32_t> ref_tok_ids;
+                        std::vector<float> ref_wts;
+                        for (int e = 0; e < E; ++e) {
+                            const auto& b = buckets[(size_t)e];
+                            if (b.empty()) continue;
+                            for (size_t off = 0; off < b.size(); off += (size_t)max_g) {
+                                const size_t cnt = std::min((size_t)max_g, b.size() - off);
+                                GpuExpertGroup grp;
+                                grp.w1_packed  = h_w1_tbl[(size_t)e];
+                                grp.w1_scale   = nullptr;
+                                grp.w2_packed  = h_w2_tbl[(size_t)e];
+                                grp.w2_scale   = nullptr;
+                                grp.tok_offset = (int32_t)ref_tok_ids.size();
+                                grp.count      = (int32_t)cnt;
+                                ref_groups.push_back(grp);
+                                for (size_t j = 0; j < cnt; ++j) {
+                                    ref_tok_ids.push_back(b[off + j].first);
+                                    ref_wts.push_back(b[off + j].second);
+                                }
+                            }
+                        }
+                        while ((int)ref_tok_ids.size() < N) {
+                            ref_tok_ids.push_back(0);
+                            ref_wts.push_back(0.0f);
+                        }
+
+                        // Pre-poison device outputs to verify trailing empty groups are zeroed
+                        std::vector<GpuExpertGroup> poison((size_t)N);
+                        for (int i = 0; i < N; ++i) {
+                            poison[(size_t)i].w1_packed = h_w1_tbl[0];
+                            poison[(size_t)i].w2_packed = h_w2_tbl[0];
+                            poison[(size_t)i].tok_offset = 777;
+                            poison[(size_t)i].count = 99;
+                        }
+                        chk(cudaMemcpy(d_groups, poison.data(), (size_t)N * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice), "poison groups");
+                        chk(cudaMemcpy(d_ids, h_ids.data(), (size_t)N * sizeof(int32_t), cudaMemcpyHostToDevice), "grp h2d ids");
+                        chk(cudaMemcpy(d_wts, h_wts.data(), (size_t)N * sizeof(float), cudaMemcpyHostToDevice), "grp h2d wts");
+
+                        nc_moe_route_group(d_ids, d_wts, d_w1_tbl, d_w2_tbl, T, E, K, max_g,
+                                           d_groups, d_tok_ids, d_grp_wts, d_n_groups, nullptr);
+                        chk(cudaDeviceSynchronize(), "grp sync");
+
+                        int32_t got_ng = -1;
+                        std::vector<GpuExpertGroup> got_groups((size_t)N);
+                        std::vector<int32_t> got_tok_ids((size_t)N);
+                        std::vector<float> got_wts((size_t)N);
+                        chk(cudaMemcpy(&got_ng, d_n_groups, sizeof(int32_t), cudaMemcpyDeviceToHost), "grp d2h ng");
+                        chk(cudaMemcpy(got_groups.data(), d_groups, (size_t)N * sizeof(GpuExpertGroup), cudaMemcpyDeviceToHost), "grp d2h groups");
+                        chk(cudaMemcpy(got_tok_ids.data(), d_tok_ids, (size_t)N * sizeof(int32_t), cudaMemcpyDeviceToHost), "grp d2h tok_ids");
+                        chk(cudaMemcpy(got_wts.data(), d_grp_wts, (size_t)N * sizeof(float), cudaMemcpyDeviceToHost), "grp d2h wts");
+
+                        if (got_ng != (int32_t)ref_groups.size()) {
+                            std::fprintf(stderr, "[FAIL] nc_moe_route_group n_groups mismatch T=%d max_g=%d pat=%d: got=%d ref=%zu\n",
+                                         T, max_g, pat, got_ng, ref_groups.size());
+                            k_ok = false;
+                            break;
+                        }
+                        for (int g = 0; g < got_ng; ++g) {
+                            const auto& a = got_groups[(size_t)g];
+                            const auto& b = ref_groups[(size_t)g];
+                            if (a.w1_packed != b.w1_packed || a.w2_packed != b.w2_packed ||
+                                a.w1_scale != nullptr || a.w2_scale != nullptr ||
+                                a.tok_offset != b.tok_offset || a.count != b.count) {
+                                std::fprintf(stderr, "[FAIL] nc_moe_route_group group[%d] mismatch T=%d max_g=%d pat=%d\n",
+                                             g, T, max_g, pat);
+                                k_ok = false;
+                                break;
+                            }
+                        }
+                        for (int g = got_ng; g < N && k_ok; ++g) {
+                            if (got_groups[(size_t)g].count != 0) {
+                                std::fprintf(stderr, "[FAIL] nc_moe_route_group pad group[%d].count=%d (want 0) T=%d max_g=%d pat=%d\n",
+                                             g, got_groups[(size_t)g].count, T, max_g, pat);
+                                k_ok = false;
+                                break;
+                            }
+                        }
+                        for (int i = 0; i < N && k_ok; ++i) {
+                            if (got_tok_ids[(size_t)i] != ref_tok_ids[(size_t)i] ||
+                                std::memcmp(&got_wts[(size_t)i], &ref_wts[(size_t)i], sizeof(float)) != 0) {
+                                std::fprintf(stderr, "[FAIL] nc_moe_route_group tok/wt mismatch at i=%d T=%d max_g=%d pat=%d\n",
+                                             i, T, max_g, pat);
+                                k_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (d_w1_tbl)   cudaFree(d_w1_tbl);
+        if (d_w2_tbl)   cudaFree(d_w2_tbl);
+        if (d_ids)      cudaFree(d_ids);
+        if (d_wts)      cudaFree(d_wts);
+        if (d_t1_w1)    cudaFree(d_t1_w1);
+        if (d_t1_w2)    cudaFree(d_t1_w2);
+        if (d_t1_tok)   cudaFree(d_t1_tok);
+        if (d_t1_wt)    cudaFree(d_t1_wt);
+        if (d_groups)   cudaFree(d_groups);
+        if (d_tok_ids)  cudaFree(d_tok_ids);
+        if (d_grp_wts)  cudaFree(d_grp_wts);
+        if (d_n_groups) cudaFree(d_n_groups);
+
+        std::printf("[%s] GPU MoE route kernels (T=1 tasks + T=1..8 grouping vs host)\n", k_ok ? "PASS" : "FAIL");
+        ok &= k_ok;
+    }
+
+    // ------------------------------------------------------------------------
+    // Part 2 & 3: Complete engine steps (T=1, T=2..8, forward_batch) comparing
+    // old vs new path on synthetic TQ2_T model + VRAM-eviction fallback.
+    // ------------------------------------------------------------------------
+    const auto tmp_dir = std::filesystem::temp_directory_path();
+    const uint64_t nonce = (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::string mp = (tmp_dir / ("nc_gpu_route_" + std::to_string(nonce) + ".gguf")).string();
+    const int L_m = 256, I_m = 256, E_m = 8, E_used = 2;
+    const bool w_ok = write_mini_gguf_file(mp, 144, 144, 1, false, L_m, I_m, E_m, E_used, 0x900D5EEDu);
+    if (!w_ok) {
+        std::fprintf(stderr, "[FAIL] test_moe_gpu_route: write_mini_gguf_file failed\n");
+        return false;
+    }
+
+    struct StepSnap {
+        std::vector<float> logits;
+        NcStats stats;
+        std::vector<uint64_t> prof_hits;
+        std::vector<uint32_t> exp_hits;
+        std::vector<uint64_t> slot_use;
+    };
+    struct EngineRun {
+        bool ok = false;
+        std::string err;
+        StepSnap t1;
+        StepSnap t2;
+        StepSnap t4;
+        StepSnap t8;
+        StepSnap batch4;
+        std::vector<std::vector<float>> batch4_logits;
+    };
+
+    auto make_opts = [&]() {
+        NcEngineOpts opts;
+        opts.model_dir = mp;
+        opts.max_ctx = 64;
+        opts.max_chunk = 64;
+        opts.max_slots = 4;
+        opts.quiet = true;
+        opts.expert_profile = "off";
+        opts.cpu_threads = 2;
+        opts.promote_thresh = 1 << 30;
+        opts.cuda_graph = false;
+        opts.elastic = false;
+        return opts;
+    };
+
+    auto capture_snap = [](const NcEngine& eng, const std::vector<float>& lg, StepSnap& out) -> bool {
+        out.logits = lg;
+        out.stats = eng.stats();
+        return eng.debug_moe_layer_counters(0, &out.prof_hits, &out.exp_hits, &out.slot_use);
+    };
+
+    auto run_seq = [&](const char* gpu_route_env) -> EngineRun {
+        EngineRun res;
+        ScopedEnvVar guard("STRATA_NC_GPU_ROUTE", gpu_route_env);
+        NcEngine eng;
+        NcEngineOpts opts = make_opts();
+        if (!eng.load(opts, res.err)) return res;
+
+        std::vector<float> lg;
+        int top = -1;
+
+        // T = 1
+        const int tok1[1] = { 5 };
+        if (!eng.forward_tokens(tok1, 1, true, &lg, &top, res.err)) { eng.unload(); return res; }
+        if (!capture_snap(eng, lg, res.t1)) { res.err = "debug_moe_layer_counters(0) failed"; eng.unload(); return res; }
+
+        // T = 2
+        const int tok2[2] = { 7, 13 };
+        lg.clear(); top = -1;
+        if (!eng.forward_tokens(tok2, 2, true, &lg, &top, res.err)) { eng.unload(); return res; }
+        if (!capture_snap(eng, lg, res.t2)) { res.err = "debug_moe_layer_counters(0) failed"; eng.unload(); return res; }
+
+        // T = 4
+        const int tok4[4] = { 3, 11, 19, 27 };
+        lg.clear(); top = -1;
+        if (!eng.forward_tokens(tok4, 4, true, &lg, &top, res.err)) { eng.unload(); return res; }
+        if (!capture_snap(eng, lg, res.t4)) { res.err = "debug_moe_layer_counters(0) failed"; eng.unload(); return res; }
+
+        // T = 8
+        const int tok8[8] = { 1, 2, 4, 8, 16, 21, 25, 30 };
+        lg.clear(); top = -1;
+        if (!eng.forward_tokens(tok8, 8, true, &lg, &top, res.err)) { eng.unload(); return res; }
+        if (!capture_snap(eng, lg, res.t8)) { res.err = "debug_moe_layer_counters(0) failed"; eng.unload(); return res; }
+
+        // forward_batch across 4 slots (T = 4)
+        for (int s = 0; s < 4; ++s) eng.reset_slot(s);
+        const int btoks[4] = { 2, 9, 14, 23 };
+        res.batch4_logits.assign(4, {});
+        std::vector<NcBatchItem> items(4);
+        for (int s = 0; s < 4; ++s) {
+            items[(size_t)s].slot = s;
+            items[(size_t)s].token_ids = &btoks[s];
+            items[(size_t)s].count = 1;
+            items[(size_t)s].need_full_logits = true;
+            items[(size_t)s].out_last_logits = &res.batch4_logits[(size_t)s];
+        }
+        if (!eng.forward_batch(items, res.err)) { eng.unload(); return res; }
+        if (!capture_snap(eng, res.batch4_logits[0], res.batch4)) { res.err = "debug_moe_layer_counters(0) failed"; eng.unload(); return res; }
+
+        eng.unload();
+        res.ok = true;
+        return res;
+    };
+
+    const EngineRun old_a = run_seq("0");
+    const EngineRun old_b = run_seq("0");
+    const EngineRun new_r = run_seq("1");
+
+    auto max_abs_diff = [](const std::vector<float>& a, const std::vector<float>& b, float& max_abs_ref) -> float {
+        max_abs_ref = 0.0f;
+        if (a.size() != b.size()) return std::numeric_limits<float>::infinity();
+        float md = 0.0f;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return std::numeric_limits<float>::infinity();
+            max_abs_ref = std::max(max_abs_ref, std::fabs(b[i]));
+            md = std::max(md, std::fabs(a[i] - b[i]));
+        }
+        return md;
+    };
+
+    auto check_counters = [&](const StepSnap& a, const StepSnap& b, const char* tag) -> bool {
+        const bool match =
+            a.stats.total_expert_lookups == b.stats.total_expert_lookups &&
+            a.stats.vram_expert_hits     == b.stats.vram_expert_hits &&
+            a.stats.cpu_expert_misses    == b.stats.cpu_expert_misses &&
+            a.prof_hits == b.prof_hits &&
+            a.exp_hits  == b.exp_hits &&
+            a.slot_use  == b.slot_use;
+        if (!match) {
+            std::fprintf(stderr,
+                         "[FAIL] moe_gpu_route %s counters mismatch: lookups=%llu/%llu hits=%llu/%llu misses=%llu/%llu\n",
+                         tag,
+                         (unsigned long long)a.stats.total_expert_lookups, (unsigned long long)b.stats.total_expert_lookups,
+                         (unsigned long long)a.stats.vram_expert_hits,     (unsigned long long)b.stats.vram_expert_hits,
+                         (unsigned long long)a.stats.cpu_expert_misses,    (unsigned long long)b.stats.cpu_expert_misses);
+        }
+        return match;
+    };
+
+    bool seq_ok = old_a.ok && old_b.ok && new_r.ok;
+    if (!seq_ok) {
+        std::fprintf(stderr, "[FAIL] moe_gpu_route engine run failed: old_a='%s' old_b='%s' new='%s'\n",
+                     old_a.err.c_str(), old_b.err.c_str(), new_r.err.c_str());
+    } else {
+        // Check gpu_route_layers counter (must fire on CUDA, stay 0 on STRATA_NC_GPU_ROUTE=0 and HIP)
+#if defined(STRATA_USE_HIP)
+        const uint64_t exp_t1 = 0, exp_t2 = 0, exp_t4 = 0, exp_t8 = 0, exp_b4 = 0;
+#else
+        const uint64_t exp_t1 = 1, exp_t2 = 2, exp_t4 = 3, exp_t8 = 4, exp_b4 = 5;
+#endif
+        if (old_a.batch4.stats.gpu_route_layers != 0 ||
+            new_r.t1.stats.gpu_route_layers != exp_t1 ||
+            new_r.t2.stats.gpu_route_layers != exp_t2 ||
+            new_r.t4.stats.gpu_route_layers != exp_t4 ||
+            new_r.t8.stats.gpu_route_layers != exp_t8 ||
+            new_r.batch4.stats.gpu_route_layers != exp_b4) {
+            std::fprintf(stderr,
+                         "[FAIL] moe_gpu_route gpu_route_layers unexpected: old=%llu new=[%llu,%llu,%llu,%llu,%llu]\n",
+                         (unsigned long long)old_a.batch4.stats.gpu_route_layers,
+                         (unsigned long long)new_r.t1.stats.gpu_route_layers,
+                         (unsigned long long)new_r.t2.stats.gpu_route_layers,
+                         (unsigned long long)new_r.t4.stats.gpu_route_layers,
+                         (unsigned long long)new_r.t8.stats.gpu_route_layers,
+                         (unsigned long long)new_r.batch4.stats.gpu_route_layers);
+            seq_ok = false;
+        }
+
+        // T == 1 must be bit-identical
+        if (new_r.t1.logits.size() != old_a.t1.logits.size() ||
+            std::memcmp(new_r.t1.logits.data(), old_a.t1.logits.data(), new_r.t1.logits.size() * sizeof(float)) != 0) {
+            float ref_abs = 0.0f;
+            const float md = max_abs_diff(new_r.t1.logits, old_a.t1.logits, ref_abs);
+            std::fprintf(stderr, "[FAIL] moe_gpu_route T=1 not bit-identical (max_diff=%g)\n", md);
+            seq_ok = false;
+        }
+        seq_ok &= check_counters(new_r.t1, old_a.t1, "T=1");
+
+        // T = 2, 4, 8 within old-path self-run jitter (or tight atomicAdd floor)
+        auto check_t_gt1 = [&](const StepSnap& nw, const StepSnap& oa, const StepSnap& ob, const char* tag) {
+            float ref_abs = 0.0f, jitter_abs = 0.0f;
+            const float jitter = max_abs_diff(oa.logits, ob.logits, jitter_abs);
+            const float diff   = max_abs_diff(nw.logits, oa.logits, ref_abs);
+            const float tol    = std::max(jitter * 2.0f, 16.0f * std::numeric_limits<float>::epsilon() * std::max(1.0f, ref_abs));
+            if (!(diff <= tol)) {
+                std::fprintf(stderr, "[FAIL] moe_gpu_route %s logits diff=%g > tol=%g (old_self_jitter=%g)\n",
+                             tag, diff, tol, jitter);
+                seq_ok = false;
+            }
+            seq_ok &= check_counters(nw, oa, tag);
+        };
+        check_t_gt1(new_r.t2, old_a.t2, old_b.t2, "T=2");
+        check_t_gt1(new_r.t4, old_a.t4, old_b.t4, "T=4");
+        check_t_gt1(new_r.t8, old_a.t8, old_b.t8, "T=8");
+
+        // forward_batch B=4 logits + counters
+        for (int s = 0; s < 4; ++s) {
+            float ref_abs = 0.0f, jitter_abs = 0.0f;
+            const float jitter = max_abs_diff(old_a.batch4_logits[(size_t)s], old_b.batch4_logits[(size_t)s], jitter_abs);
+            const float diff   = max_abs_diff(new_r.batch4_logits[(size_t)s], old_a.batch4_logits[(size_t)s], ref_abs);
+            const float tol    = std::max(jitter * 2.0f, 16.0f * std::numeric_limits<float>::epsilon() * std::max(1.0f, ref_abs));
+            if (!(diff <= tol)) {
+                std::fprintf(stderr, "[FAIL] moe_gpu_route batch4 slot=%d diff=%g > tol=%g\n", s, diff, tol);
+                seq_ok = false;
+            }
+        }
+        seq_ok &= check_counters(new_r.batch4, old_a.batch4, "batch4");
+    }
+    std::printf("[%s] GPU MoE route synthetic model parity (T=1 bit-exact, T=2..8 + batch4 + counters)\n",
+                seq_ok ? "PASS" : "FAIL");
+    ok &= seq_ok;
+
+    // ------------------------------------------------------------------------
+    // Part 3: Evict one expert from VRAM -> old path runs again, results match.
+    // ------------------------------------------------------------------------
+    bool evict_ok = true;
+    {
+        NcEngine eng_old, eng_new;
+        std::string e_old, e_new;
+        {
+            ScopedEnvVar g0("STRATA_NC_GPU_ROUTE", "0");
+            evict_ok &= eng_old.load(make_opts(), e_old);
+        }
+        {
+            ScopedEnvVar g1("STRATA_NC_GPU_ROUTE", "1");
+            evict_ok &= eng_new.load(make_opts(), e_new);
+        }
+        if (!evict_ok) {
+            std::fprintf(stderr, "[FAIL] moe_gpu_route eviction load failed: old='%s' new='%s'\n",
+                         e_old.c_str(), e_new.c_str());
+        } else {
+            // Confirm GPU route runs before eviction (on CUDA) and find an expert that was actually picked
+            const int probe_tok[1] = { 5 };
+            std::vector<float> lg_probe;
+            int top_probe = -1;
+            evict_ok &= eng_new.forward_tokens(probe_tok, 1, true, &lg_probe, &top_probe, e_new);
+#if !defined(STRATA_USE_HIP)
+            if (eng_new.stats().gpu_route_layers != 1) {
+                std::fprintf(stderr, "[FAIL] moe_gpu_route pre-evict gpu_route_layers=%llu (want 1)\n",
+                             (unsigned long long)eng_new.stats().gpu_route_layers);
+                evict_ok = false;
+            }
+#endif
+            std::vector<uint64_t> ph, su;
+            std::vector<uint32_t> eh;
+            int evict_e = 0;
+            if (eng_new.debug_moe_layer_counters(0, &ph, &eh, &su)) {
+                for (int e = 0; e < (int)ph.size(); ++e) {
+                    if (ph[(size_t)e] > 0) { evict_e = e; break; }
+                }
+            }
+
+            // Evict the same expert from both engines and reset state/stats
+            evict_ok &= eng_old.debug_evict_moe_expert(0, evict_e, e_old);
+            evict_ok &= eng_new.debug_evict_moe_expert(0, evict_e, e_new);
+            eng_old.reset_state(); eng_old.reset_stats();
+            eng_new.reset_state(); eng_new.reset_stats();
+
+            // Step T = 1 after eviction: must take old path (gpu_route_layers == 0), bit-identical logits
+            std::vector<float> lg_o1, lg_n1;
+            int top_o1 = -1, top_n1 = -1;
+            evict_ok &= eng_old.forward_tokens(probe_tok, 1, true, &lg_o1, &top_o1, e_old);
+            evict_ok &= eng_new.forward_tokens(probe_tok, 1, true, &lg_n1, &top_n1, e_new);
+
+            if (eng_new.stats().gpu_route_layers != 0) {
+                std::fprintf(stderr, "[FAIL] moe_gpu_route post-evict T=1 still took GPU route (%llu)\n",
+                             (unsigned long long)eng_new.stats().gpu_route_layers);
+                evict_ok = false;
+            }
+            if (lg_o1.size() != lg_n1.size() ||
+                std::memcmp(lg_o1.data(), lg_n1.data(), lg_o1.size() * sizeof(float)) != 0) {
+                std::fprintf(stderr, "[FAIL] moe_gpu_route post-evict T=1 logits differ\n");
+                evict_ok = false;
+            }
+
+            // Step T = 4 after eviction: must stay on old path and match
+            const int tok4[4] = { 3, 11, 19, 27 };
+            std::vector<float> lg_o4, lg_n4;
+            int top_o4 = -1, top_n4 = -1;
+            evict_ok &= eng_old.forward_tokens(tok4, 4, true, &lg_o4, &top_o4, e_old);
+            evict_ok &= eng_new.forward_tokens(tok4, 4, true, &lg_n4, &top_n4, e_new);
+
+            if (eng_new.stats().gpu_route_layers != 0) {
+                std::fprintf(stderr, "[FAIL] moe_gpu_route post-evict T=4 still took GPU route (%llu)\n",
+                             (unsigned long long)eng_new.stats().gpu_route_layers);
+                evict_ok = false;
+            }
+            float ref_abs = 0.0f;
+            const float diff4 = max_abs_diff(lg_n4, lg_o4, ref_abs);
+            const float tol4  = 16.0f * std::numeric_limits<float>::epsilon() * std::max(1.0f, ref_abs);
+            if (!(diff4 <= tol4)) {
+                std::fprintf(stderr, "[FAIL] moe_gpu_route post-evict T=4 logits diff=%g > tol=%g\n", diff4, tol4);
+                evict_ok = false;
+            }
+            if (eng_new.stats().total_expert_lookups != eng_old.stats().total_expert_lookups ||
+                eng_new.stats().vram_expert_hits     != eng_old.stats().vram_expert_hits ||
+                eng_new.stats().cpu_expert_misses    != eng_old.stats().cpu_expert_misses) {
+                std::fprintf(stderr, "[FAIL] moe_gpu_route post-evict stats mismatch\n");
+                evict_ok = false;
+            }
+        }
+        eng_old.unload();
+        eng_new.unload();
+    }
+    std::printf("[%s] GPU MoE route VRAM eviction fallback (gpu_route_layers==0, parity preserved)\n",
+                evict_ok ? "PASS" : "FAIL");
+    ok &= evict_ok;
+
+    // ------------------------------------------------------------------------
+    // Part 4: Early-abort / error path clears pending_route_ids so the next
+    // step does not count lookups or hits from the aborted step.
+    // ------------------------------------------------------------------------
+    bool abort_ok = true;
+    {
+        ScopedEnvVar g1("STRATA_NC_GPU_ROUTE", "1");
+        NcEngine eng_abort, eng_fresh;
+        std::string e_ab, e_fr;
+        abort_ok &= eng_abort.load(make_opts(), e_ab);
+        abort_ok &= eng_fresh.load(make_opts(), e_fr);
+        if (!abort_ok) {
+            std::fprintf(stderr, "[FAIL] moe_gpu_route abort-cleanup load failed: ab='%s' fr='%s'\n",
+                         e_ab.c_str(), e_fr.c_str());
+        } else {
+            const int abort_toks[4] = { 3, 11, 19, 27 };
+            const bool scored_ret = eng_abort.forward_tokens_scored(
+                abort_toks, 4, 0, 4,
+                [](int, const float*, int) -> bool { return false; },
+                e_ab);
+            if (scored_ret) {
+                std::fprintf(stderr, "[FAIL] moe_gpu_route expected forward_tokens_scored to abort\n");
+                abort_ok = false;
+            }
+            eng_abort.reset_state();
+            eng_abort.reset_stats();
+
+            const int norm_tok[1] = { 5 };
+            std::vector<float> lg_ab, lg_fr;
+            int top_ab = -1, top_fr = -1;
+            abort_ok &= eng_abort.forward_tokens(norm_tok, 1, true, &lg_ab, &top_ab, e_ab);
+            abort_ok &= eng_fresh.forward_tokens(norm_tok, 1, true, &lg_fr, &top_fr, e_fr);
+
+            const NcStats st_ab = eng_abort.stats();
+            const NcStats st_fr = eng_fresh.stats();
+            if (st_ab.total_expert_lookups != st_fr.total_expert_lookups ||
+                st_ab.vram_expert_hits     != st_fr.vram_expert_hits ||
+                st_ab.cpu_expert_misses    != st_fr.cpu_expert_misses ||
+                st_ab.gpu_route_layers     != st_fr.gpu_route_layers) {
+                std::fprintf(stderr,
+                             "[FAIL] moe_gpu_route post-abort stats mismatch: lookups=%llu/%llu hits=%llu/%llu misses=%llu/%llu gpu_route=%llu/%llu\n",
+                             (unsigned long long)st_ab.total_expert_lookups, (unsigned long long)st_fr.total_expert_lookups,
+                             (unsigned long long)st_ab.vram_expert_hits,     (unsigned long long)st_fr.vram_expert_hits,
+                             (unsigned long long)st_ab.cpu_expert_misses,    (unsigned long long)st_fr.cpu_expert_misses,
+                             (unsigned long long)st_ab.gpu_route_layers,     (unsigned long long)st_fr.gpu_route_layers);
+                abort_ok = false;
+            }
+        }
+        eng_abort.unload();
+        eng_fresh.unload();
+    }
+    std::printf("[%s] GPU MoE route error-path pending_route_ids cleanup\n",
+                abort_ok ? "PASS" : "FAIL");
+    ok &= abort_ok;
+
+    std::error_code ec;
+    std::filesystem::remove(mp, ec);
+    return ok;
+}
+
+// 5-block mixed mini GGUF (GDP+Dense, GDP+MoE, GDP+Dense, DSA+MoE, GDP+MoE) for CUDA graph & cold-expert tests.
+static bool write_mini_mixed_gguf_file(const std::string& path, uint32_t exp_gt = 144,
+                                       int L_m = 256, int I_m = 256, int E_m = 4, int E_used = 2,
+                                       uint32_t weight_seed = 0xC0DA1234u, bool dense_q8 = false) {
+    const int H = 128, V = 32, R_m = 3, D_ff = 256;
+    const int HD = 256;
+    const int HDI = 128;
+    // Block layout: 0=GDP+Dense, 1=GDP+MoE, 2=GDP+Dense, 3=DSA+MoE, 4=GDP+MoE.
+    // With dense_q8 also the mixer-only blocks real models have: 5=GDP, 6=DSA, 7=GDP, then 8=GDP+MoE.
+    const int N_BLK = dense_q8 ? 9 : 5;
+    const int kv_heads[9] = { 0, 0, 0, 1, 0, 0, 1, 0, 0 };
+    const int ff_len[9]   = { D_ff, 0, D_ff, 0, 0, 0, 0, 0, 0 };
+    const int exp_ff[9]   = { 0, I_m, 0, I_m, I_m, 0, 0, 0, I_m };
+
+    const NcConfig def{};
+    const int dq = def.gdp_q_dim();
+    const int dk = def.gdp_k_dim();
+    const int dv = def.gdp_v_dim();
+    const int dg = def.gdp_o_dim();
+    const int dd = def.gdp_n_v_heads;
+    const int db = def.gdp_n_v_heads * def.gdp_num_householder;
+
+    struct TSpec { std::string name; std::vector<uint64_t> dims; uint32_t gt; size_t nbytes; };
+    std::vector<TSpec> ts;
+    auto add_t = [&](const std::string& n, std::vector<uint64_t> d, uint32_t gt) {
+        if (dense_q8 && gt == 0 && d.size() == 2 && d[0] >= 128 && n != "token_embd.weight" &&
+            n.find("ffn_gate_inp") == std::string::npos && n.find("indexer.proj") == std::string::npos) gt = 8;  // Q8_0
+        NcQuantType qt = NcQuantType::UNKNOWN;
+        nc_qtype_from_gguf(gt, qt);
+        uint64_t rows = 1;
+        for (size_t k = 1; k < d.size(); ++k) rows *= d[k];
+        size_t nb = (size_t)rows * nc_qtype_row_bytes(qt, (int64_t)d[0]);
+        ts.push_back({n, std::move(d), gt, nb});
+    };
+
+    add_t("token_embd.weight", {(uint64_t)H, (uint64_t)V}, 0);
+    add_t("hc_head_read.weight", {(uint64_t)R_m}, 0);
+    add_t("output_norm.weight", {(uint64_t)H}, 0);
+    add_t("output.weight", {(uint64_t)H, (uint64_t)V}, 0);
+
+    for (int b = 0; b < N_BLK; ++b) {
+        const std::string bp = "blk." + std::to_string(b);
+        add_t(bp + ".attn_norm.weight", {(uint64_t)H}, 0);
+        add_t(bp + ".hc_attn_read.weight", {(uint64_t)R_m}, 0);
+        add_t(bp + ".hc_attn_write.weight", {(uint64_t)R_m}, 0);
+        add_t(bp + ".hc_attn_mix.weight", {(uint64_t)R_m, (uint64_t)R_m}, 0);
+        if (kv_heads[b] == 0) {
+            add_t(bp + ".attn_q.weight", {(uint64_t)H, (uint64_t)dq}, 0);
+            add_t(bp + ".attn_k.weight", {(uint64_t)H, (uint64_t)dk}, 0);
+            add_t(bp + ".attn_v.weight", {(uint64_t)H, (uint64_t)dv}, 0);
+            add_t(bp + ".attn_gate.weight", {(uint64_t)H, (uint64_t)dg}, 0);
+            add_t(bp + ".ssm_alpha.weight", {(uint64_t)H, (uint64_t)dd}, 0);
+            add_t(bp + ".ssm_beta.weight", {(uint64_t)H, (uint64_t)db}, 0);
+            add_t(bp + ".ssm_conv1d.weight", {4ULL, (uint64_t)(dq + dk + dv)}, 0);
+            add_t(bp + ".ssm_a.weight", {(uint64_t)dd}, 0);
+            add_t(bp + ".ssm_dt.bias", {(uint64_t)dd}, 0);
+            add_t(bp + ".ssm_norm.weight", {(uint64_t)dg}, 0);
+            add_t(bp + ".attn_output.weight", {(uint64_t)dg, (uint64_t)H}, 0);
+        } else {
+            add_t(bp + ".attn_q.weight", {(uint64_t)H, (uint64_t)HD}, 0);
+            add_t(bp + ".attn_k.weight", {(uint64_t)H, (uint64_t)HD}, 0);
+            add_t(bp + ".attn_v.weight", {(uint64_t)H, (uint64_t)HD}, 0);
+            add_t(bp + ".attn_output.weight", {(uint64_t)HD, (uint64_t)H}, 0);
+            add_t(bp + ".indexer.q_norm.weight", {(uint64_t)H}, 0);
+            add_t(bp + ".indexer.q_norm.bias", {(uint64_t)H}, 0);
+            add_t(bp + ".indexer.attn_q_b.weight", {(uint64_t)H, (uint64_t)HDI}, 0);
+            add_t(bp + ".indexer.attn_k.weight", {(uint64_t)H, (uint64_t)HDI}, 0);
+            add_t(bp + ".indexer.proj.weight", {(uint64_t)H, 1}, 0);
+            add_t(bp + ".indexer.k_norm.weight", {(uint64_t)HDI}, 0);
+            add_t(bp + ".indexer.k_norm.bias", {(uint64_t)HDI}, 0);
+        }
+        if (ff_len[b] == 0 && exp_ff[b] == 0) continue;  // mixer-only block
+        add_t(bp + ".ffn_norm.weight", {(uint64_t)H}, 0);
+        add_t(bp + ".hc_ffn_read.weight", {(uint64_t)R_m}, 0);
+        add_t(bp + ".hc_ffn_write.weight", {(uint64_t)R_m}, 0);
+        add_t(bp + ".hc_ffn_mix.weight", {(uint64_t)R_m, (uint64_t)R_m}, 0);
+        if (ff_len[b] > 0) {
+            add_t(bp + ".ffn_up.weight", {(uint64_t)H, (uint64_t)D_ff}, 0);
+            add_t(bp + ".ffn_down.weight", {(uint64_t)D_ff, (uint64_t)H}, 0);
+        } else {
+            add_t(bp + ".hc_moe_read.weight", {(uint64_t)R_m}, 0);
+            add_t(bp + ".ffn_pre_exp_norm.weight", {(uint64_t)H}, 0);
+            add_t(bp + ".ffn_gate_inp.weight", {(uint64_t)H, (uint64_t)E_m}, 0);
+            add_t(bp + ".exp_probs_b.bias", {(uint64_t)E_m}, 0);
+            add_t(bp + ".ffn_latent_down.weight", {(uint64_t)H, (uint64_t)L_m}, 0);
+            add_t(bp + ".ffn_routed_norm.weight", {(uint64_t)L_m}, 0);
+            add_t(bp + ".ffn_latent_up.weight", {(uint64_t)L_m, (uint64_t)H}, 0);
+            add_t(bp + ".ffn_up_shexp.weight", {(uint64_t)H, (uint64_t)I_m}, 0);
+            add_t(bp + ".ffn_down_shexp.weight", {(uint64_t)I_m, (uint64_t)H}, 0);
+            add_t(bp + ".ffn_up_exps.weight", {(uint64_t)L_m, (uint64_t)I_m, (uint64_t)E_m}, exp_gt);
+            add_t(bp + ".ffn_down_exps.weight", {(uint64_t)I_m, (uint64_t)L_m, (uint64_t)E_m}, exp_gt);
+        }
+    }
+
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    auto wr_u32 = [&](uint32_t v) { ofs.write(reinterpret_cast<const char*>(&v), 4); };
+    auto wr_u64 = [&](uint64_t v) { ofs.write(reinterpret_cast<const char*>(&v), 8); };
+    auto wr_i32 = [&](int32_t v)  { ofs.write(reinterpret_cast<const char*>(&v), 4); };
+    auto wr_str = [&](const std::string& str) { wr_u64(str.size()); ofs.write(str.data(), (std::streamsize)str.size()); };
+    ofs.write("GGUF", 4);
+    wr_u32(3);
+    wr_u64(ts.size());
+    wr_u64(17ULL);
+
+    wr_str("general.architecture"); wr_u32(8); wr_str("nemochonk");
+    wr_str("nemochonk.block_count"); wr_u32(4); wr_u32(N_BLK);
+    wr_str("nemochonk.embedding_length"); wr_u32(4); wr_u32(H);
+    wr_str("nemochonk.vocab_size"); wr_u32(4); wr_u32(V);
+    wr_str("nemochonk.feed_forward_length"); wr_u32(9); wr_u32(5); wr_u64(N_BLK);
+    for (int b = 0; b < N_BLK; ++b) wr_i32(ff_len[b]);
+    wr_str("nemochonk.attention.head_count"); wr_u32(4); wr_u32(1);
+    wr_str("nemochonk.attention.head_count_kv"); wr_u32(9); wr_u32(5); wr_u64(N_BLK);
+    for (int b = 0; b < N_BLK; ++b) wr_i32(kv_heads[b]);
+    wr_str("nemochonk.attention.key_length"); wr_u32(4); wr_u32(HD);
+    wr_str("nemochonk.attention.value_length"); wr_u32(4); wr_u32(HD);
+    wr_str("nemochonk.attention.indexer.head_count"); wr_u32(4); wr_u32(1);
+    wr_str("nemochonk.attention.indexer.key_length"); wr_u32(4); wr_u32(HDI);
+    wr_str("nemochonk.attention.indexer.top_k"); wr_u32(4); wr_u32(16);
+    wr_str("nemochonk.hyper_connection.count"); wr_u32(4); wr_u32(R_m);
+    wr_str("nemochonk.expert_count"); wr_u32(4); wr_u32(E_m);
+    wr_str("nemochonk.expert_used_count"); wr_u32(4); wr_u32(E_used);
+    wr_str("nemochonk.expert_feed_forward_length"); wr_u32(9); wr_u32(5); wr_u64(N_BLK);
+    for (int b = 0; b < N_BLK; ++b) wr_i32(exp_ff[b]);
+    wr_str("nemochonk.moe_latent_size"); wr_u32(4); wr_u32(L_m);
+
+    uint64_t rel = 0;
+    for (const auto& t : ts) {
+        wr_str(t.name);
+        wr_u32((uint32_t)t.dims.size());
+        for (uint64_t d : t.dims) wr_u64(d);
+        wr_u32(t.gt);
+        wr_u64(rel);
+        rel = (rel + t.nbytes + 31u) & ~uint64_t(31);
+    }
+    const size_t pos = (size_t)ofs.tellp();
+    const size_t pad = (32u - (pos & 31u)) & 31u;
+    for (size_t i = 0; i < pad; ++i) ofs.put('\0');
+
+    std::mt19937 rng(weight_seed);
+    std::vector<uint8_t> data((size_t)rel, 0);
+    uint64_t off = 0;
+    for (const auto& t : ts) {
+        uint8_t* dst = data.data() + off;
+        if (t.gt == 0) {
+            const size_t n = t.nbytes / sizeof(float);
+            float* fdst = reinterpret_cast<float*>(dst);
+            if (t.name.find("norm.weight") != std::string::npos) {
+                std::fill(fdst, fdst + n, 1.0f);
+            } else if (t.name.find("norm.bias") != std::string::npos || t.name.find("ssm_dt.bias") != std::string::npos) {
+                std::fill(fdst, fdst + n, 0.0f);
+            } else if (t.name.find("ssm_a.weight") != std::string::npos) {
+                std::fill(fdst, fdst + n, -1.0f);
+            } else if (t.name.find("hc_") != std::string::npos && t.name.find("_mix.weight") != std::string::npos) {
+                std::uniform_real_distribution<float> ud(-0.05f, 0.05f);
+                for (int r = 0; r < R_m; ++r)
+                    for (int c = 0; c < R_m; ++c)
+                        fdst[(size_t)r * (size_t)R_m + (size_t)c] = (r == c ? 1.0f : 0.0f) + ud(rng);
+            } else if (t.name.find("hc_") != std::string::npos) {
+                std::fill(fdst, fdst + n, 0.5f);
+            } else {
+                float lim = 0.04f;
+                if (t.name == "token_embd.weight" || t.name == "output.weight") lim = 0.25f;
+                else if (t.name.find("ffn_gate_inp.weight") != std::string::npos ||
+                         t.name.find("ffn_latent_up.weight") != std::string::npos) lim = 0.35f;
+                else if (t.name.find("ffn_latent_down.weight") != std::string::npos) lim = 0.15f;
+                std::uniform_real_distribution<float> ud(-lim, lim);
+                for (size_t i = 0; i < n; ++i) fdst[i] = ud(rng);
+            }
+        } else {
+            if (t.gt == 8) {
+                for (size_t b = 0; b + 34 <= t.nbytes; b += 34) {
+                    const uint16_t d_f16 = 0x1000u;  // 2^-11
+                    std::memcpy(dst + b, &d_f16, 2);
+                    for (int q = 0; q < 32; ++q) dst[b + 2 + q] = (uint8_t)(int8_t)((int)(rng() % 255u) - 127);
+                }
+            }
+            NcQuantType qt = NcQuantType::UNKNOWN;
+            if (nc_qtype_from_gguf(t.gt, qt) && nc_qtype_is_tq(qt)) {
+                uint64_t rows = 1;
+                for (size_t k = 1; k < t.dims.size(); ++k) rows *= t.dims[k];
+                if ((t.dims[0] % 128u) == 0u) fill_valid_tq(dst, qt, (int)rows, (int)t.dims[0], rng);
+            }
+        }
+        off = (off + t.nbytes + 31u) & ~uint64_t(31);
+    }
+    if (!data.empty()) ofs.write(reinterpret_cast<const char*>(data.data()), (std::streamsize)data.size());
+    return (bool)ofs;
+}
+
+static bool test_cuda_graph_parity_and_lifecycle() {
+    bool ok = true;
+    const auto td = std::filesystem::temp_directory_path();
+    const std::string mp = (td / "nc_test_cuda_graph_mixed.gguf").string();
+    if (!write_mini_mixed_gguf_file(mp)) {
+        std::fprintf(stderr, "[FAIL] cuda_graph_parity: failed to write mixed mini GGUF\n");
+        return false;
+    }
+
+    auto make_opts = [&](int cg, int slots, int promo) {
+        NcEngineOpts o;
+        o.model_dir = mp;
+        o.gpu_ids = { 0 };
+        o.max_ctx = 128;
+        o.max_chunk = 8;
+        o.max_slots = slots;
+        o.cuda_graph = cg;
+        o.promote_thresh = promo;
+        o.expert_profile = "off";
+        o.quiet = true;
+        return o;
+    };
+
+    auto logits_bit_eq = [](const std::vector<float>& a, const std::vector<float>& b) {
+        return a.size() == b.size() && !a.empty() &&
+               std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+    };
+
+    // Part 1: 42 consecutive T==1 tokens across GDP/DSA/Dense/MoE crossing dsa_topk=16,
+    // with eviction + promotion in between, plus reset, rewind, and T=1->3->1 transitions.
+    bool p1_ok = true;
+    {
+        NcEngine ref, cg;
+        std::string er, ec;
+        // Missing experts on the CPU, so the number of GPU tasks per layer changes from step to step.
+        ScopedEnvVar e_cold("STRATA_NC_COLD_GPU", "0");
+        p1_ok &= ref.load(make_opts(0, 1, 1), er);
+        p1_ok &= cg.load(make_opts(1, 1, 1), ec);
+        if (!p1_ok) {
+            std::fprintf(stderr, "[FAIL] cuda_graph_parity load failed: ref='%s' cg='%s'\n", er.c_str(), ec.c_str());
+        } else {
+            for (int step = 0; step < 42 && p1_ok; ++step) {
+                if (step == 10 || step == 24) {
+                    const int ev_blk = (step == 10) ? 1 : 3;
+                    const int ev_exp = (step == 10) ? 0 : 1;
+                    p1_ok &= ref.debug_evict_moe_expert(ev_blk, ev_exp, er);
+                    p1_ok &= cg.debug_evict_moe_expert(ev_blk, ev_exp, ec);
+                }
+                const int tok = (step * 7 + 3) % 32;
+                std::vector<float> lr, lc;
+                int gr = -1, gc = -1;
+                p1_ok &= ref.forward_tokens(&tok, 1, true, &lr, &gr, er);
+                p1_ok &= cg.forward_tokens(&tok, 1, true, &lc, &gc, ec);
+                if (!p1_ok || gr != gc || !logits_bit_eq(lr, lc)) {
+                    std::fprintf(stderr, "[FAIL] cuda_graph_parity T=1 step %d mismatch (gr=%d gc=%d)\n", step, gr, gc);
+                    p1_ok = false;
+                }
+                if (p1_ok && step == 7) {
+                    p1_ok &= ref.save_prefix_checkpoint_slot(0);
+                    p1_ok &= cg.save_prefix_checkpoint_slot(0);
+                }
+            }
+#if !defined(STRATA_USE_HIP)
+            if (cg.stats().cuda_graph_captures == 0 || cg.stats().cuda_graph_replays == 0 || cg.stats().cuda_graph_failures != 0) {
+                std::fprintf(stderr, "[FAIL] cuda_graph_parity expected graph capture & replay (cap=%llu rep=%llu)\n",
+                             (unsigned long long)cg.stats().cuda_graph_captures,
+                             (unsigned long long)cg.stats().cuda_graph_replays);
+                p1_ok = false;
+            }
+#endif
+            // Rewind to pos 8 and step across dsa_topk again.
+            if (p1_ok) {
+                p1_ok &= ref.rewind_slot(0, 8, er);
+                p1_ok &= cg.rewind_slot(0, 8, ec);
+                for (int s = 0; s < 12 && p1_ok; ++s) {
+                    const int tok = (s * 5 + 1) % 32;
+                    std::vector<float> lr, lc;
+                    int gr = -1, gc = -1;
+                    p1_ok &= ref.forward_tokens(&tok, 1, true, &lr, &gr, er);
+                    p1_ok &= cg.forward_tokens(&tok, 1, true, &lc, &gc, ec);
+                    if (!p1_ok || gr != gc || !logits_bit_eq(lr, lc)) {
+                        std::fprintf(stderr, "[FAIL] cuda_graph_parity post-rewind step %d mismatch\n", s);
+                        p1_ok = false;
+                    }
+                }
+            }
+            // Reset slot and exercise T = 1 -> 3 -> 1.
+            if (p1_ok) {
+                ref.reset_slot(0);
+                cg.reset_slot(0);
+                const int seq1[1] = { 4 };
+                const int seq3[3] = { 9, 15, 22 };
+                const int seq2[1] = { 17 };
+                const int* seqs[3] = { seq1, seq3, seq2 };
+                const int lens[3]  = { 1, 3, 1 };
+                for (int k = 0; k < 3 && p1_ok; ++k) {
+                    std::vector<float> lr, lc;
+                    int gr = -1, gc = -1;
+                    p1_ok &= ref.forward_tokens(seqs[k], lens[k], true, &lr, &gr, er);
+                    p1_ok &= cg.forward_tokens(seqs[k], lens[k], true, &lc, &gc, ec);
+                    if (!p1_ok || gr != gc || !logits_bit_eq(lr, lc)) {
+                        std::fprintf(stderr, "[FAIL] cuda_graph_parity T=1->3->1 phase %d mismatch\n", k);
+                        p1_ok = false;
+                    }
+                }
+            }
+        }
+        ref.unload();
+        cg.unload();
+    }
+    std::printf("[%s] CUDA graph parity (42 tokens, DSA topk, evict/promote, rewind, reset, T=1->3->1)\n",
+                p1_ok ? "PASS" : "FAIL");
+    ok &= p1_ok;
+
+    // Part 1b: quantized dense weights (Q8 activation paths inside the captured segments), every chunk size from 1 to 6,
+    // and the compressed K/V formats of a normal run.
+    struct KvCase { const char* tag; NcKvType kv; NcIdxKvType idx; int resident; };
+    const KvCase kv_cases[] = { { "bf16", NcKvType::BF16, NcIdxKvType::BF16, 0 },
+                                { "kvarn65 + kv-idx q8", NcKvType::KVARN65, NcIdxKvType::Q8, 0 },
+                                { "kvarn65 + kv-idx q8 + kv-resident", NcKvType::KVARN65, NcIdxKvType::Q8, 32 } };
+    if (!write_mini_mixed_gguf_file(mp, 144, 256, 256, 4, 2, 0xC0DA1235u, true)) return false;
+    for (const KvCase& kc : kv_cases) {
+        bool q_ok = true;
+        NcEngine ref, cg;
+        std::string er, ec;
+        auto o0 = make_opts(0, 1, 0), o1 = make_opts(1, 1, 0);
+        o0.max_ctx = o1.max_ctx = 256;
+        o0.kv_type = o1.kv_type = kc.kv;
+        o0.idx_kv_type = o1.idx_kv_type = kc.idx;
+        o0.kv_resident = o1.kv_resident = kc.resident;
+        q_ok &= ref.load(o0, er) && cg.load(o1, ec);
+        if (!q_ok) std::fprintf(stderr, "[FAIL] cuda_graph_parity Q8 load: %s %s\n", er.c_str(), ec.c_str());
+        for (int step = 0; step < 72 && q_ok; ++step) {  // four rounds of T = 1..6
+            const int toks[6] = { (step * 7 + 3) % 32, (step * 5 + 1) % 32, (step * 3 + 2) % 32, step % 32, 5, (step + 9) % 32 };
+            const int n = (step % 3 == 0) ? 1 + (step / 3) % 6 : 1;
+            std::vector<float> lr, lc;
+            int gr = -1, gc = -1;
+            q_ok &= ref.forward_tokens(toks, n, true, &lr, &gr, er);
+            const uint64_t replays0 = cg.stats().cuda_graph_replays;
+            q_ok &= cg.forward_tokens(toks, n, true, &lc, &gc, ec);
+#if !defined(STRATA_USE_HIP)
+            if (step >= 54 && cg.stats().cuda_graph_replays == replays0) {
+                std::fprintf(stderr, "[FAIL] cuda_graph_parity Q8 step %d (T=%d): nothing replayed\n", step, n);
+                q_ok = false;
+            }
+#endif
+            if (!q_ok || gr != gc || !logits_bit_eq(lr, lc)) {
+                std::fprintf(stderr, "[FAIL] cuda_graph_parity Q8 step %d (T=%d) mismatch: %s %s\n", step, n, er.c_str(), ec.c_str());
+                q_ok = false;
+            }
+        }
+#if !defined(STRATA_USE_HIP)
+        q_ok &= cg.stats().cuda_graph_failures == 0;
+#endif
+        ref.unload();
+        cg.unload();
+        std::printf("[%s] CUDA graph parity, Q8 dense weights, T = 1..6, K/V %s\n", q_ok ? "PASS" : "FAIL", kc.tag);
+        ok &= q_ok;
+    }
+
+    // Part 2: Multi-slot (--parallel 2) single-slot calls with graphs on.
+    bool p2_ok = true;
+    {
+        NcEngine ref, cg;
+        std::string er, ec;
+        p2_ok &= ref.load(make_opts(0, 2, 0), er);
+        p2_ok &= cg.load(make_opts(1, 2, 0), ec);
+        if (!p2_ok) {
+            std::fprintf(stderr, "[FAIL] cuda_graph_parity multi-slot load failed: ref='%s' cg='%s'\n", er.c_str(), ec.c_str());
+        } else {
+            for (int step = 0; step < 20 && p2_ok; ++step) {
+                const int slot = step & 1;
+                const int tok = (step * 3 + slot * 11 + 1) % 32;
+                std::vector<float> lr, lc;
+                int gr = -1, gc = -1;
+                p2_ok &= ref.forward_tokens_slot(slot, &tok, 1, true, &lr, &gr, er);
+                const uint64_t replays0 = cg.stats().cuda_graph_replays;
+                p2_ok &= cg.forward_tokens_slot(slot, &tok, 1, true, &lc, &gc, ec);
+#if !defined(STRATA_USE_HIP)
+                if (step >= 18 && cg.stats().cuda_graph_replays == replays0) {
+                    std::fprintf(stderr, "[FAIL] cuda_graph_parity slot=%d: nothing replayed\n", slot);
+                    p2_ok = false;
+                }
+#endif
+                if (!p2_ok || gr != gc || !logits_bit_eq(lr, lc)) {
+                    std::fprintf(stderr, "[FAIL] cuda_graph_parity slot=%d step=%d mismatch\n", slot, step);
+                    p2_ok = false;
+                }
+            }
+#if !defined(STRATA_USE_HIP)
+            if (cg.stats().cuda_graph_captures == 0 || cg.stats().cuda_graph_replays == 0 || cg.stats().cuda_graph_failures != 0) {
+                std::fprintf(stderr, "[FAIL] cuda_graph_parity multi-slot expected graph replay (cap=%llu rep=%llu)\n",
+                             (unsigned long long)cg.stats().cuda_graph_captures,
+                             (unsigned long long)cg.stats().cuda_graph_replays);
+                p2_ok = false;
+            }
+#endif
+        }
+        ref.unload();
+        cg.unload();
+    }
+    std::printf("[%s] CUDA graph multi-slot (--parallel 2) parity and replay counter\n",
+                p2_ok ? "PASS" : "FAIL");
+    ok &= p2_ok;
+
+    std::error_code ec;
+    std::filesystem::remove(mp, ec);
+    return ok;
+}
+
+static bool test_cold_gpu_decode_staging() {
+    bool ok = true;
+    const auto td = std::filesystem::temp_directory_path();
+    const std::string mp = (td / "nc_test_cold_gpu_decode.gguf").string();
+    if (!write_mini_mixed_gguf_file(mp, 144, 256, 256, 4, 2, 0xC01D57A6u)) {
+        std::fprintf(stderr, "[FAIL] cold_gpu_decode: failed to write mixed mini GGUF\n");
+        return false;
+    }
+
+    auto make_opts = [&](int cg, int promo) {
+        NcEngineOpts o;
+        o.model_dir = mp;
+        o.gpu_ids = { 0 };
+        o.max_ctx = 64;
+        o.max_chunk = 8;
+        o.max_slots = 1;
+        o.cuda_graph = cg;
+        o.promote_thresh = promo;
+        o.expert_profile = "off";
+        o.quiet = true;
+        return o;
+    };
+
+    auto logits_bit_eq = [](const std::vector<float>& a, const std::vector<float>& b) {
+        return a.size() == b.size() && !a.empty() &&
+               std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+    };
+
+    // Part A: Missing experts staged on GPU (STRATA_NC_COLD_GPU=1) with graphs on vs all-resident reference
+    // across both T == 1 and T == 3 (2 <= T <= 8).
+    bool a_ok = true;
+    {
+        NcEngine res, cold_g;
+        std::string er, ec;
+        {
+            ScopedEnvVar e0("STRATA_NC_COLD_GPU", "0");
+            a_ok &= res.load(make_opts(0, 0), er);
+        }
+        {
+            ScopedEnvVar e1("STRATA_NC_COLD_GPU", "1");
+            a_ok &= cold_g.load(make_opts(1, 0), ec);
+        }
+        if (!a_ok) {
+            std::fprintf(stderr, "[FAIL] cold_gpu_decode load failed: res='%s' cold='%s'\n", er.c_str(), ec.c_str());
+        } else {
+            const int moe_blks[3] = { 1, 3, 4 };
+            for (int b : moe_blks) {
+                a_ok &= cold_g.debug_evict_moe_expert(b, 0, ec);
+                a_ok &= cold_g.debug_evict_moe_expert(b, 1, ec);
+            }
+            for (int step = 0; step < 8 && a_ok; ++step) {
+                const int tok = (step * 5 + 2) % 32;
+                std::vector<float> lr, lc;
+                int gr = -1, gc = -1;
+                a_ok &= res.forward_tokens(&tok, 1, true, &lr, &gr, er);
+                a_ok &= cold_g.forward_tokens(&tok, 1, true, &lc, &gc, ec);
+                if (!a_ok || gr != gc || !logits_bit_eq(lr, lc)) {
+                    std::fprintf(stderr, "[FAIL] cold_gpu_decode T=1 step %d mismatch vs resident\n", step);
+                    a_ok = false;
+                }
+            }
+            const uint64_t pcie_t1 = cold_g.stats().pcie_cold_experts;
+            if (pcie_t1 == 0 || pcie_t1 != cold_g.stats().cpu_expert_misses) {
+                std::fprintf(stderr, "[FAIL] cold_gpu_decode T=1: %llu misses, %llu staged\n",
+                             (unsigned long long)cold_g.stats().cpu_expert_misses, (unsigned long long)pcie_t1);
+                a_ok = false;
+            }
+            const int blk3a[3] = { 3, 11, 19 };
+            const int blk3b[3] = { 7, 14, 25 };
+            const int* seqs[2] = { blk3a, blk3b };
+            for (int k = 0; k < 2 && a_ok; ++k) {
+                std::vector<float> lr, lc;
+                int gr = -1, gc = -1;
+                a_ok &= res.forward_tokens(seqs[k], 3, true, &lr, &gr, er);
+                a_ok &= cold_g.forward_tokens(seqs[k], 3, true, &lc, &gc, ec);
+                if (!a_ok || gr != gc || !logits_bit_eq(lr, lc)) {
+                    std::fprintf(stderr, "[FAIL] cold_gpu_decode T=3 chunk %d mismatch vs resident\n", k);
+                    a_ok = false;
+                }
+            }
+            if (cold_g.stats().pcie_cold_experts == pcie_t1) {
+                std::fprintf(stderr, "[FAIL] cold_gpu_decode T=3 staged nothing\n");
+                a_ok = false;
+            }
+#if !defined(STRATA_USE_HIP)
+            if (cold_g.stats().cuda_graph_replays == 0 || cold_g.stats().cuda_graph_failures != 0) {
+                std::fprintf(stderr, "[FAIL] cold_gpu_decode: no graph replays or a failed capture\n");
+                a_ok = false;
+            }
+#endif
+        }
+        res.unload();
+        cold_g.unload();
+    }
+    std::printf("[%s] Cold GPU decode staging (T=1 & T=3 bit-identical vs resident, pcie_cold_experts>0)\n",
+                a_ok ? "PASS" : "FAIL");
+    ok &= a_ok;
+
+    // Part B: STRATA_NC_COLD_GPU=0 keeps missing experts on CPU (pcie_cold_experts == 0).
+    bool b_ok = true;
+    {
+        ScopedEnvVar e0("STRATA_NC_COLD_GPU", "0");
+        NcEngine cpu_e;
+        std::string err;
+        b_ok &= cpu_e.load(make_opts(0, 0), err);
+        if (b_ok) {
+            b_ok &= cpu_e.debug_evict_moe_expert(1, 0, err);
+            b_ok &= cpu_e.debug_evict_moe_expert(1, 1, err);
+            b_ok &= cpu_e.debug_evict_moe_expert(1, 2, err);
+            b_ok &= cpu_e.debug_evict_moe_expert(1, 3, err);
+            const int tok = 5;
+            std::vector<float> lg;
+            int g = -1;
+            b_ok &= cpu_e.forward_tokens(&tok, 1, true, &lg, &g, err);
+            if (cpu_e.stats().cpu_expert_misses == 0 || cpu_e.stats().pcie_cold_experts != 0) {
+                std::fprintf(stderr, "[FAIL] cold_gpu_decode=0 expected CPU misses (misses=%llu pcie=%llu)\n",
+                             (unsigned long long)cpu_e.stats().cpu_expert_misses,
+                             (unsigned long long)cpu_e.stats().pcie_cold_experts);
+                b_ok = false;
+            }
+        }
+        cpu_e.unload();
+    }
+    std::printf("[%s] STRATA_NC_COLD_GPU=0 forces CPU path (pcie_cold_experts==0)\n", b_ok ? "PASS" : "FAIL");
+    ok &= b_ok;
+
+    // Part C: a missing expert that is hot enough is uploaded once, into the slot of a resident expert that was not used
+    // for a while, and computed from there in the same step. Output must equal the all-resident engine.
+    bool c_ok = true;
+    {
+        const std::string mp8 = (td / "nc_test_cold_gpu_promo.gguf").string();
+        c_ok &= write_mini_mixed_gguf_file(mp8, 144, 256, 256, 8, 2, 0xC01D57A7u);
+        NcEngine res, promo;
+        std::string er, ep;
+        auto o_res = make_opts(0, 0), o_promo = make_opts(1, 1);
+        o_res.model_dir = o_promo.model_dir = mp8;
+        {
+            ScopedEnvVar e0("STRATA_NC_COLD_GPU", "0");
+            c_ok = c_ok && res.load(o_res, er);
+        }
+        int slots = 0;
+        {
+            ScopedEnvVar e1("STRATA_NC_COLD_GPU", "1");
+            for (int kib = 64; kib <= 4096 && c_ok && (slots < 4 || slots > 6); kib += 64) {
+                promo.unload();
+                o_promo.vram_experts_cap_gib = kib / (1024.0 * 1024.0);
+                c_ok = c_ok && promo.load(o_promo, ep);
+                const auto pl = promo.placement();
+                slots = pl.vram_slots_per_moe.empty() ? 0 : pl.vram_slots_per_moe[0];
+            }
+        }
+        c_ok &= slots >= 4 && slots <= 6;
+        for (int step = 0; step < 60 && c_ok; ++step) {
+            const int tok = ((step / 25) * 13 + step % 2) % 32;  // few experts for 25 steps, so the others age
+            std::vector<float> lr, lp;
+            int gr = -1, gp = -1;
+            c_ok &= res.forward_tokens(&tok, 1, true, &lr, &gr, er);
+            c_ok &= promo.forward_tokens(&tok, 1, true, &lp, &gp, ep);
+            if (!c_ok || gr != gp || !logits_bit_eq(lr, lp)) {
+                std::fprintf(stderr, "[FAIL] cold_gpu_decode inline promo step %d mismatch\n", step);
+                c_ok = false;
+            }
+        }
+        std::printf("  inline promotion: %d of 8 slots, %llu misses, %llu staged, %llu promoted, %llu inline\n", slots,
+                    (unsigned long long)promo.stats().cpu_expert_misses, (unsigned long long)promo.stats().pcie_cold_experts,
+                    (unsigned long long)promo.stats().lru_promotions, (unsigned long long)promo.stats().inline_promotions);
+        c_ok &= promo.stats().inline_promotions > 0 && promo.stats().cuda_graph_failures == 0;
+        const uint64_t inline_t1 = promo.stats().inline_promotions;
+        res.reset_slot(0);
+        promo.reset_slot(0);
+        for (int step = 0; step < 20 && c_ok; ++step) {  // the same with three tokens per step
+            const int base = (step / 7) * 11 + 5;
+            const int toks[3] = { base % 32, (base + 1) % 32, (base + step % 2) % 32 };
+            std::vector<float> lr, lp;
+            int gr = -1, gp = -1;
+            c_ok &= res.forward_tokens(toks, 3, true, &lr, &gr, er);
+            c_ok &= promo.forward_tokens(toks, 3, true, &lp, &gp, ep);
+            if (!c_ok || gr != gp || !logits_bit_eq(lr, lp)) {
+                std::fprintf(stderr, "[FAIL] cold_gpu_decode inline promo T=3 step %d mismatch\n", step);
+                c_ok = false;
+            }
+        }
+        std::printf("  inline promotion, T=3: %llu more inline\n", (unsigned long long)(promo.stats().inline_promotions - inline_t1));
+        c_ok &= promo.stats().inline_promotions > inline_t1;
+        res.unload();
+        promo.unload();
+
+        // The usage profile a running engine saves decides which experts the next start puts on the card.
+        const std::string prof = mp8 + ".eprof";
+        std::error_code ecp;
+        std::filesystem::remove(prof, ecp);
+        o_promo.expert_profile = "auto";
+        o_promo.promote_thresh = 0;
+        NcEngine first, second;
+        c_ok = c_ok && first.load(o_promo, ep);
+        std::vector<int> toks(24);
+        for (int i = 0; i < 24; ++i) toks[(size_t)i] = i % 2;
+        int g8 = -1;
+        for (int i = 0; i < 24 && c_ok; ++i) c_ok &= first.forward_tokens(&toks[(size_t)i], 1, false, nullptr, &g8, ep);
+        first.save_expert_profile();
+        c_ok = c_ok && second.load(o_promo, ep);  // while the first still runs, as after a killed process
+        for (int i = 0; i < 24 && c_ok; ++i) c_ok &= second.forward_tokens(&toks[(size_t)i], 1, false, nullptr, &g8, ep);
+        std::printf("  expert profile: %llu misses before, %llu after\n",
+                    (unsigned long long)first.stats().cpu_expert_misses, (unsigned long long)second.stats().cpu_expert_misses);
+        c_ok &= second.placement().eprof_loaded && second.stats().cpu_expert_misses < first.stats().cpu_expert_misses;
+        first.unload();
+        second.unload();
+        std::filesystem::remove(prof, ecp);
+        std::error_code ec8;
+        std::filesystem::remove(mp8, ec8);
+    }
+    std::printf("[%s] Cold GPU single-copy inline promotion parity & counters\n", c_ok ? "PASS" : "FAIL");
+    ok &= c_ok;
+
+    std::error_code ec;
+    std::filesystem::remove(mp, ec);
+    return ok;
+}
+
+static bool test_tq_batched_t1_parity_and_bench() {
+    using namespace strata::nemochonk;
+    const int L = 768;
+    const int I = 4096;
+    const int MAX_TASKS = 17;
+    const size_t w1b = (size_t)I * (size_t)(L >> 7) * 34u;
+    const size_t w2b = (size_t)L * (size_t)(I >> 7) * 34u;
+    const size_t exp_b = w1b + w2b;
+    const size_t l_cs = nc_act_img_col_bytes(L);
+    const size_t i_cs = nc_act_img_col_bytes(I);
+
+    bool ok = true;
+    auto chk = [&](cudaError_t e, const char* msg) -> bool {
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "[FAIL] test_tq_batched_t1 %s: %s\n", msg, cudaGetErrorString(e));
+            ok = false;
+            return false;
+        }
+        return true;
+    };
+
+    std::mt19937 rng(0x51A7A101u);
+    std::uniform_real_distribution<float> xdist(-1.5f, 1.5f);
+    std::uniform_real_distribution<float> wdist(0.05f, 0.95f);
+
+    NcQuantType qt = NcQuantType::TQ2_T;
+    size_t w1u = w1b;  // bytes of W1 for the type under test
+    std::vector<uint8_t> h_exps((size_t)MAX_TASKS * exp_b);
+    for (int e = 0; e < MAX_TASKS; ++e) {
+        fill_valid_tq(h_exps.data() + (size_t)e * exp_b,       NcQuantType::TQ2_T, I, L, rng);
+        fill_valid_tq(h_exps.data() + (size_t)e * exp_b + w1b, NcQuantType::TQ2_T, L, I, rng);
+    }
+    std::vector<uint16_t> h_lat((size_t)L);
+    for (int i = 0; i < L; ++i) h_lat[(size_t)i] = nc_dq::f32_to_bf16_rn(xdist(rng));
+    std::vector<float> h_s1((size_t)L), h_s2((size_t)I);
+    for (auto& v : h_s1) v = (rng() & 1u) ? 1.0f : -1.0f;
+    for (auto& v : h_s2) v = (rng() & 1u) ? 1.0f : -1.0f;
+
+    uint8_t *d_exps = nullptr, *d_lat_q8 = nullptr, *d_inter_ref = nullptr, *d_inter_new = nullptr;
+    __nv_bfloat16* d_lat = nullptr;
+    const uint8_t **d_p1 = nullptr, **d_p2 = nullptr;
+    int32_t* d_tok = nullptr;
+    float *d_wt = nullptr, *d_acc_ref = nullptr, *d_acc_new = nullptr, *d_s1 = nullptr, *d_s2 = nullptr;
+
+    chk(cudaMalloc(&d_exps, h_exps.size()), "malloc exps");
+    chk(cudaMalloc(&d_lat, (size_t)L * sizeof(uint16_t)), "malloc lat");
+    chk(cudaMalloc(&d_lat_q8, l_cs), "malloc lat_q8");
+    chk(cudaMalloc(&d_inter_ref, (size_t)MAX_TASKS * i_cs), "malloc inter_ref");
+    chk(cudaMalloc(&d_inter_new, (size_t)MAX_TASKS * i_cs), "malloc inter_new");
+    chk(cudaMalloc(&d_p1, (size_t)MAX_TASKS * sizeof(void*)), "malloc p1");
+    chk(cudaMalloc(&d_p2, (size_t)MAX_TASKS * sizeof(void*)), "malloc p2");
+    chk(cudaMalloc(&d_tok, (size_t)MAX_TASKS * sizeof(int32_t)), "malloc tok");
+    chk(cudaMalloc(&d_wt, (size_t)MAX_TASKS * sizeof(float)), "malloc wt");
+    chk(cudaMalloc(&d_acc_ref, (size_t)L * sizeof(float)), "malloc acc_ref");
+    chk(cudaMalloc(&d_acc_new, (size_t)L * sizeof(float)), "malloc acc_new");
+    chk(cudaMalloc(&d_s1, (size_t)L * sizeof(float)), "malloc s1");
+    chk(cudaMalloc(&d_s2, (size_t)I * sizeof(float)), "malloc s2");
+
+    if (ok) {
+        chk(cudaMemcpy(d_exps, h_exps.data(), h_exps.size(), cudaMemcpyHostToDevice), "h2d exps");
+        chk(cudaMemcpy(d_lat, h_lat.data(), h_lat.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "h2d lat");
+        chk(cudaMemcpy(d_s1, h_s1.data(), h_s1.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d s1");
+        chk(cudaMemcpy(d_s2, h_s2.data(), h_s2.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d s2");
+    }
+
+    auto run_case = [&](int n_tasks, const std::vector<int>& exp_ids, const std::vector<float>& wts,
+                        bool had_w1, bool had_w2, const char* tag, int null_task = -1) {
+        if (!ok) return;
+        std::vector<const uint8_t*> p1((size_t)n_tasks), p2((size_t)n_tasks);
+        std::vector<int32_t> tok((size_t)n_tasks, 0);
+        for (int t = 0; t < n_tasks; ++t) {
+            const uint8_t* base = d_exps + (size_t)exp_ids[(size_t)t] * exp_b;
+            p1[(size_t)t] = base;
+            p2[(size_t)t] = base + w1u;
+        }
+        chk(cudaMemcpy(d_p1, p1.data(), (size_t)n_tasks * sizeof(void*), cudaMemcpyHostToDevice), "h2d p1");
+        chk(cudaMemcpy(d_p2, p2.data(), (size_t)n_tasks * sizeof(void*), cudaMemcpyHostToDevice), "h2d p2");
+        chk(cudaMemcpy(d_tok, tok.data(), (size_t)n_tasks * sizeof(int32_t), cudaMemcpyHostToDevice), "h2d tok");
+        chk(cudaMemcpy(d_wt, wts.data(), (size_t)n_tasks * sizeof(float), cudaMemcpyHostToDevice), "h2d wt");
+        if (null_task >= 0) chk(cudaMemset(d_wt + null_task, 0, sizeof(float)), "zero wt");
+        chk(cudaMemset(d_inter_ref, 0xA5, (size_t)n_tasks * i_cs), "memset inter_ref");
+        chk(cudaMemset(d_inter_new, 0x5A, (size_t)n_tasks * i_cs), "memset inter_new");
+        chk(cudaMemset(d_acc_ref, 0, (size_t)L * sizeof(float)), "zero acc_ref");
+        chk(cudaMemset(d_acc_new, 0, (size_t)L * sizeof(float)), "zero acc_new");
+        if (!ok) return;
+
+        nc_tq_experts_gpu_batched_ref_qt(qt, d_lat, 1, d_p1, d_p2, d_tok, d_wt,
+                                      d_lat_q8, d_inter_ref, d_acc_ref,
+                                      n_tasks, L, I, 16.0f, had_w1, had_w1 ? d_s1 : nullptr,
+                                      had_w2, had_w2 ? d_s2 : nullptr, nullptr);
+        chk(cudaGetLastError(), "ref launch");
+        if (null_task >= 0) {  // the reference has no check for a missing expert: it ran with weight 0 instead
+            const uint8_t* none = nullptr;
+            const float w = wts[(size_t)null_task];
+            chk(cudaMemcpy(d_p1 + null_task, &none, sizeof(none), cudaMemcpyHostToDevice), "h2d null p1");
+            chk(cudaMemcpy(d_p2 + null_task, &none, sizeof(none), cudaMemcpyHostToDevice), "h2d null p2");
+            chk(cudaMemcpy(d_wt + null_task, &w, sizeof(w), cudaMemcpyHostToDevice), "h2d null wt");
+        }
+        const uint64_t launches0 = nc_tq_batched_t1_launches();
+
+        nc_tq_experts_gpu_batched(d_lat, 1, d_p1, d_p2, d_tok, d_wt,
+                                  d_lat_q8, d_inter_new, d_acc_new,
+                                  n_tasks, L, I, 16.0f, had_w1, had_w1 ? d_s1 : nullptr,
+                                  had_w2, had_w2 ? d_s2 : nullptr, nullptr,
+                                  qt, qt);
+        chk(cudaGetLastError(), "new launch");
+#if !defined(STRATA_USE_HIP)
+        if (nc_tq_batched_t1_launches() != launches0 + 1) {
+            std::fprintf(stderr, "[FAIL] test_tq_batched_t1: the single-token kernels did not run (%s)\n", tag);
+            ok = false;
+        }
+#endif
+        chk(cudaDeviceSynchronize(), "sync");
+        if (!ok) return;
+
+        // W1 output (inter_act_scratch) has no atomicAdd and must be 100% bit-identical for all task counts.
+        std::vector<uint8_t> h_iref((size_t)n_tasks * i_cs), h_inew((size_t)n_tasks * i_cs);
+        chk(cudaMemcpy(h_iref.data(), d_inter_ref, h_iref.size(), cudaMemcpyDeviceToHost), "d2h inter_ref");
+        chk(cudaMemcpy(h_inew.data(), d_inter_new, h_inew.size(), cudaMemcpyDeviceToHost), "d2h inter_new");
+        if (null_task >= 0) {  // a missing expert leaves its slot untouched
+            std::memset(h_iref.data() + (size_t)null_task * i_cs, 0, i_cs);
+            std::memset(h_inew.data() + (size_t)null_task * i_cs, 0, i_cs);
+        }
+        if (ok && std::memcmp(h_iref.data(), h_inew.data(), h_iref.size()) != 0) {
+            std::fprintf(stderr, "[FAIL] test_tq_batched_t1 W1 bit mismatch (%s, n_tasks=%d)\n", tag, n_tasks);
+            ok = false;
+        }
+
+        std::vector<float> h_aref((size_t)L), h_anew((size_t)L);
+        chk(cudaMemcpy(h_aref.data(), d_acc_ref, (size_t)L * sizeof(float), cudaMemcpyDeviceToHost), "d2h acc_ref");
+        chk(cudaMemcpy(h_anew.data(), d_acc_new, (size_t)L * sizeof(float), cudaMemcpyDeviceToHost), "d2h acc_new");
+        int nz_wt = 0;
+        for (float w : wts) if (w != 0.0f) nz_wt++;
+        if (ok && nz_wt <= 1) {
+            // Single non-zero task or all weight-0: no atomicAdd ordering ambiguity -> strict bit equality.
+            if (std::memcmp(h_aref.data(), h_anew.data(), (size_t)L * sizeof(float)) != 0) {
+                std::fprintf(stderr, "[FAIL] test_tq_batched_t1 W2 bit mismatch (%s, n_tasks=%d)\n", tag, n_tasks);
+                ok = false;
+            }
+        } else if (ok) {
+            // Multi-task atomicAdd into tok 0: the order of the additions varies; each expert is checked bit for bit on its own below.
+            float max_d = 0.0f;
+            float max_abs = 0.0f;
+            for (int i = 0; i < L; ++i) {
+                max_d = std::max(max_d, std::fabs(h_aref[(size_t)i] - h_anew[(size_t)i]));
+                max_abs = std::max(max_abs, std::fabs(h_aref[(size_t)i]));
+            }
+            if (!(max_d <= 1e-4f * std::max(1.0f, max_abs))) {
+                std::fprintf(stderr, "[FAIL] test_tq_batched_t1 W2 diff too large (%s, n_tasks=%d, max_d=%.6g)\n", tag, n_tasks, max_d);
+                ok = false;
+            }
+        }
+    };
+
+    // 1, 3, 10, 17 distinct experts; duplicate experts; weight 0; Hadamard off & on
+    for (int nt : {1, 3, 10, 17}) {
+        std::vector<int> eids((size_t)nt);
+        std::vector<float> wts((size_t)nt);
+        for (int t = 0; t < nt; ++t) { eids[(size_t)t] = t; wts[(size_t)t] = wdist(rng); }
+        run_case(nt, eids, wts, false, false, "distinct_nohad");
+        if (nt == 1 || nt == 10) run_case(nt, eids, wts, true, true, "distinct_had");
+    }
+    // Duplicate experts (all 10 tasks use expert 0)
+    run_case(10, std::vector<int>(10, 0), std::vector<float>(10, 0.25f), false, false, "dup_expert");
+    // Weight 0 (all zero, and mixed zero + single non-zero)
+    run_case(10, {0,1,2,3,4,5,6,7,8,9}, std::vector<float>(10, 0.0f), false, false, "all_wt0");
+    run_case(10, {0,1,2,3,4,5,6,7,8,9}, {0.0f,0.0f,0.0f,0.75f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f}, false, false, "one_nz_wt0");
+
+#if !defined(STRATA_USE_HIP)
+    // Every expert alone (bit-exact W2), a missing expert, the texture path, and the 6- and 7-bit types.
+    auto all_alone = [&](const char* tag) {
+        for (int e = 0; e < MAX_TASKS; ++e) run_case(1, {e}, {0.7f}, false, false, tag);
+    };
+    all_alone("alone");
+    run_case(3, {0, 1, 2}, {0.3f, 0.4f, 0.5f}, false, false, "missing_expert", 1);
+    {
+        struct TexReset { ~TexReset() { nc_tq_set_tex_override(-1); } } tex_reset;
+        nc_tq_set_tex_override(1);
+        all_alone("tex_alone");
+        run_case(10, {0,1,2,3,4,5,6,7,8,9}, std::vector<float>(10, 0.3f), true, true, "tex_had");
+        nc_tq_set_tex_override(0);
+        for (NcQuantType q : {NcQuantType::TQK6, NcQuantType::TQK7}) {
+            qt = q;
+            w1u = (size_t)I * nc_qtype_row_bytes(q, L);
+            for (int e = 0; e < MAX_TASKS; ++e) {
+                fill_valid_tq(h_exps.data() + (size_t)e * exp_b,       q, I, L, rng);
+                fill_valid_tq(h_exps.data() + (size_t)e * exp_b + w1u, q, L, I, rng);
+            }
+            chk(cudaMemcpy(d_exps, h_exps.data(), h_exps.size(), cudaMemcpyHostToDevice), "h2d exps");
+            all_alone(q == NcQuantType::TQK6 ? "TQK6" : "TQK7");
+        }
+        qt = NcQuantType::TQ2_T;
+        w1u = w1b;
+        for (int e = 0; e < MAX_TASKS; ++e) {
+            fill_valid_tq(h_exps.data() + (size_t)e * exp_b,       qt, I, L, rng);
+            fill_valid_tq(h_exps.data() + (size_t)e * exp_b + w1b, qt, L, I, rng);
+        }
+        chk(cudaMemcpy(d_exps, h_exps.data(), h_exps.size(), cudaMemcpyHostToDevice), "h2d exps");
+    }
+#endif
+
+    // Median-of-200 timing line (10 different experts, L=768, I=4096) -- informational only
+    if (ok) {
+        std::vector<const uint8_t*> p1(10), p2(10);
+        std::vector<int32_t> tok(10, 0);
+        std::vector<float> wts(10, 0.3f);
+        for (int t = 0; t < 10; ++t) {
+            p1[(size_t)t] = d_exps + (size_t)t * exp_b;
+            p2[(size_t)t] = d_exps + (size_t)t * exp_b + w1b;
+        }
+        cudaMemcpy(d_p1, p1.data(), 10 * sizeof(void*), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_p2, p2.data(), 10 * sizeof(void*), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_tok, tok.data(), 10 * sizeof(int32_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_wt, wts.data(), 10 * sizeof(float), cudaMemcpyHostToDevice);
+
+        cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+        cudaEventCreate(&ev0);
+        cudaEventCreate(&ev1);
+        constexpr int N_IT = 200;
+        std::vector<float> t_old(N_IT), t_new(N_IT);
+
+        for (int i = 0; i < 10; ++i) {
+            nc_tq_experts_gpu_batched_ref(nullptr, 1, d_p1, d_p2, d_tok, d_wt,
+                                          d_lat_q8, d_inter_ref, d_acc_ref,
+                                          10, L, I, 16.0f, false, nullptr, false, nullptr, nullptr);
+        }
+        for (int i = 0; i < N_IT; ++i) {
+            cudaEventRecord(ev0);
+            nc_tq_experts_gpu_batched_ref(nullptr, 1, d_p1, d_p2, d_tok, d_wt,
+                                          d_lat_q8, d_inter_ref, d_acc_ref,
+                                          10, L, I, 16.0f, false, nullptr, false, nullptr, nullptr);
+            cudaEventRecord(ev1);
+            cudaEventSynchronize(ev1);
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, ev0, ev1);
+            t_old[(size_t)i] = ms * 1000.0f;
+        }
+        for (int i = 0; i < 10; ++i) {
+            nc_tq_experts_gpu_batched(nullptr, 1, d_p1, d_p2, d_tok, d_wt,
+                                      d_lat_q8, d_inter_new, d_acc_new,
+                                      10, L, I, 16.0f, false, nullptr, false, nullptr, nullptr,
+                                      NcQuantType::TQ2_T, NcQuantType::TQ2_T);
+        }
+        for (int i = 0; i < N_IT; ++i) {
+            cudaEventRecord(ev0);
+            nc_tq_experts_gpu_batched(nullptr, 1, d_p1, d_p2, d_tok, d_wt,
+                                      d_lat_q8, d_inter_new, d_acc_new,
+                                      10, L, I, 16.0f, false, nullptr, false, nullptr, nullptr,
+                                      NcQuantType::TQ2_T, NcQuantType::TQ2_T);
+            cudaEventRecord(ev1);
+            cudaEventSynchronize(ev1);
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, ev0, ev1);
+            t_new[(size_t)i] = ms * 1000.0f;
+        }
+        std::sort(t_old.begin(), t_old.end());
+        std::sort(t_new.begin(), t_new.end());
+        std::printf("[BENCH] tq_batched_t1 (10x 768x4096 TQ2_T, median of 200): old=%.1f us  new=%.1f us\n",
+                    t_old[N_IT / 2], t_new[N_IT / 2]);
+        cudaEventDestroy(ev0);
+        cudaEventDestroy(ev1);
+    }
+
+    cudaFree(d_exps); cudaFree(d_lat); cudaFree(d_lat_q8);
+    cudaFree(d_inter_ref); cudaFree(d_inter_new);
+    cudaFree(d_p1); cudaFree(d_p2); cudaFree(d_tok); cudaFree(d_wt);
+    cudaFree(d_acc_ref); cudaFree(d_acc_new); cudaFree(d_s1); cudaFree(d_s2);
+    std::printf("[%s] test_tq_batched_t1_parity_and_bench\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+static bool test_gdp_multi_gemv_t1_parity_and_bench() {
+    using namespace strata::nemochonk;
+    const int K = 3072;
+    const int ns_all[3][6] = {{3072, 9216, 4608, 1536, 24, 72}, {3072, 9216, 4608, 1536, 24, 72}, {3071, 9213, 7, 1533, 1, 71}};  // last: partly filled blocks
+    const NcQuantType mixes[3][6] = {
+        {NcQuantType::Q4_K, NcQuantType::Q4_K, NcQuantType::Q4_K, NcQuantType::Q4_K, NcQuantType::Q8_0, NcQuantType::Q8_0},
+        {NcQuantType::Q4_K, NcQuantType::Q4_K, NcQuantType::Q4_K, NcQuantType::Q6_K, NcQuantType::Q8_0, NcQuantType::Q8_0},
+        {NcQuantType::Q4_K, NcQuantType::Q6_K, NcQuantType::Q4_K, NcQuantType::Q8_0, NcQuantType::Q4_K, NcQuantType::Q6_K},
+    };
+    const char* mix_names[3] = {"qkv+gate=Q4_K,ab=Q8_0", "qkv=Q4_K,gate=Q6_K,ab=Q8_0", "odd sizes"};
+
+    bool ok = true;
+    auto chk = [&](cudaError_t e, const char* msg) -> bool {
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "[FAIL] test_gdp_multi_gemv_t1 %s: %s\n", msg, cudaGetErrorString(e));
+            ok = false;
+            return false;
+        }
+        return true;
+    };
+
+    std::mt19937 rng(0x51A7A202u);
+    std::uniform_real_distribution<float> xdist(-2.0f, 2.0f);
+    std::vector<uint16_t> h_x((size_t)K);
+    for (int i = 0; i < K; ++i) h_x[(size_t)i] = nc_dq::f32_to_bf16_rn(xdist(rng));
+
+    __nv_bfloat16* d_x = nullptr;
+    uint8_t* d_x_q8 = nullptr;
+    chk(cudaMalloc(&d_x, (size_t)K * sizeof(uint16_t)), "malloc x");
+    chk(cudaMalloc(&d_x_q8, nc_act_img_col_bytes(K)), "malloc x_q8");
+    if (ok) {
+        chk(cudaMemcpy(d_x, h_x.data(), (size_t)K * sizeof(uint16_t), cudaMemcpyHostToDevice), "h2d x");
+        nc_quant_bf16_to_act_img(d_x, d_x_q8, 1, K, nullptr);
+        chk(cudaDeviceSynchronize(), "quant x");
+    }
+
+    auto lin1 = [&](NcQuantType qt, const uint8_t* w, __nv_bfloat16* out, int n) {
+        NcLinearWeight lw;
+        lw.qtype = qt; lw.raw = const_cast<uint8_t*>(w); lw.N = n; lw.K = K;
+        nc_kquant_linear(nullptr, d_x, d_x_q8, lw, out, 1, nullptr, nullptr, nullptr, 0);
+    };
+
+    for (int m = 0; m < 3 && ok; ++m) {
+        const int* ns = ns_all[m];
+        uint8_t* d_w[6] = {};
+        __nv_bfloat16* d_ref[6] = {};
+        __nv_bfloat16* d_new[6] = {};
+        const uint8_t* ws_p[6] = {};
+        for (int i = 0; i < 6 && ok; ++i) {
+            const size_t wb = (size_t)ns[i] * nc_qtype_row_bytes(mixes[m][i], K);
+            std::vector<uint8_t> hw(wb);
+            fill_valid_kquant(mixes[m][i], hw.data(), ns[i], K, rng);
+            chk(cudaMalloc(&d_w[i], wb), "malloc w");
+            chk(cudaMalloc(&d_ref[i], (size_t)ns[i] * sizeof(uint16_t)), "malloc ref");
+            chk(cudaMalloc(&d_new[i], (size_t)ns[i] * sizeof(uint16_t)), "malloc new");
+            if (ok) {
+                chk(cudaMemcpy(d_w[i], hw.data(), wb, cudaMemcpyHostToDevice), "h2d w");
+                chk(cudaMemset(d_ref[i], 0xA5, (size_t)ns[i] * sizeof(uint16_t)), "memset ref");
+                chk(cudaMemset(d_new[i], 0x5A, (size_t)ns[i] * sizeof(uint16_t)), "memset new");
+                ws_p[i] = d_w[i];
+            }
+        }
+
+        if (ok) {
+            for (int i = 0; i < 6; ++i) {
+                lin1(mixes[m][i], d_w[i], d_ref[i], ns[i]);
+            }
+            chk(cudaGetLastError(), "old 6 launches");
+
+            if (nc_kquant_multi_t1_qtype_ok(mixes[m][0])) {
+                nc_kquant_linear_multi_t1(6, mixes[m], ws_p, d_new, ns, d_x_q8, K, nullptr);
+            } else {
+#if !defined(STRATA_USE_HIP)
+                std::fprintf(stderr, "[FAIL] test_gdp_multi_gemv_t1: the merged kernel refuses Q4_K\n");
+                ok = false;
+#endif
+                for (int i = 0; i < 6; ++i) {
+                    lin1(mixes[m][i], d_w[i], d_new[i], ns[i]);
+                }
+            }
+            chk(cudaGetLastError(), "new multi launch");
+            chk(cudaDeviceSynchronize(), "sync");
+
+            for (int i = 0; i < 6 && ok; ++i) {
+                std::vector<uint16_t> href((size_t)ns[i]), hnew((size_t)ns[i]);
+                chk(cudaMemcpy(href.data(), d_ref[i], (size_t)ns[i] * sizeof(uint16_t), cudaMemcpyDeviceToHost), "d2h ref");
+                chk(cudaMemcpy(hnew.data(), d_new[i], (size_t)ns[i] * sizeof(uint16_t), cudaMemcpyDeviceToHost), "d2h new");
+                if (ok && std::memcmp(href.data(), hnew.data(), (size_t)ns[i] * sizeof(uint16_t)) != 0) {
+                    std::fprintf(stderr, "[FAIL] test_gdp_multi_gemv_t1 bit mismatch (%s, proj=%d N=%d)\n",
+                                 mix_names[m], i, ns[i]);
+                    ok = false;
+                }
+            }
+
+            // Median-of-200 timing line (old 6 launches vs new 1 launch) -- informational only
+            if (ok && m < 2 && nc_kquant_multi_t1_qtype_ok(mixes[m][0])) {
+                cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+                cudaEventCreate(&ev0);
+                cudaEventCreate(&ev1);
+                constexpr int N_IT = 200;
+                std::vector<float> t_old(N_IT), t_new(N_IT);
+                for (int it = 0; it < 10; ++it) {
+                    for (int i = 0; i < 6; ++i)
+                        lin1(mixes[m][i], d_w[i], d_ref[i], ns[i]);
+                }
+                for (int it = 0; it < N_IT; ++it) {
+                    cudaEventRecord(ev0);
+                    for (int i = 0; i < 6; ++i)
+                        lin1(mixes[m][i], d_w[i], d_ref[i], ns[i]);
+                    cudaEventRecord(ev1);
+                    cudaEventSynchronize(ev1);
+                    float ms = 0.0f;
+                    cudaEventElapsedTime(&ms, ev0, ev1);
+                    t_old[(size_t)it] = ms * 1000.0f;
+                }
+                for (int it = 0; it < 10; ++it) {
+                    nc_kquant_linear_multi_t1(6, mixes[m], ws_p, d_new, ns, d_x_q8, K, nullptr);
+                }
+                for (int it = 0; it < N_IT; ++it) {
+                    cudaEventRecord(ev0);
+                    nc_kquant_linear_multi_t1(6, mixes[m], ws_p, d_new, ns, d_x_q8, K, nullptr);
+                    cudaEventRecord(ev1);
+                    cudaEventSynchronize(ev1);
+                    float ms = 0.0f;
+                    cudaEventElapsedTime(&ms, ev0, ev1);
+                    t_new[(size_t)it] = ms * 1000.0f;
+                }
+                std::sort(t_old.begin(), t_old.end());
+                std::sort(t_new.begin(), t_new.end());
+                std::printf("[BENCH] gdp_multi_t1 (%s, median of 200): old=%.1f us  new=%.1f us\n",
+                            mix_names[m], t_old[N_IT / 2], t_new[N_IT / 2]);
+                cudaEventDestroy(ev0);
+                cudaEventDestroy(ev1);
+            }
+        }
+
+        for (int i = 0; i < 6; ++i) {
+            cudaFree(d_w[i]);
+            cudaFree(d_ref[i]);
+            cudaFree(d_new[i]);
+        }
+    }
+
+    cudaFree(d_x);
+    cudaFree(d_x_q8);
+    std::printf("[%s] test_gdp_multi_gemv_t1_parity_and_bench\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+
+static bool test_one_block_kernels_part3_parity_and_bench() {
+    auto run_median_us = [](auto&& fn) -> double {
+        cudaEvent_t ev0, ev1;
+        cudaEventCreate(&ev0);
+        cudaEventCreate(&ev1);
+        for (int i = 0; i < 10; ++i) fn();
+        cudaDeviceSynchronize();
+        std::vector<float> times(200);
+        for (int i = 0; i < 200; ++i) {
+            cudaEventRecord(ev0, nullptr);
+            fn();
+            cudaEventRecord(ev1, nullptr);
+            cudaEventSynchronize(ev1);
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, ev0, ev1);
+            times[(size_t)i] = ms * 1000.0f;
+        }
+        cudaEventDestroy(ev0);
+        cudaEventDestroy(ev1);
+        std::sort(times.begin(), times.end());
+        return (double)times[100];
+    };
+
+    std::mt19937 rng(30303);
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+
+    // 1. nc_wide_write_read_rmsnorm vs nc_wide_write + nc_wide_read_rmsnorm (bit-identical)
+    const int wide_Hs[2] = {3072, 5632};
+    for (int hi = 0; hi < 2; ++hi) {
+        const int H = wide_Hs[hi];
+        const int R = 3;
+        const size_t q8_col = nc_act_img_col_bytes(H);
+        for (int T : {1, 3}) {
+            for (int mode = 0; mode < 2; ++mode) {
+                const bool use_extra = (mode == 1);
+                const bool prebaked = (mode == 1);
+                const float eps = 1e-6f;
+                const float max_forget = 0.25f;
+
+                std::vector<float> h_st((size_t)T * R * H);
+                for (float& v : h_st) v = nd(rng);
+                std::vector<uint16_t> h_upd((size_t)T * H), h_ext((size_t)T * H), h_nw((size_t)H);
+                for (auto& v : h_upd) v = f32_to_bf16(nd(rng));
+                for (auto& v : h_ext) v = f32_to_bf16(nd(rng));
+                for (auto& v : h_nw)  v = f32_to_bf16(1.0f + 0.1f * nd(rng));
+                float h_wp[3] = {0.3f, -0.2f, 0.5f};
+                float h_rp[3] = {0.9f, 0.85f, 0.95f};
+                float h_rd[3] = {0.4f, 0.6f, 0.2f};
+
+                float *d_st_ref = nullptr, *d_st_new = nullptr, *d_wp = nullptr, *d_rp = nullptr, *d_rd = nullptr;
+                __nv_bfloat16 *d_upd = nullptr, *d_ext = nullptr, *d_nw = nullptr, *d_out_ref = nullptr, *d_out_new = nullptr;
+                uint8_t *d_q8_ref = nullptr, *d_q8_new = nullptr;
+                cudaMalloc(&d_st_ref, h_st.size() * 4);
+                cudaMalloc(&d_st_new, h_st.size() * 4);
+                cudaMalloc(&d_wp, 12); cudaMalloc(&d_rp, 12); cudaMalloc(&d_rd, 12);
+                cudaMalloc(&d_upd, h_upd.size() * 2);
+                cudaMalloc(&d_ext, h_ext.size() * 2);
+                cudaMalloc(&d_nw, h_nw.size() * 2);
+                cudaMalloc(&d_out_ref, (size_t)T * H * 2);
+                cudaMalloc(&d_out_new, (size_t)T * H * 2);
+                cudaMalloc(&d_q8_ref, (size_t)T * q8_col);
+                cudaMalloc(&d_q8_new, (size_t)T * q8_col);
+
+                cudaMemcpy(d_st_ref, h_st.data(), h_st.size() * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_st_new, h_st.data(), h_st.size() * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_wp, h_wp, 12, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_rp, h_rp, 12, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_rd, h_rd, 12, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_upd, h_upd.data(), h_upd.size() * 2, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_ext, h_ext.data(), h_ext.size() * 2, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_nw, h_nw.data(), h_nw.size() * 2, cudaMemcpyHostToDevice);
+                cudaMemset(d_q8_ref, 0xA5, (size_t)T * q8_col);
+                cudaMemset(d_q8_new, 0x5A, (size_t)T * q8_col);
+
+                const __nv_bfloat16* ext_ptr = use_extra ? d_ext : nullptr;
+                nc_wide_write(d_st_ref, d_upd, ext_ptr, d_wp, d_rp, max_forget, T, H, R, nullptr, prebaked);
+                nc_wide_read_rmsnorm(d_st_ref, d_rd, d_nw, d_out_ref, T, H, R, eps, nullptr, prebaked, d_q8_ref);
+
+                nc_wide_write_read_rmsnorm(d_st_new, d_upd, ext_ptr, d_wp, d_rp, max_forget,
+                                           d_rd, d_nw, d_out_new, T, H, R, eps, nullptr, prebaked, d_q8_new);
+                cudaDeviceSynchronize();
+
+                std::vector<float> st_ref(h_st.size()), st_new(h_st.size());
+                std::vector<uint16_t> out_ref((size_t)T * H), out_new((size_t)T * H);
+                std::vector<uint8_t> q8_ref((size_t)T * q8_col), q8_new((size_t)T * q8_col);
+                cudaMemcpy(st_ref.data(), d_st_ref, h_st.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(st_new.data(), d_st_new, h_st.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(out_ref.data(), d_out_ref, out_ref.size() * 2, cudaMemcpyDeviceToHost);
+                cudaMemcpy(out_new.data(), d_out_new, out_new.size() * 2, cudaMemcpyDeviceToHost);
+                cudaMemcpy(q8_ref.data(), d_q8_ref, q8_ref.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(q8_new.data(), d_q8_new, q8_new.size(), cudaMemcpyDeviceToHost);
+
+                const bool ok_st  = (std::memcmp(st_ref.data(), st_new.data(), h_st.size() * 4) == 0);
+                const bool ok_out = (std::memcmp(out_ref.data(), out_new.data(), out_ref.size() * 2) == 0);
+                const bool ok_q8  = (std::memcmp(q8_ref.data(), q8_new.data(), q8_ref.size()) == 0);
+
+                if (H == 3072 && T == 1 && mode == 0) {
+                    const double us_sep = run_median_us([&]() {
+                        nc_wide_write(d_st_ref, d_upd, nullptr, d_wp, d_rp, max_forget, 1, H, R, nullptr, true);
+                        nc_wide_read_rmsnorm(d_st_ref, d_rd, d_nw, d_out_ref, 1, H, R, eps, nullptr, true, d_q8_ref);
+                    });
+                    const double us_fused = run_median_us([&]() {
+                        nc_wide_write_read_rmsnorm(d_st_new, d_upd, nullptr, d_wp, d_rp, max_forget,
+                                                   d_rd, d_nw, d_out_new, 1, H, R, eps, nullptr, true, d_q8_new);
+                    });
+                    std::printf("[BENCH] wide_write+read_rmsnorm T=1 H=3072: sep=%.2f us  fused=%.2f us  speedup=%.2fx\n",
+                                us_sep, us_fused, us_sep / std::max(us_fused, 1e-6));
+                }
+
+                cudaFree(d_st_ref); cudaFree(d_st_new); cudaFree(d_wp); cudaFree(d_rp); cudaFree(d_rd);
+                cudaFree(d_upd); cudaFree(d_ext); cudaFree(d_nw); cudaFree(d_out_ref); cudaFree(d_out_new);
+                cudaFree(d_q8_ref); cudaFree(d_q8_new);
+
+                if (!ok_st || !ok_out || !ok_q8) {
+                    std::printf("[TEST] part3 wide_write_read_rmsnorm H=%d T=%d mode=%d: FAIL (st=%d out=%d q8=%d)\n",
+                                H, T, mode, (int)ok_st, (int)ok_out, (int)ok_q8);
+                    return false;
+                }
+            }
+        }
+    }
+
+    // 2. nc_rmsnorm_f32_to_bf16 register-cached path (H = 768 and H = 3072) + fused Q8_1 parity & timing
+    for (int H : {768, 3072}) {
+        const float eps = 1e-6f;
+        const size_t q8_col = nc_act_img_col_bytes(H);
+        std::vector<float> h_in((size_t)H);
+        std::vector<uint16_t> h_w((size_t)H);
+        for (float& v : h_in) v = nd(rng);
+        for (uint16_t& v : h_w) v = f32_to_bf16(1.0f + 0.1f * nd(rng));
+
+        float* d_in = nullptr;
+        __nv_bfloat16 *d_w = nullptr, *d_out = nullptr;
+        uint8_t *d_q8_fused = nullptr, *d_q8_sep = nullptr;
+        cudaMalloc(&d_in, (size_t)H * 4);
+        cudaMalloc(&d_w, (size_t)H * 2);
+        cudaMalloc(&d_out, (size_t)H * 2);
+        cudaMalloc(&d_q8_fused, q8_col);
+        cudaMalloc(&d_q8_sep, q8_col);
+        cudaMemcpy(d_in, h_in.data(), (size_t)H * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_w, h_w.data(), (size_t)H * 2, cudaMemcpyHostToDevice);
+
+        nc_rmsnorm_f32_to_bf16(d_in, d_w, d_out, 1, H, eps, nullptr, d_q8_fused);
+        nc_quant_bf16_to_act_img(d_out, d_q8_sep, 1, H, nullptr);
+        cudaDeviceSynchronize();
+
+        std::vector<uint16_t> g_out((size_t)H);
+        std::vector<uint8_t> q8_f(q8_col), q8_s(q8_col);
+        cudaMemcpy(g_out.data(), d_out, (size_t)H * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(q8_f.data(), d_q8_fused, q8_col, cudaMemcpyDeviceToHost);
+        cudaMemcpy(q8_s.data(), d_q8_sep, q8_col, cudaMemcpyDeviceToHost);
+
+        double sumsq = 0.0;
+        for (int i = 0; i < H; ++i) sumsq += (double)h_in[(size_t)i] * (double)h_in[(size_t)i];
+        const float inv = 1.0f / std::sqrt((float)(sumsq / (double)H) + eps);
+        double max_err = 0.0;
+        for (int i = 0; i < H; ++i) {
+            const float ref = bf16_to_f32(f32_to_bf16(h_in[(size_t)i] * inv * bf16_to_f32(h_w[(size_t)i])));
+            const float got = bf16_to_f32(g_out[(size_t)i]);
+            max_err = std::max(max_err, (double)std::fabs(ref - got));
+        }
+        const bool ok_q8 = (std::memcmp(q8_f.data(), q8_s.data(), q8_col) == 0);
+
+        if (H == 768) {
+            const double us_norm = run_median_us([&]() {
+                nc_rmsnorm_f32_to_bf16(d_in, d_w, d_out, 1, H, eps, nullptr, d_q8_fused);
+            });
+            std::printf("[BENCH] rmsnorm_f32_to_bf16+q8 T=1 H=768: %.2f us\n", us_norm);
+        }
+
+        cudaFree(d_in); cudaFree(d_w); cudaFree(d_out); cudaFree(d_q8_fused); cudaFree(d_q8_sep);
+        if (max_err > 1e-2 || !ok_q8) {
+            std::printf("[TEST] part3 rmsnorm_f32_to_bf16 H=%d: FAIL (max_err=%.6g q8=%d)\n", H, max_err, (int)ok_q8);
+            return false;
+        }
+    }
+
+    // 2b. Both input types, 1 and 3 tokens, widths that do not fill the last round: at most one bf16 step from the CPU.
+    for (int H : {768, 1000, 3072}) for (int T : {1, 3}) for (int bf : {0, 1}) {
+        std::vector<float> h_in((size_t)T * H);
+        std::vector<uint16_t> h_in16(h_in.size()), h_w((size_t)H), g_out(h_in.size());
+        for (size_t i = 0; i < h_in.size(); ++i) {
+            h_in[i] = nd(rng) * (float)(1 + i / (size_t)H);
+            h_in16[i] = f32_to_bf16(h_in[i]);
+            if (bf) h_in[i] = bf16_to_f32(h_in16[i]);
+        }
+        for (uint16_t& v : h_w) v = f32_to_bf16(1.0f + 0.1f * nd(rng));
+        void* d_in = nullptr;
+        __nv_bfloat16 *d_w = nullptr, *d_out = nullptr;
+        cudaMalloc(&d_in, h_in.size() * 4); cudaMalloc(&d_w, h_w.size() * 2); cudaMalloc(&d_out, g_out.size() * 2);
+        cudaMemcpy(d_in, bf ? (const void*)h_in16.data() : (const void*)h_in.data(), h_in.size() * (bf ? 2 : 4), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_w, h_w.data(), h_w.size() * 2, cudaMemcpyHostToDevice);
+        if (bf) nc_rmsnorm_bf16((const __nv_bfloat16*)d_in, d_w, d_out, T, H, 1e-6f, nullptr);
+        else    nc_rmsnorm_f32_to_bf16((const float*)d_in, d_w, d_out, T, H, 1e-6f, nullptr, nullptr);
+        cudaMemcpy(g_out.data(), d_out, g_out.size() * 2, cudaMemcpyDeviceToHost);
+        cudaFree(d_in); cudaFree(d_w); cudaFree(d_out);
+        int off = 0, wide = 0;
+        for (int t = 0; t < T; ++t) {
+            double ss = 0.0;
+            for (int i = 0; i < H; ++i) ss += (double)h_in[(size_t)t * H + i] * h_in[(size_t)t * H + i];
+            const float inv = 1.0f / std::sqrt((float)(ss / (double)H) + 1e-6f);
+            for (int i = 0; i < H; ++i) {
+                const int d = std::abs((int)f32_to_bf16(h_in[(size_t)t * H + i] * inv * bf16_to_f32(h_w[(size_t)i])) - (int)g_out[(size_t)t * H + i]);
+                off += d != 0;
+                wide += d > 1;
+            }
+        }
+        if (wide != 0 || off * 100 > T * H) {
+            std::printf("[TEST] part3 rmsnorm H=%d T=%d bf16=%d: FAIL (%d of %d differ, %d by more than one step)\n", H, T, bf, off, T * H, wide);
+            return false;
+        }
+    }
+
+    // 3. nc_moe_router_topk (1-barrier 2-phase) + nc_moe_router_topk_t1_tasks bit-exact parity & timing
+    {
+        const int E = 512, K = 10;
+        const float routed_scale = 2.5f;
+        std::vector<float> h_logits((size_t)E), h_biases((size_t)E);
+        for (int e = 0; e < E; ++e) {
+            h_logits[(size_t)e] = nd(rng) * 2.0f;
+            h_biases[(size_t)e] = nd(rng) * 0.1f;
+        }
+        // Inject tie and NaN bias to exercise sanitization and tie-break order.
+        h_logits[17] = h_logits[273];
+        h_biases[17] = h_biases[273];
+        h_biases[99] = std::numeric_limits<float>::quiet_NaN();
+
+        std::vector<const uint8_t*> h_exp_w1((size_t)E), h_exp_w2((size_t)E);
+        for (int e = 0; e < E; ++e) {
+            h_exp_w1[(size_t)e] = reinterpret_cast<const uint8_t*>((uintptr_t)(0x100000u + (uintptr_t)e * 64u));
+            h_exp_w2[(size_t)e] = reinterpret_cast<const uint8_t*>((uintptr_t)(0x200000u + (uintptr_t)e * 64u));
+        }
+
+        float *d_lg = nullptr, *d_bi = nullptr, *d_wts_ref = nullptr, *d_wts_new = nullptr, *d_tw_ref = nullptr, *d_tw_new = nullptr;
+        int32_t *d_ids_ref = nullptr, *d_ids_new = nullptr, *d_tok_ref = nullptr, *d_tok_new = nullptr;
+        const uint8_t **d_ew1 = nullptr, **d_ew2 = nullptr, **d_ow1_ref = nullptr, **d_ow2_ref = nullptr, **d_ow1_new = nullptr, **d_ow2_new = nullptr;
+        cudaMalloc(&d_lg, (size_t)E * 4); cudaMalloc(&d_bi, (size_t)E * 4);
+        cudaMalloc(&d_ids_ref, (size_t)K * 4); cudaMalloc(&d_ids_new, (size_t)K * 4);
+        cudaMalloc(&d_wts_ref, (size_t)K * 4); cudaMalloc(&d_wts_new, (size_t)K * 4);
+        cudaMalloc(&d_tok_ref, (size_t)K * 4); cudaMalloc(&d_tok_new, (size_t)K * 4);
+        cudaMalloc(&d_tw_ref, (size_t)K * 4);  cudaMalloc(&d_tw_new, (size_t)K * 4);
+        cudaMalloc(&d_ew1, (size_t)E * sizeof(void*)); cudaMalloc(&d_ew2, (size_t)E * sizeof(void*));
+        cudaMalloc(&d_ow1_ref, (size_t)K * sizeof(void*)); cudaMalloc(&d_ow2_ref, (size_t)K * sizeof(void*));
+        cudaMalloc(&d_ow1_new, (size_t)K * sizeof(void*)); cudaMalloc(&d_ow2_new, (size_t)K * sizeof(void*));
+
+        cudaMemcpy(d_lg, h_logits.data(), (size_t)E * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_bi, h_biases.data(), (size_t)E * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_ew1, h_exp_w1.data(), (size_t)E * sizeof(void*), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_ew2, h_exp_w2.data(), (size_t)E * sizeof(void*), cudaMemcpyHostToDevice);
+
+        for (bool bias_in_score : {true, false}) {
+            nc_moe_router_topk(d_lg, d_bi, d_ids_ref, d_wts_ref, 1, E, K, routed_scale, bias_in_score, nullptr);
+            nc_moe_route_t1_tasks(d_ids_ref, d_wts_ref, d_ew1, d_ew2, E, K, d_ow1_ref, d_ow2_ref, d_tok_ref, d_tw_ref, nullptr);
+
+            nc_moe_router_topk_t1_tasks(d_lg, d_bi, d_ids_new, d_wts_new, d_ew1, d_ew2, E, K, routed_scale, bias_in_score,
+                                        d_ow1_new, d_ow2_new, d_tok_new, d_tw_new, nullptr);
+            cudaDeviceSynchronize();
+
+            std::vector<int32_t> id_r(K), id_n(K), tk_r(K), tk_n(K);
+            std::vector<float> wt_r(K), wt_n(K), tw_r(K), tw_n(K);
+            std::vector<const uint8_t*> p1_r(K), p1_n(K), p2_r(K), p2_n(K);
+            cudaMemcpy(id_r.data(), d_ids_ref, (size_t)K * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(id_n.data(), d_ids_new, (size_t)K * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(wt_r.data(), d_wts_ref, (size_t)K * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(wt_n.data(), d_wts_new, (size_t)K * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(tk_r.data(), d_tok_ref, (size_t)K * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(tk_n.data(), d_tok_new, (size_t)K * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(tw_r.data(), d_tw_ref, (size_t)K * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(tw_n.data(), d_tw_new, (size_t)K * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(p1_r.data(), d_ow1_ref, (size_t)K * sizeof(void*), cudaMemcpyDeviceToHost);
+            cudaMemcpy(p1_n.data(), d_ow1_new, (size_t)K * sizeof(void*), cudaMemcpyDeviceToHost);
+            cudaMemcpy(p2_r.data(), d_ow2_ref, (size_t)K * sizeof(void*), cudaMemcpyDeviceToHost);
+            cudaMemcpy(p2_n.data(), d_ow2_new, (size_t)K * sizeof(void*), cudaMemcpyDeviceToHost);
+
+            // Also cross-check ids against CPU reference sort (strict total order).
+            std::vector<int> order((size_t)E);
+            std::vector<float> keys((size_t)E), scores((size_t)E);
+            for (int e = 0; e < E; ++e) {
+                order[(size_t)e] = e;
+                float lg = h_logits[(size_t)e];
+                float sc = (lg <= -88.0f) ? 0.0f : (lg >= 88.0f ? 1.0f : 1.0f / (1.0f + std::exp(-lg)));
+                float bi = std::isnan(h_biases[(size_t)e]) ? 0.0f : h_biases[(size_t)e];
+                float ky = bias_in_score ? (sc + bi) : (lg + bi);
+                scores[(size_t)e] = sc;
+                keys[(size_t)e] = std::isfinite(ky) ? ky : -std::numeric_limits<float>::max();
+            }
+            std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+                if (keys[(size_t)a] != keys[(size_t)b]) return keys[(size_t)a] > keys[(size_t)b];
+                return a < b;
+            });
+            bool cpu_ids_ok = true;
+            float cpu_sum = 0.0f;
+            for (int k = 0; k < K; ++k) cpu_sum += scores[(size_t)order[(size_t)k]];
+            for (int k = 0; k < K; ++k) {
+                if (id_n[(size_t)k] != order[(size_t)k]) cpu_ids_ok = false;
+                const float want = scores[(size_t)order[(size_t)k]] * (routed_scale / cpu_sum);
+                if (!(std::fabs(wt_n[(size_t)k] - want) <= 1e-5f * want) || tw_n[(size_t)k] != wt_n[(size_t)k]) cpu_ids_ok = false;
+            }
+            // Three tokens at once must give the same answer for each row as one token alone.
+            {
+                std::vector<float> lg3;
+                for (int s : {0, 100, 0}) for (int e = 0; e < E; ++e) lg3.push_back(h_logits[(size_t)((e + s) % E)]);
+                float *d_lg3 = nullptr, *d_wt3 = nullptr, *d_wt1 = nullptr;
+                int32_t *d_id3 = nullptr, *d_id1 = nullptr;
+                cudaMalloc(&d_lg3, lg3.size() * 4); cudaMalloc(&d_wt3, (size_t)3 * K * 4); cudaMalloc(&d_wt1, (size_t)K * 4);
+                cudaMalloc(&d_id3, (size_t)3 * K * 4); cudaMalloc(&d_id1, (size_t)K * 4);
+                cudaMemcpy(d_lg3, lg3.data(), lg3.size() * 4, cudaMemcpyHostToDevice);
+                nc_moe_router_topk(d_lg3, d_bi, d_id3, d_wt3, 3, E, K, routed_scale, bias_in_score, nullptr);
+                std::vector<int32_t> i3((size_t)3 * K), i1((size_t)K);
+                std::vector<float> w3((size_t)3 * K), w1((size_t)K);
+                cudaMemcpy(i3.data(), d_id3, i3.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(w3.data(), d_wt3, w3.size() * 4, cudaMemcpyDeviceToHost);
+                for (int r = 0; r < 3; ++r) {
+                    nc_moe_router_topk(d_lg3 + (size_t)r * E, d_bi, d_id1, d_wt1, 1, E, K, routed_scale, bias_in_score, nullptr);
+                    cudaMemcpy(i1.data(), d_id1, i1.size() * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(w1.data(), d_wt1, w1.size() * 4, cudaMemcpyDeviceToHost);
+                    if (std::memcmp(i1.data(), i3.data() + (size_t)r * K, (size_t)K * 4) != 0 ||
+                        std::memcmp(w1.data(), w3.data() + (size_t)r * K, (size_t)K * 4) != 0) cpu_ids_ok = false;
+                }
+                cudaFree(d_lg3); cudaFree(d_wt3); cudaFree(d_wt1); cudaFree(d_id3); cudaFree(d_id1);
+            }
+
+            const bool eq = cpu_ids_ok
+                && std::memcmp(id_r.data(), id_n.data(), (size_t)K * 4) == 0
+                && std::memcmp(wt_r.data(), wt_n.data(), (size_t)K * 4) == 0
+                && std::memcmp(tk_r.data(), tk_n.data(), (size_t)K * 4) == 0
+                && std::memcmp(tw_r.data(), tw_n.data(), (size_t)K * 4) == 0
+                && std::memcmp(p1_r.data(), p1_n.data(), (size_t)K * sizeof(void*)) == 0
+                && std::memcmp(p2_r.data(), p2_n.data(), (size_t)K * sizeof(void*)) == 0;
+            if (!eq) {
+                std::printf("[TEST] part3 router_topk_t1_tasks bias_in_score=%d: FAIL\n", (int)bias_in_score);
+                cudaFree(d_lg); cudaFree(d_bi); cudaFree(d_ids_ref); cudaFree(d_ids_new);
+                cudaFree(d_wts_ref); cudaFree(d_wts_new); cudaFree(d_tok_ref); cudaFree(d_tok_new);
+                cudaFree(d_tw_ref); cudaFree(d_tw_new); cudaFree(d_ew1); cudaFree(d_ew2);
+                cudaFree(d_ow1_ref); cudaFree(d_ow2_ref); cudaFree(d_ow1_new); cudaFree(d_ow2_new);
+                return false;
+            }
+        }
+
+        const double us_sep = run_median_us([&]() {
+            nc_moe_router_topk(d_lg, d_bi, d_ids_ref, d_wts_ref, 1, E, K, routed_scale, true, nullptr);
+            nc_moe_route_t1_tasks(d_ids_ref, d_wts_ref, d_ew1, d_ew2, E, K, d_ow1_ref, d_ow2_ref, d_tok_ref, d_tw_ref, nullptr);
+        });
+        const double us_fused = run_median_us([&]() {
+            nc_moe_router_topk_t1_tasks(d_lg, d_bi, d_ids_new, d_wts_new, d_ew1, d_ew2, E, K, routed_scale, true,
+                                        d_ow1_new, d_ow2_new, d_tok_new, d_tw_new, nullptr);
+        });
+        std::printf("[BENCH] router_topk+t1_tasks T=1 E=512 K=10: sep=%.2f us  fused=%.2f us  speedup=%.2fx\n",
+                    us_sep, us_fused, us_sep / std::max(us_fused, 1e-6));
+
+        cudaFree(d_lg); cudaFree(d_bi); cudaFree(d_ids_ref); cudaFree(d_ids_new);
+        cudaFree(d_wts_ref); cudaFree(d_wts_new); cudaFree(d_tok_ref); cudaFree(d_tok_new);
+        cudaFree(d_tw_ref); cudaFree(d_tw_new); cudaFree(d_ew1); cudaFree(d_ew2);
+        cudaFree(d_ow1_ref); cudaFree(d_ow2_ref); cudaFree(d_ow1_new); cudaFree(d_ow2_new);
+    }
+
+    std::printf("[TEST] part3 one-block kernels parity: PASS\n");
+    return true;
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::string gyro_expert_path;
@@ -7102,6 +9200,7 @@ int main(int argc, char** argv) {
     ok &= test_prefix_kv_invalidation();
     ok &= test_elastic_vmm();
     ok &= test_eprof_peer_interleave_placement();
+    ok &= test_copy_crew();
     ok &= test_gpu_sampling();
     ok &= test_gpu_filter_cpu_sample_parity();
     ok &= test_tq_tex_grouped_parity();
@@ -7130,6 +9229,12 @@ int main(int argc, char** argv) {
     ok &= test_gyro_s_trellis_formats();
     ok &= test_tq2_t_real_gyro_expert(gyro_expert_path, gyro_meta_path);
     ok &= test_tq_fast_decode_bitexact_and_bench();
+    ok &= test_tq_batched_t1_parity_and_bench();
+    ok &= test_gdp_multi_gemv_t1_parity_and_bench();
+    ok &= test_one_block_kernels_part3_parity_and_bench();
+    ok &= test_moe_gpu_route();
+    ok &= test_cuda_graph_parity_and_lifecycle();
+    ok &= test_cold_gpu_decode_staging();
     ok &= strata::nemochonk::run_nc_kvarn_unit_tests() == 0;
     ok &= run_nc_draft_vocab_tests() == 0;
     ok &= strata::nemochonk::run_nc_batch_tests() == 0;

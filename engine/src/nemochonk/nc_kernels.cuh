@@ -417,8 +417,36 @@ struct GpuExpertGroup {
     const uint8_t* w2_packed;
     const uint8_t* w2_scale;
     int32_t tok_offset;
-    int32_t count;        // 1..8 tokens in this group
+    int32_t count;        // 1..8 tokens in this group (0 = empty pad for GPU-side routing)
 };
+
+// GPU-side MoE routing (all E experts resident in local VRAM, T in 1..8, T * K <= 128):
+// - T == 1: fill flat task arrays for nc_tq_experts_gpu_batched (no host round-trip).
+// - T == 2..8: group T * K picks by ascending expert id and ascending (t, k) within each expert,
+//   splitting runs at max_group_size and zero-filling trailing groups[n_groups..T*K-1].count = 0.
+void nc_moe_route_t1_tasks(
+    const int32_t* d_topk_ids,
+    const float* d_topk_weights,
+    const uint8_t* const* d_exp_w1_ptrs,
+    const uint8_t* const* d_exp_w2_ptrs,
+    int E, int K,
+    const uint8_t** out_w1_ptrs,
+    const uint8_t** out_w2_ptrs,
+    int32_t* out_tok_idx,
+    float* out_weights,
+    cudaStream_t stream);
+
+void nc_moe_route_group(
+    const int32_t* d_topk_ids,
+    const float* d_topk_weights,
+    const uint8_t* const* d_exp_w1_ptrs,
+    const uint8_t* const* d_exp_w2_ptrs,
+    int T, int E, int K, int max_group_size,
+    GpuExpertGroup* out_groups,
+    int32_t* out_tok_ids,
+    float* out_weights,
+    int32_t* out_n_groups,
+    cudaStream_t stream);
 
 void nc_mxfp4_w1_act_grouped(
     const __nv_bfloat16* latent_in,

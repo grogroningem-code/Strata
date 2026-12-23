@@ -1216,6 +1216,7 @@ inline int run_openai_http_server_batched(NcEngine& eng,
                     break;
                 }
             }
+            eng.save_expert_profile(60.0);
             if (!any_gpu_work) {
                 int64_t sleep_ms = 50;
                 if (!seat_queue.empty()) {
@@ -3063,6 +3064,7 @@ inline int run_openai_http_server(NcEngine& eng,
         }
         std::fflush(stderr);
         nc_close_sock(cli);
+        eng.save_expert_profile(60.0);
     }
 
     nc_close_sock(srv);

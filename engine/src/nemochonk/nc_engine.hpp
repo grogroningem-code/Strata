@@ -24,6 +24,47 @@
 
 namespace strata::nemochonk {
 
+// Multi-projection K-quant GEMV for T == 1 (passes small table by value; CUDA-graph safe, 0 extra VRAM).
+bool nc_kquant_multi_t1_qtype_ok(NcQuantType qt) noexcept;
+// Creates the codebook texture on the current device if this card uses it; must run outside CUDA graph capture.
+void nc_tq_warm_tex(cudaStream_t stream) noexcept;
+void nc_kquant_linear_multi_t1(int n_entries,
+                               const NcQuantType* qtypes,
+                               const uint8_t* const* ws,
+                               __nv_bfloat16* const* cs,
+                               const int* ns,
+                               const uint8_t* act_img,
+                               int K, cudaStream_t stream);
+
+// Fused wide-stream write + next wide-stream read + RMSNorm (bit-identical to nc_wide_write + nc_wide_read_rmsnorm).
+void nc_wide_write_read_rmsnorm(float* streams,
+                                const __nv_bfloat16* update,
+                                const __nv_bfloat16* extra_update,
+                                const float* d_write_param,
+                                const float* d_ret_param,
+                                float max_forget,
+                                const float* d_read_param,
+                                const __nv_bfloat16* norm_w,
+                                __nv_bfloat16* out,
+                                int T, int H, int R, float eps,
+                                cudaStream_t stream, bool prebaked,
+                                uint8_t* out_act_q8 = nullptr);
+
+// Fused T == 1 MoE router top-k + device-side task table builder (bit-identical to nc_moe_router_topk + nc_moe_route_t1_tasks).
+void nc_moe_router_topk_t1_tasks(const float* router_logits,
+                                 const float* router_biases,
+                                 int32_t* topk_ids,
+                                 float* topk_weights,
+                                 const uint8_t* const* d_exp_w1_ptrs,
+                                 const uint8_t* const* d_exp_w2_ptrs,
+                                 int E, int K, float routed_scale,
+                                 bool bias_in_score_space,
+                                 const uint8_t** out_w1_ptrs,
+                                 const uint8_t** out_w2_ptrs,
+                                 int32_t* out_tok_idx,
+                                 float* out_weights,
+                                 cudaStream_t stream);
+
 struct NcEngineOpts {
     std::string model_dir;
     std::vector<int> gpu_ids = {0};     // e.g. {0} for 1x3090, {0, 1} for 2x3090
@@ -42,8 +83,8 @@ struct NcEngineOpts {
     bool load_mtp = false;              // load mtp_layers.0 + mtp_linear for speculative drafting
     std::string mtp_dir;                // optional Safetensors dir supplying MTP head for GGUF models
     int mtp_depth = 3;                  // 1..5 draft steps when load_mtp=true
-    int cuda_graph = -1;                // --cuda-graph 0|1, -1 = read STRATA_NC_CUDA_GRAPH (default off): replay each GDP block's
-                                        // decode / verify segment (T <= 6) as one CUDA graph instead of ~20 launches
+    int cuda_graph = -1;                // --cuda-graph 0|1, -1 = read STRATA_NC_CUDA_GRAPH (default off): replay coalesced decode / verify
+                                        // segments (T <= 6) and T == 1 MoE expert launches as CUDA graphs
     bool mtp_adaptive = true;           // --mtp-adaptive 0|1: dynamically adapt draft depth to acceptance EMA
     bool mtp_sample = true;             // also draft for temperature > 0 (exact speculative sampling, step_mtp_sample)
     std::string mtp_draft_vocab_path;   // --mtp-draft-vocab FILE: optional int32 LE shortlist for MTP draft head
@@ -92,6 +133,7 @@ struct NcStats {
     uint64_t cpu_expert_misses = 0;
     uint64_t pcie_cold_experts = 0;  // part of the misses: experts uploaded from RAM and computed on the GPU
     uint64_t lru_promotions = 0;
+    uint64_t inline_promotions = 0;  // part of both counters above: uploaded once, straight into its resident slot
     uint64_t mtp_drafted = 0;
     uint64_t mtp_accepted = 0;
     uint64_t mtp_steps = 0;
@@ -100,12 +142,20 @@ struct NcStats {
     uint64_t lookup_steps = 0;
     uint64_t elastic_borrows = 0;
     uint64_t elastic_returns = 0;
+    uint64_t gpu_route_layers = 0;
+    uint64_t cuda_graph_captures = 0;
+    uint64_t cuda_graph_replays = 0;
+    uint64_t cuda_graph_failures = 0;  // segments that could not be captured and run without a graph
 
     void reset() {
-        total_expert_lookups = vram_expert_hits = peer_expert_hits = cpu_expert_misses = pcie_cold_experts = lru_promotions = 0;
+        total_expert_lookups = vram_expert_hits = peer_expert_hits = cpu_expert_misses = pcie_cold_experts = lru_promotions = inline_promotions = 0;
         mtp_drafted = mtp_accepted = mtp_steps = 0;
         lookup_drafted = lookup_accepted = lookup_steps = 0;
         elastic_borrows = elastic_returns = 0;
+        gpu_route_layers = 0;
+        cuda_graph_captures = 0;
+        cuda_graph_replays = 0;
+        cuda_graph_failures = 0;
     }
 };
 
@@ -291,6 +341,8 @@ public:
 
     bool load(const NcEngineOpts& opts, std::string& err);
     void unload();
+    // Writes the hot-expert profile (--expert-profile); min_gap_s > 0 skips the write when the last one is more recent.
+    void save_expert_profile(double min_gap_s = 0.0);
 
     // Reset sequence state (KV caches, indexer K caches, GDP conv+ssm states, pos=0)
     void reset_state();
@@ -426,6 +478,11 @@ public:
     void debug_set_kv_register_fail_pos(int slot, int fail_pos, int fail_layer = -1);
     bool debug_quantize_output_head_q8_0(std::string& err);
     bool debug_quantize_all_q8_0(std::string& err);
+    bool debug_evict_moe_expert(int block_idx, int expert_id, std::string& err);
+    bool debug_moe_layer_counters(int block_idx,
+                                  std::vector<uint64_t>* profile_hits,
+                                  std::vector<uint32_t>* expert_hits,
+                                  std::vector<uint64_t>* slot_last_use) const;
     int cur_pos() const { return cur_pos_; }
     int max_ctx() const { return opts_.max_ctx; }
     int max_chunk() const { return opts_.max_chunk; }
