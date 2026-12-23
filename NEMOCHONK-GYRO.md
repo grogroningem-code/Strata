@@ -85,7 +85,17 @@ I compared each setting with the uncompressed cache on Gyro-M-Fast, on 2x RTX 20
 
 The last row is the noise: at this length two identical runs already differ that much. With the recommended settings the most likely next word stayed the same in 97.7% (novel) to 99.2% (CUDA code) of the positions, and perplexity moved by less than 0.2%. On shorter windows of 8,192 tokens (Wikipedia text, first upload of Gyro-M-Fast), `q8_0` gave 0.00124, `kvarn65` 0.00153, and `kvarn65` with the 8-bit index 0.00160.
 
-I tested the 8-bit index alone on 23 December, with uncompressed keys and values and the current Gyro-M-Fast file. Averaged over the same four kinds of text in 8,192-token windows it gave 0.00136, where a plain repeat of the uncompressed run already gave 0.00070.
+I tested the search index alone on 23 December, with uncompressed keys and values and the current Gyro-M-Fast file. Only `bf16` and `q8` exist in the engine; for the smaller sizes a test build rounded the index values, to see whether they'd be worth writing.
+
+| Search index | 8,192 tokens, average of 4 texts | Novel, 153,600 | Python code, 153,600 |
+|---|---:|---:|---:|
+| uncompressed, run a second time | 0.00070 | 0.00173 | 0.00099 |
+| 8 bits (`--kv-idx q8`) | 0.00136 | 0.00178 | 0.00110 |
+| 6 bits, rounded | 0.00137 | 0.00184 | 0.00122 |
+| 4 bits, rounded | 0.00141 | 0.00245 | 0.00141 |
+| 2 bits, rounded | 0.00213 (2 texts) | 0.08249 | 0.05185 |
+
+Short windows hide the damage: 4 bits looks free at 8,192 tokens and isn't at 153,600.
 
 This measures the cache only, not what the Gyro quantization does to the model. For that, see agentionai's own numbers on the model page.
 
