@@ -25,18 +25,20 @@
 
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
-## NemoChonk Gyro on Windows: about 50 tokens/s on a 16 GB laptop card
+## NemoChonk Gyro on Windows: about 107 tokens/s on a 16 GB laptop card
 
 This fork adds agentionai's Gyro quants of NemoChonk Nano 95B-A7B to Strata. Everything below this section is the original Strata README, and its installer does not include the Gyro code.
 
-Measured on an RTX 4090 Laptop (16 GB) with 32 GB of DDR5-6800 and Windows 11, Gyro-S, one chat, short prompts, no drafter:
+Measured on an RTX 4090 Laptop (16 GB) with 32 GB of DDR5-6800 and Windows 11, Gyro-S, one chat, no drafter:
 
-| Setting | Tokens/s, average of 10 answers | Range |
+| What | Version of 22 December | Now |
 |---|---:|---:|
-| default | 32.9 | 30.4 to 35.4 |
-| `--cuda-graph 1` | 49.8 | 45.0 to 55.0 |
+| Writing, short prompts | 49.8 tokens/s | 106.6 to 107.3 tokens/s |
+| Writing after a 48,000-token prompt | not measured | 96.6 to 96.7 tokens/s |
+| Reading a 48,000-token prompt | not measured | 2,522 to 2,536 tokens/s |
+| Reading 16,000-token prompts | 1,000 and 1,664 tokens/s | 2,086 to 2,590 tokens/s |
 
-**Why one flag does so much.** The engine starts about 950 small GPU jobs per token. Under Windows each start took about 28 microseconds in the profiler, against about 5 on a Linux machine. `--cuda-graph 1` records the jobs of a block once and replays them with a single call. On Linux (2x RTX 2080 Ti) the same flag gained nothing.
+The new writing speed is the average over eight different prose prompts, in four runs, three of them with a build an hour older than this one. The old one is the average of 10 answers, prose and code. Both use `--cuda-graph 1`; the old version without it wrote 32.9 tokens/s.
 
 1. Install Visual Studio with the C++ workload, the CUDA Toolkit, CMake 3.24 or newer, Ninja and Git.
 2. Open the "x64 Native Tools Command Prompt for VS" and build. `89` is for RTX 40 cards; use `86` for RTX 30 or `75` for RTX 20.
@@ -58,22 +60,21 @@ Measured on an RTX 4090 Laptop (16 GB) with 32 GB of DDR5-6800 and Windows 11, G
 
    It answers on `http://127.0.0.1:8080/v1` like the OpenAI API.
 
-**Faster prompt reading.** When the model doesn't fit on the card, the engine reads prompts in pieces of 256 tokens, and I measured about 470 tokens/s that way. Larger pieces, with the missing experts sent to the card, were 2.1 to 3.5 times as fast. In the same prompt window, before you start the server:
+5. Chat for a few minutes, then restart the server once. **The 107 needs this step.** The engine counts which experts your chats use and saves the counts next to the model, in a file ending in `.eprof`, at most once a minute. The next start loads the busiest experts onto the card first. My runs used a file learned from 16 other prompts (12 prose, 4 code).
 
-   ```bat
-   set STRATA_PCIE_COLD_PREFILL=1
-   ```
+**Where the speed comes from.** The model doesn't fit on a 16 GB card: 296 of the 512 experts in each layer do, and the rest wait in normal memory. The old version computed a missing expert on the processor, at about 0.7 ms each. Now five processor threads copy it to the card, which computes it, and each one costs about 0.18 ms. `--cuda-graph 1` still matters under Windows, because it starts hundreds of small GPU jobs with a few calls.
 
-and add `--chunk 2048` to the command. Two 16,000-token prompts then took 16 and 9 seconds (1,000 and 1,664 tokens/s; the first one after a start is slower). It costs about 2% of the experts on the card, which slows writing a little. `--chunk 4096` was no faster.
+Prompts need no extra setting any more. The engine measures the PCIe speed at startup and picks the piece size itself; leave out `--chunk` and `STRATA_PCIE_COLD_PREFILL`, which the earlier version of this page recommended.
 
 If you get less:
 
-- Keep `--parallel 1`. With 2 or more, this version ignores `--cuda-graph`.
-- Look for `--cuda-graph: GDP decode / verify segments run as CUDA graphs` in the startup log. Without that line the flag is off.
-- Check `experts=... (304/512 slots/MoE = 59.4%)` in the log. The model doesn't fit on a 16 GB card, so the rest of the experts run on the processor, and each one missing from the card costs about 0.7 ms. More free card memory means fewer of them.
-- Ignore the first answer or two. The card is still collecting the experts your text needs, and I saw 20 to 27 tokens/s there.
+- Send one chat at a time. All numbers here are for one chat with `--parallel 1`. With more seats the flag still works while a single chat is writing, but I haven't measured that on this laptop.
+- Look for `--cuda-graph: coalesced decode / verify segments and T=1 experts run as CUDA graphs` in the startup log. Without that line the flag is off.
+- Look for `eprof=1` in the `Loaded in` line. `eprof=0` means there is no saved expert file yet.
+- Check `experts=... (296/512 slots/MoE = 57.8%)`. More free card memory means more experts on the card.
+- `cold-expert GPU prefill ON, decode(T<=8) ON` should follow the PCIe probe, which showed 23.8 GB/s here. I haven't tried a slower link.
 
-I haven't compared the answers of `--cuda-graph 1` bit for bit with the default. The speeds come from a build with one change that isn't on this branch yet; that change only runs when all experts fit on the card, so it was idle in this test. More settings and limits: [NEMOCHONK-GYRO.md](NEMOCHONK-GYRO.md).
+I haven't compared the answers of `--cuda-graph 1` with the default on the full model; the unit tests do it on a small one. A script checked the answers of the speed runs for broken or foreign characters and found none; that's no quality benchmark. More settings and limits: [NEMOCHONK-GYRO.md](NEMOCHONK-GYRO.md).
 
 ## Models
 
