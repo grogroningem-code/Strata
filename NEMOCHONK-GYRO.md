@@ -69,7 +69,7 @@ None of these steps compresses the model any further. They change where the expe
 The chat memory grows with the context and competes with the experts for space on the card. Three settings shrink it:
 
 - `--kv kvarn65` stores the attention keys in 6 bits and the values in 5 bits. That's about 350 bytes per token and layer instead of 1,024.
-- `--kv-idx q8` compresses the search index. NemoChonk's 8 sparse attention layers look through the whole chat and pick the 2,048 most useful tokens, and the index is what they search. It takes 136 bytes per token and layer in 8 bits, against 256 without the flag: 170 MiB instead of 320 for 163,840 tokens.
+- `--kv-idx q8` compresses the search index. NemoChonk's 8 sparse attention layers look through the whole chat and pick the 2,048 most useful tokens, and the index is what they search. It takes 136 bytes per token and layer in 8 bits, against 256 without the flag: 170 MiB instead of 320 for 163,840 tokens. `--kv-idx kvarn5` goes down to 5 bits and 86 bytes, so 108 MiB; numbers are [below](#the-5-bit-search-index).
 - `--kv-resident 32768` keeps 32,768 tokens of keys and values per layer on the card and the rest in normal memory. The index always stays on the card whole.
 
 ### How much quality the cache settings cost
@@ -85,7 +85,7 @@ I compared each setting with the uncompressed cache on Gyro-M-Fast, on 2x RTX 20
 
 The last row is the noise: at this length two identical runs already differ that much. With the recommended settings the most likely next word stayed the same in 97.7% (novel) to 99.2% (CUDA code) of the positions, and perplexity moved by less than 0.2%. On shorter windows of 8,192 tokens (Wikipedia text, first upload of Gyro-M-Fast), `q8_0` gave 0.00124, `kvarn65` 0.00153, and `kvarn65` with the 8-bit index 0.00160.
 
-I tested the search index alone on 23 December, with uncompressed keys and values and the current Gyro-M-Fast file. Only `bf16` and `q8` exist in the engine; for the smaller sizes a test build rounded the index values, to see whether they'd be worth writing.
+I tested the search index alone on 23 December, with uncompressed keys and values and the current Gyro-M-Fast file. For the sizes below 8 bits a test build only rounded the index values, to see whether they'd be worth writing. The 5-bit KVarN one was, and it's in the engine now.
 
 | Search index | 8,192 tokens, average of 4 texts | Novel, 153,600 | Python code, 153,600 |
 |---|---:|---:|---:|
@@ -103,10 +103,31 @@ I tested the search index alone on 23 December, with uncompressed keys and value
 
 Short windows hide the damage: plain 4 bits looks free at 8,192 tokens and isn't at 153,600.
 
+### The 5-bit search index
+
+`--kv-idx kvarn5` is new since the evening of 23 December. I ran it against `q8` on 2x RTX 2080 Ti with Gyro-M-Fast and the eight-chat command from above, three starts each. Speeds are medians in tokens/s.
+
+| | `--kv-idx q8` | `--kv-idx kvarn5` |
+|---|---:|---:|
+| Index for 8 chats of 400,000 tokens | 3.24 GiB | 2.06 GiB |
+| Writing, 1 chat, after a 154,076-token text | 79.3 | 81.0 |
+| Writing, 1 short chat, code | 91.5 | 91.5 |
+| Writing, 8 short chats together, code | 289.5 | 291.2 |
+| Writing, 8 short chats together, prose | 287.8 | 290.4 |
+| KL divergence, novel, 153,600 tokens | 0.00174 | 0.00179 |
+| KL divergence, Python code, 153,600 tokens | 0.00110 | 0.00115 |
+| KL divergence, novel, 8,192 tokens | 0.00292 | 0.00301 |
+| KL divergence, Python code, 8,192 tokens | 0.00066 | 0.00073 |
+
+So you get 1.18 GiB back across the two cards, and a very long chat writes 2% faster. Short chats don't change: those differences sit inside the noise. The quality cost is small but shows up on all four texts. Reading the long text took about 75 seconds either way.
+
+I haven't run it on the RTX 4090 Laptop or with eight long chats at once, so the commands in this guide still say `q8`. Apart from the first one, the KL values for `q8` come from earlier builds.
+
 This measures the cache only, not what the Gyro quantization does to the model. For that, see agentionai's own numbers on the model page.
 
 ## What to know first
 
+- Builds from before the evening of 23 December have a bug with `--kv kvarn65`: when a chat was fully reset and then continued from a saved point, the engine could read cache rows that had already been overwritten, and the answer drifted slightly. It's fixed; pull and rebuild.
 - CUDA only. I haven't built the new code for AMD, Intel or Apple.
 - I haven't run Strata's Golden-36 quality comparison against BF16.
 - Drafting (MTP) works but barely helps one chat, so the numbers above leave it off.
