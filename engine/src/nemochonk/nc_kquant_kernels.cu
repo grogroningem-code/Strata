@@ -985,6 +985,21 @@ static bool kq_gemv4_enabled() {
     return en;
 }
 
+static bool kq_gemv4_use_r4(int N) {
+    if (g_kq_gemv4_override == 3) return true;
+    if (g_kq_gemv4_override == 2) return false;
+#if defined(STRATA_USE_HIP)
+    (void)N;
+    return false;
+#else
+    if (N < 3072) return false;
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
+    const int sm = nc_device_sm_version(dev);
+    return (sm >= 75 && sm <= 79);
+#endif
+}
+
 // Vectorized F16 / F32 GEMV for M <= NC_KQUANT_GEMV_MAX_M (e.g. ffn_gate_inp F32 [512, 3072] or F16 weights)
 template <typename OutT, int NC = 6>
 __global__ void __launch_bounds__(128, 4)
@@ -1596,6 +1611,13 @@ void launch_kquant_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C,
         if constexpr (QT == NcQuantType::Q4_K || QT == NcQuantType::Q6_K) {
             if ((M == 2 || M == 3 || M == 4) && kq_gemv4_enabled() && (K & 255) == 0 &&
                 ((reinterpret_cast<uintptr_t>(W) & 3u) == 0u)) {
+                if (kq_gemv4_use_r4(N)) {
+                    const int blocks = (N + 15) / 16;
+                    if (M == 2)      k_kquant_gemv4<QT, 2, 4, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, N, K, cs, dsz);
+                    else if (M == 3) k_kquant_gemv4<QT, 3, 4, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, N, K, cs, dsz);
+                    else if (M == 4) k_kquant_gemv4<QT, 4, 4, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, N, K, cs, dsz);
+                    return;
+                }
                 if constexpr (QT == NcQuantType::Q6_K) {
                     if (N >= 16384) {
                         const int blocks = (N + 15) / 16;

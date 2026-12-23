@@ -191,7 +191,7 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
                           __nv_bfloat16* deq_scratch, uint8_t* act_scratch,
                           cudaStream_t stream, size_t scratch_elems = 0);
 
-// Test hook for STRATA_NC_GEMV4 comparison (-1 = env default, 0 = legacy, 1 = fast).
+// Test hook for STRATA_NC_GEMV4 comparison (-1 = env default, 0 = legacy, 1 = fast, 2 = R=2 only, 3 = R=4 for M=2..4).
 void nc_kquant_set_gemv4_override(int mode);
 
 // ---- GDP (Gated Delta Product, num_householder=3, conv_k=4, mamba2 output gate) ----

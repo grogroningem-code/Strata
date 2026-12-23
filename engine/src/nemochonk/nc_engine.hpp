@@ -143,6 +143,7 @@ struct NcStats {
     uint64_t elastic_borrows = 0;
     uint64_t elastic_returns = 0;
     uint64_t gpu_route_layers = 0;
+    uint64_t expert_stream_layers = 0;
     uint64_t cuda_graph_captures = 0;
     uint64_t cuda_graph_replays = 0;
     uint64_t cuda_graph_failures = 0;  // segments that could not be captured and run without a graph
@@ -153,6 +154,7 @@ struct NcStats {
         lookup_drafted = lookup_accepted = lookup_steps = 0;
         elastic_borrows = elastic_returns = 0;
         gpu_route_layers = 0;
+        expert_stream_layers = 0;
         cuda_graph_captures = 0;
         cuda_graph_replays = 0;
         cuda_graph_failures = 0;
@@ -476,6 +478,7 @@ public:
     uint64_t debug_kv_pinned_bytes(int slot) const;
     int debug_slot_mtp_pos(int slot) const;  // -1 for a bad slot
     void debug_set_kv_register_fail_pos(int slot, int fail_pos, int fail_layer = -1);
+    void debug_set_expert_stream_delay_ms(int delay_ms);
     bool debug_quantize_output_head_q8_0(std::string& err);
     bool debug_quantize_all_q8_0(std::string& err);
     bool debug_evict_moe_expert(int block_idx, int expert_id, std::string& err);

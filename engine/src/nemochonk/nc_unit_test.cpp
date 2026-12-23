@@ -888,7 +888,9 @@ static bool test_kquant_gemv4_bitexact_and_bench() {
         {NcQuantType::Q4_K, 12288, 3072, "Q4_K_N12288_K3072"},
         {NcQuantType::Q4_K, 3072, 12288, "Q4_K_N3072_K12288"},
         {NcQuantType::Q6_K, 131,   768,  "Q6_K_N131_K768"},
+        {NcQuantType::Q6_K, 3072,  3072, "Q6_K_N3072_K3072"},
         {NcQuantType::Q6_K, 16389, 3072, "Q6_K_N16389_K3072"},
+        {NcQuantType::Q6_K, 49152, 3072, "Q6_K_N49152_K3072"},
     };
     std::uniform_real_distribution<float> adist(-1.5f, 1.5f);
 
@@ -955,26 +957,28 @@ static bool test_kquant_gemv4_bitexact_and_bench() {
                     break;
                 }
 
-                chk(cudaMemset(d_c_f32_new, 0xCD, out_n * 4), "memset f_new");
-                chk(cudaMemset(d_c_bf16_new, 0xCD, out_n * 2), "memset b_new");
+                for (int mode : {1, 2, 3}) {
+                    chk(cudaMemset(d_c_f32_new, 0xCD, out_n * 4), "memset f_new");
+                    chk(cudaMemset(d_c_bf16_new, 0xCD, out_n * 2), "memset b_new");
 
-                nc_kquant_set_gemv4_override(1);
-                nc_kquant_linear_f32(nullptr, d_A, d_act, lw, d_c_f32_new, M, nullptr, d_act, nullptr, 0);
-                chk(cudaGetLastError(), "new_f32");
-                nc_kquant_linear(nullptr, d_A, d_act, lw, d_c_bf16_new, M, nullptr, d_act, nullptr, 0);
-                chk(cudaGetLastError(), "new_bf16");
-                chk(cudaDeviceSynchronize(), "sync_new");
+                    nc_kquant_set_gemv4_override(mode);
+                    nc_kquant_linear_f32(nullptr, d_A, d_act, lw, d_c_f32_new, M, nullptr, d_act, nullptr, 0);
+                    chk(cudaGetLastError(), "new_f32");
+                    nc_kquant_linear(nullptr, d_A, d_act, lw, d_c_bf16_new, M, nullptr, d_act, nullptr, 0);
+                    chk(cudaGetLastError(), "new_bf16");
+                    chk(cudaDeviceSynchronize(), "sync_new");
 
-                chk(cudaMemcpy(f_new.data(), d_c_f32_new, out_n * 4, cudaMemcpyDeviceToHost), "d2h f_new");
-                chk(cudaMemcpy(b_new.data(), d_c_bf16_new, out_n * 2, cudaMemcpyDeviceToHost), "d2h b_new");
+                    chk(cudaMemcpy(f_new.data(), d_c_f32_new, out_n * 4, cudaMemcpyDeviceToHost), "d2h f_new");
+                    chk(cudaMemcpy(b_new.data(), d_c_bf16_new, out_n * 2, cudaMemcpyDeviceToHost), "d2h b_new");
 
-                if (f_old != f_new) {
-                    std::fprintf(stderr, "[FAIL] kquant_gemv4 bit-exact f32 mismatch %s M=%d\n", s.name, M);
-                    ok = false;
-                }
-                if (b_old != b_new) {
-                    std::fprintf(stderr, "[FAIL] kquant_gemv4 bit-exact bf16 mismatch %s M=%d\n", s.name, M);
-                    ok = false;
+                    if (f_old != f_new) {
+                        std::fprintf(stderr, "[FAIL] kquant_gemv4 bit-exact f32 mismatch %s M=%d mode=%d\n", s.name, M, mode);
+                        ok = false;
+                    }
+                    if (b_old != b_new) {
+                        std::fprintf(stderr, "[FAIL] kquant_gemv4 bit-exact bf16 mismatch %s M=%d mode=%d\n", s.name, M, mode);
+                        ok = false;
+                    }
                 }
             }
         }
@@ -7805,6 +7809,7 @@ static bool test_moe_gpu_route() {
         std::string err;
         StepSnap t1;
         StepSnap t2;
+        StepSnap t3;
         StepSnap t4;
         StepSnap t8;
         StepSnap batch4;
@@ -7832,12 +7837,15 @@ static bool test_moe_gpu_route() {
         return eng.debug_moe_layer_counters(0, &out.prof_hits, &out.exp_hits, &out.slot_use);
     };
 
-    auto run_seq = [&](const char* gpu_route_env) -> EngineRun {
+    auto run_seq = [&](const char* gpu_route_env, const char* expert_stream_env = nullptr, int delay_ms = 0) -> EngineRun {
         EngineRun res;
         ScopedEnvVar guard("STRATA_NC_GPU_ROUTE", gpu_route_env);
+        std::unique_ptr<ScopedEnvVar> es_guard;
+        if (expert_stream_env) es_guard = std::make_unique<ScopedEnvVar>("STRATA_NC_EXPERT_STREAM", expert_stream_env);
         NcEngine eng;
         NcEngineOpts opts = make_opts();
         if (!eng.load(opts, res.err)) return res;
+        if (delay_ms != 0) eng.debug_set_expert_stream_delay_ms(delay_ms);
 
         std::vector<float> lg;
         int top = -1;
@@ -7852,6 +7860,12 @@ static bool test_moe_gpu_route() {
         lg.clear(); top = -1;
         if (!eng.forward_tokens(tok2, 2, true, &lg, &top, res.err)) { eng.unload(); return res; }
         if (!capture_snap(eng, lg, res.t2)) { res.err = "debug_moe_layer_counters(0) failed"; eng.unload(); return res; }
+
+        // T = 3
+        const int tok3[3] = { 6, 15, 22 };
+        lg.clear(); top = -1;
+        if (!eng.forward_tokens(tok3, 3, true, &lg, &top, res.err)) { eng.unload(); return res; }
+        if (!capture_snap(eng, lg, res.t3)) { res.err = "debug_moe_layer_counters(0) failed"; eng.unload(); return res; }
 
         // T = 4
         const int tok4[4] = { 3, 11, 19, 27 };
@@ -7927,13 +7941,14 @@ static bool test_moe_gpu_route() {
     } else {
         // Check gpu_route_layers counter (must fire on CUDA, stay 0 on STRATA_NC_GPU_ROUTE=0 and HIP)
 #if defined(STRATA_USE_HIP)
-        const uint64_t exp_t1 = 0, exp_t2 = 0, exp_t4 = 0, exp_t8 = 0, exp_b4 = 0;
+        const uint64_t exp_t1 = 0, exp_t2 = 0, exp_t3 = 0, exp_t4 = 0, exp_t8 = 0, exp_b4 = 0;
 #else
-        const uint64_t exp_t1 = 1, exp_t2 = 2, exp_t4 = 3, exp_t8 = 4, exp_b4 = 5;
+        const uint64_t exp_t1 = 1, exp_t2 = 2, exp_t3 = 3, exp_t4 = 4, exp_t8 = 5, exp_b4 = 6;
 #endif
         if (old_a.batch4.stats.gpu_route_layers != 0 ||
             new_r.t1.stats.gpu_route_layers != exp_t1 ||
             new_r.t2.stats.gpu_route_layers != exp_t2 ||
+            new_r.t3.stats.gpu_route_layers != exp_t3 ||
             new_r.t4.stats.gpu_route_layers != exp_t4 ||
             new_r.t8.stats.gpu_route_layers != exp_t8 ||
             new_r.batch4.stats.gpu_route_layers != exp_b4) {
@@ -7972,6 +7987,7 @@ static bool test_moe_gpu_route() {
             seq_ok &= check_counters(nw, oa, tag);
         };
         check_t_gt1(new_r.t2, old_a.t2, old_b.t2, "T=2");
+        check_t_gt1(new_r.t3, old_a.t3, old_b.t3, "T=3");
         check_t_gt1(new_r.t4, old_a.t4, old_b.t4, "T=4");
         check_t_gt1(new_r.t8, old_a.t8, old_b.t8, "T=8");
 
@@ -8145,6 +8161,104 @@ static bool test_moe_gpu_route() {
     std::printf("[%s] GPU MoE route error-path pending_route_ids cleanup\n",
                 abort_ok ? "PASS" : "FAIL");
     ok &= abort_ok;
+
+    // ------------------------------------------------------------------------
+    // Part 5: STRATA_NC_EXPERT_STREAM 0 vs 1 and 2. A 20 ms delay before the experts makes a missing
+    // wait in finish_moe_gpu_route fail; 20 ms before the router makes a missing wait of the experts fail.
+    // ------------------------------------------------------------------------
+    bool es_ok = true;
+    {
+        const EngineRun es0_a = run_seq("1", "0", 0);
+        const EngineRun es0_b = run_seq("1", "0", 0);
+        const EngineRun es1   = run_seq("1", "1", 20);
+        const EngineRun es2   = run_seq("1", "2", 20);
+        const EngineRun es1r  = run_seq("1", "1", -20);
+        es_ok = es0_a.ok && es0_b.ok && es1.ok && es2.ok && es1r.ok;
+        if (!es_ok) {
+            std::fprintf(stderr, "[FAIL] moe_expert_stream run failed: es0_a='%s' es0_b='%s' es1='%s' es2='%s' es1r='%s'\n",
+                         es0_a.err.c_str(), es0_b.err.c_str(), es1.err.c_str(), es2.err.c_str(), es1r.err.c_str());
+        } else {
+#if defined(STRATA_USE_HIP)
+            const uint64_t m1_t1 = 0, m1_t2 = 0, m1_t3 = 0, m1_t4 = 0, m1_t8 = 0, m1_b4 = 0;
+            const uint64_t m2_all = 0;
+#else
+            const uint64_t m1_t1 = 1, m1_t2 = 2, m1_t3 = 3, m1_t4 = 4, m1_t8 = 5, m1_b4 = 6;
+            const uint64_t m2_all = 1;
+#endif
+            if (es0_a.batch4.stats.expert_stream_layers != 0 ||
+                es1.t1.stats.expert_stream_layers != m1_t1 ||
+                es1.t2.stats.expert_stream_layers != m1_t2 ||
+                es1.t3.stats.expert_stream_layers != m1_t3 ||
+                es1.t4.stats.expert_stream_layers != m1_t4 ||
+                es1.t8.stats.expert_stream_layers != m1_t8 ||
+                es1.batch4.stats.expert_stream_layers != m1_b4 ||
+                es2.t1.stats.expert_stream_layers != m2_all ||
+                es2.t2.stats.expert_stream_layers != m2_all ||
+                es2.t3.stats.expert_stream_layers != m2_all ||
+                es2.t4.stats.expert_stream_layers != m2_all ||
+                es2.t8.stats.expert_stream_layers != m2_all ||
+                es2.batch4.stats.expert_stream_layers != m2_all) {
+                std::fprintf(stderr,
+                             "[FAIL] moe_expert_stream counters unexpected: es0=%llu es1=[%llu,%llu,%llu,%llu,%llu,%llu] es2=[%llu,%llu,%llu]\n",
+                             (unsigned long long)es0_a.batch4.stats.expert_stream_layers,
+                             (unsigned long long)es1.t1.stats.expert_stream_layers,
+                             (unsigned long long)es1.t2.stats.expert_stream_layers,
+                             (unsigned long long)es1.t3.stats.expert_stream_layers,
+                             (unsigned long long)es1.t4.stats.expert_stream_layers,
+                             (unsigned long long)es1.t8.stats.expert_stream_layers,
+                             (unsigned long long)es1.batch4.stats.expert_stream_layers,
+                             (unsigned long long)es2.t1.stats.expert_stream_layers,
+                             (unsigned long long)es2.t2.stats.expert_stream_layers,
+                             (unsigned long long)es2.batch4.stats.expert_stream_layers);
+                es_ok = false;
+            }
+
+            auto check_es_run = [&](const EngineRun& er, const char* mode_tag) {
+                if (er.t1.logits.size() != es0_a.t1.logits.size() ||
+                    std::memcmp(er.t1.logits.data(), es0_a.t1.logits.data(), er.t1.logits.size() * sizeof(float)) != 0) {
+                    float ref_abs = 0.0f;
+                    const float md = max_abs_diff(er.t1.logits, es0_a.t1.logits, ref_abs);
+                    std::fprintf(stderr, "[FAIL] moe_expert_stream %s T=1 not bit-identical (max_diff=%g)\n", mode_tag, md);
+                    es_ok = false;
+                }
+                es_ok &= check_counters(er.t1, es0_a.t1, mode_tag);
+                auto check_es_multi = [&](const StepSnap& nw, const StepSnap& oa, const StepSnap& ob, const char* tag) {
+                    float ref_abs = 0.0f, jitter_abs = 0.0f;
+                    const float jitter = max_abs_diff(oa.logits, ob.logits, jitter_abs);
+                    const float diff   = max_abs_diff(nw.logits, oa.logits, ref_abs);
+                    const float tol    = std::max(jitter * 2.0f, 16.0f * std::numeric_limits<float>::epsilon() * std::max(1.0f, ref_abs));
+                    if (!(diff <= tol)) {
+                        std::fprintf(stderr, "[FAIL] moe_expert_stream %s %s diff=%g > tol=%g (jitter=%g)\n",
+                                     mode_tag, tag, diff, tol, jitter);
+                        es_ok = false;
+                    }
+                    es_ok &= check_counters(nw, oa, tag);
+                };
+                check_es_multi(er.t2, es0_a.t2, es0_b.t2, "T=2");
+                check_es_multi(er.t3, es0_a.t3, es0_b.t3, "T=3");
+                check_es_multi(er.t4, es0_a.t4, es0_b.t4, "T=4");
+                check_es_multi(er.t8, es0_a.t8, es0_b.t8, "T=8");
+                for (int s = 0; s < 4; ++s) {
+                    float ref_abs = 0.0f, jitter_abs = 0.0f;
+                    const float jitter = max_abs_diff(es0_a.batch4_logits[(size_t)s], es0_b.batch4_logits[(size_t)s], jitter_abs);
+                    const float diff   = max_abs_diff(er.batch4_logits[(size_t)s], es0_a.batch4_logits[(size_t)s], ref_abs);
+                    const float tol    = std::max(jitter * 2.0f, 16.0f * std::numeric_limits<float>::epsilon() * std::max(1.0f, ref_abs));
+                    if (!(diff <= tol)) {
+                        std::fprintf(stderr, "[FAIL] moe_expert_stream %s batch4 slot=%d diff=%g > tol=%g\n",
+                                     mode_tag, s, diff, tol);
+                        es_ok = false;
+                    }
+                }
+                es_ok &= check_counters(er.batch4, es0_a.batch4, "batch4");
+            };
+            check_es_run(es1, "mode=1");
+            check_es_run(es2, "mode=2");
+            check_es_run(es1r, "mode=1 router delayed");
+        }
+    }
+    std::printf("[%s] GPU MoE expert stream overlap (mode 0 vs 1/2, T=1..4 + batch4 + delay check)\n",
+                es_ok ? "PASS" : "FAIL");
+    ok &= es_ok;
 
     std::error_code ec;
     std::filesystem::remove(mp, ec);
@@ -8836,7 +8950,7 @@ static bool test_tq_batched_t1_parity_and_bench() {
     }
 
     auto run_case = [&](int n_tasks, const std::vector<int>& exp_ids, const std::vector<float>& wts,
-                        bool had_w1, bool had_w2, const char* tag, int null_task = -1) {
+                        bool had_w1, bool had_w2, const char* tag, int null_task = -1, int expect_tex = -1) {
         if (!ok) return;
         std::vector<const uint8_t*> p1((size_t)n_tasks), p2((size_t)n_tasks);
         std::vector<int32_t> tok((size_t)n_tasks, 0);
@@ -8869,6 +8983,7 @@ static bool test_tq_batched_t1_parity_and_bench() {
             chk(cudaMemcpy(d_wt + null_task, &w, sizeof(w), cudaMemcpyHostToDevice), "h2d null wt");
         }
         const uint64_t launches0 = nc_tq_batched_t1_launches();
+        const uint64_t tex0 = nc_tq_tex_launches();
 
         nc_tq_experts_gpu_batched(d_lat, 1, d_p1, d_p2, d_tok, d_wt,
                                   d_lat_q8, d_inter_new, d_acc_new,
@@ -8881,6 +8996,17 @@ static bool test_tq_batched_t1_parity_and_bench() {
             std::fprintf(stderr, "[FAIL] test_tq_batched_t1: the single-token kernels did not run (%s)\n", tag);
             ok = false;
         }
+        if (expect_tex >= 0) {
+            const uint64_t dtex = nc_tq_tex_launches() - tex0;
+            if ((expect_tex == 0 && dtex != 0) || (expect_tex == 1 && dtex != 1)) {
+                std::fprintf(stderr, "[FAIL] test_tq_batched_t1: unexpected tex launch delta=%llu want=%d (%s)\n",
+                             (unsigned long long)dtex, expect_tex, tag);
+                ok = false;
+            }
+        }
+#else
+        (void)tex0;
+        (void)expect_tex;
 #endif
         chk(cudaDeviceSynchronize(), "sync");
         if (!ok) return;
@@ -8947,10 +9073,15 @@ static bool test_tq_batched_t1_parity_and_bench() {
     run_case(3, {0, 1, 2}, {0.3f, 0.4f, 0.5f}, false, false, "missing_expert", 1);
     {
         struct TexReset { ~TexReset() { nc_tq_set_tex_override(-1); } } tex_reset;
+        const char* tex_env = std::getenv("STRATA_NC_TQ_TEX");
+        const bool env_forces_tex = (tex_env && tex_env[0] == '1' && tex_env[1] == '\0');
+        nc_tq_set_tex_override(-1);
+        run_case(10, {0,1,2,3,4,5,6,7,8,9}, std::vector<float>(10, 0.3f), true, true, "default_t1", -1, env_forces_tex ? 1 : 0);
         nc_tq_set_tex_override(1);
         all_alone("tex_alone");
-        run_case(10, {0,1,2,3,4,5,6,7,8,9}, std::vector<float>(10, 0.3f), true, true, "tex_had");
+        run_case(10, {0,1,2,3,4,5,6,7,8,9}, std::vector<float>(10, 0.3f), true, true, "tex_had", -1, 1);
         nc_tq_set_tex_override(0);
+        run_case(10, {0,1,2,3,4,5,6,7,8,9}, std::vector<float>(10, 0.3f), true, true, "tex_off", -1, 0);
         for (NcQuantType q : {NcQuantType::TQK6, NcQuantType::TQK7}) {
             qt = q;
             w1u = (size_t)I * nc_qtype_row_bytes(q, L);

@@ -388,6 +388,13 @@ struct alignas(16) GpuGroupPacket {
     float          weights[MAX_TASKS];
 };
 
+#if !defined(STRATA_USE_HIP)
+static __global__ void k_nc_debug_spin_cycles(uint64_t cycles) {
+    const uint64_t t0 = clock64();
+    while ((uint64_t)(clock64() - t0) < cycles) {}
+}
+#endif
+
 struct GpuCtx {
     static constexpr int PROMO_RING    = 8;
     static constexpr int SINGLE_D2H_MAX_T = NC_KQUANT_GEMV_MAX_M;
@@ -395,12 +402,18 @@ struct GpuCtx {
     static constexpr int GROUP_PKT_RING = 32;
     static constexpr int CPU_OUT_RING  = 4;
     static constexpr int IDX_TILE      = 32;
+    static constexpr int GPU_ROUTE_MAX_T = 8;
     int dev_id = 0;
     int sm_version = 80;
     bool has_bf16_tc = true;
     std::string dev_name;
     cudaStream_t stream = nullptr;
     cudaStream_t copy_stream = nullptr;
+    cudaStream_t expert_stream = nullptr;
+    cudaEvent_t  ev_expert_ready = nullptr;
+    cudaEvent_t  ev_expert_done = nullptr;
+    bool         expert_stream_pending = false;
+    int          expert_stream_mode = 0;  // 0: off, 1: all T, 2: T == 1 only
     cublasHandle_t cublas = nullptr;
     std::vector<void*> allocs;
 
@@ -413,6 +426,8 @@ struct GpuCtx {
     uint8_t*       d_moe_lat_q8 = nullptr;   // MoE latent Q8_1 activation scratch
     uint8_t*       d_moe_glat_q8 = nullptr;  // MoE grouped latent Q8_1 scratch (prefill)
     uint8_t*       d_moe_inter_q8 = nullptr; // MoE intermediate Q8_1 scratch
+    uint8_t*       d_exp_glat_q8 = nullptr;  // dedicated MoE grouped latent Q8_1 scratch for expert_stream (T <= 8)
+    uint8_t*       d_exp_inter_q8 = nullptr; // dedicated MoE intermediate Q8_1 scratch for expert_stream (T <= 8)
     std::unordered_map<int, float*> d_had_signs; // Prism Hadamard explicit sign vectors (width -> device float*)
     const float* had_signs_for(int width) const {
         auto it = d_had_signs.find(width);
@@ -640,6 +655,7 @@ struct GpuCtx {
     void free_all() {
         cudaSetDevice(dev_id);
         if (copy_stream) cudaStreamSynchronize(copy_stream);
+        if (expert_stream) { cudaStreamSynchronize(expert_stream); expert_stream_pending = false; }
         if (stream) cudaStreamSynchronize(stream);
         for (int i = 0; i < PROMO_RING; ++i) {
             if (promo_ring_ev[i]) { cudaEventDestroy(promo_ring_ev[i]); promo_ring_ev[i] = nullptr; }
@@ -680,11 +696,15 @@ struct GpuCtx {
         // per-slot d_rb_desc freed in NcEngine::unload()
         if (ev_router) { cudaEventDestroy(ev_router); ev_router = nullptr; }
         if (ev_h2d_groups) { cudaEventDestroy(ev_h2d_groups); ev_h2d_groups = nullptr; }
+        if (ev_expert_ready) { cudaEventDestroy(ev_expert_ready); ev_expert_ready = nullptr; }
+        if (ev_expert_done) { cudaEventDestroy(ev_expert_done); ev_expert_done = nullptr; }
         h2d_groups_pending = false;
+        expert_stream_pending = false;
         for (int b = 0; b < 2; ++b) {
             if (ev_emb_h2d[b]) { cudaEventDestroy(ev_emb_h2d[b]); ev_emb_h2d[b] = nullptr; }
         }
         if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
+        if (expert_stream) { cudaStreamDestroy(expert_stream); expert_stream = nullptr; }
         if (copy_stream) { cudaStreamDestroy(copy_stream); copy_stream = nullptr; }
         if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
     }
@@ -840,6 +860,7 @@ struct NcEngine::Impl {
     bool defer_final_sync = false;  // MTP verify: forward_tokens leaves the last stream sync to the caller
     bool gpu_route_on = false;
     bool elastic_resize_in_progress = false;
+    int  debug_expert_stream_delay_ms = 0;
 
     static bool init_moe_gpu_route_table(GpuCtx& g, MoeLayerWeights& m, std::string& err) {
         const size_t E = m.expert_to_slot.size();
@@ -915,14 +936,18 @@ struct NcEngine::Impl {
     }
 
     static void discard_pending_route_ids(GpuCtx& g) {
-        if (g.pending_route_ids.empty()) return;
-        if (g.stream) {
-            int prev_dev = -1;
-            cudaGetDevice(&prev_dev);
-            cudaSetDevice(g.dev_id);
-            cudaStreamSynchronize(g.stream);
-            if (prev_dev >= 0 && prev_dev != g.dev_id) cudaSetDevice(prev_dev);
+        if (g.pending_route_ids.empty() && !g.expert_stream_pending) return;
+        int prev_dev = -1;
+        cudaGetDevice(&prev_dev);
+        cudaSetDevice(g.dev_id);
+        if (g.expert_stream_pending && g.expert_stream) {
+            cudaStreamSynchronize(g.expert_stream);
+            g.expert_stream_pending = false;
         }
+        if (!g.pending_route_ids.empty() && g.stream) {
+            cudaStreamSynchronize(g.stream);
+        }
+        if (prev_dev >= 0 && prev_dev != g.dev_id) cudaSetDevice(prev_dev);
         g.pending_route_ids.clear();
     }
 
@@ -1394,6 +1419,10 @@ struct NcEngine::Impl {
     static void drain_elastic_gpu(GpuCtx& g) {
         cudaSetDevice(g.dev_id);
         cudaStreamSynchronize(g.stream);
+        if (g.expert_stream) {
+            cudaStreamSynchronize(g.expert_stream);
+            g.expert_stream_pending = false;
+        }
         if (g.copy_stream) cudaStreamSynchronize(g.copy_stream);
         for (MoeLayerWeights* mp : g.elastic_moes) {
             if (mp->promo_in_flight) {
@@ -3719,9 +3748,56 @@ struct NcEngine::Impl {
                !m.promo_in_flight &&
                m.vram_resident_count == E &&
                E > 0 &&
-               T >= 1 && T <= 8 &&
+               T >= 1 && T <= GpuCtx::GPU_ROUTE_MAX_T &&
                K > 0 && T * K <= GpuCtx::ROUTE_IDS_MAX_ELEMS;
 #endif
+    }
+
+    static bool use_expert_stream(const GpuCtx& g, int T) noexcept {
+#if defined(STRATA_USE_HIP)
+        (void)g; (void)T;
+        return false;
+#else
+        if (!g.expert_stream || !g.ev_expert_ready || !g.ev_expert_done) return false;
+        if (!g.d_exp_glat_q8 || !g.d_exp_inter_q8) return false;
+        if (g.expert_stream_mode == 1) return true;
+        if (g.expert_stream_mode == 2) return T == 1;
+        return false;
+#endif
+    }
+
+    // Test only: positive = delay the experts, negative = delay the router before them (each side of a missing wait).
+    void debug_expert_stream_delay(const GpuCtx& g, int delay_ms, cudaStream_t s) const {
+#if !defined(STRATA_USE_HIP)
+        if (delay_ms <= 0) return;
+        int khz = 0;
+        (void)cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, g.dev_id);
+        k_nc_debug_spin_cycles<<<1, 1, 0, s>>>((uint64_t)delay_ms * (uint64_t)std::max(khz, 100000));
+#endif
+    }
+
+    static void launch_tq_experts_gpu_route(GpuCtx& g, const MoeLayerWeights& m, const NcConfig& cfg,
+                                            int T, uint8_t* glat_q8, uint8_t* inter_q8, cudaStream_t s) {
+        const int L = cfg.expert_latent_dim;
+        const int I = cfg.expert_hidden_dim;
+        const int K = cfg.num_experts_per_tok;
+        if (T == 1) {
+            m.tq_dispatch.batched(
+                g.d_latent_in, 1,
+                g.d_w1_ptrs, g.d_w2_ptrs, g.d_task_tok, g.d_task_wt,
+                g.d_moe_lat_q8, inter_q8, g.d_latent_accum,
+                K, L, I, cfg.clamp_scale,
+                m.had_w1, m.d_had_w1_signs, m.had_w2, m.d_had_w2_signs, s);
+        } else {
+            const int max_tasks = T * K;
+            m.tq_dispatch.grouped_dyn(
+                g.d_latent_in, T,
+                g.d_groups, max_tasks, max_tasks,
+                g.d_task_tok, g.d_task_wt,
+                g.d_moe_lat_q8, glat_q8, inter_q8, g.d_latent_accum,
+                L, I, cfg.clamp_scale,
+                m.had_w1, m.d_had_w1_signs, m.had_w2, m.d_had_w2_signs, s);
+        }
     }
 
     // GPU-side MoE routing phase 1 (zero host sync, skips latent bf16->f32 and latent D2H):
@@ -3738,6 +3814,7 @@ struct NcEngine::Impl {
             drain_pending_route_ids(g, stats);
         }
 
+        debug_expert_stream_delay(g, -debug_expert_stream_delay_ms, g.stream);
         nc_linear_f32(g.cublas, shortcut_in, m.gate, g.d_router_logits, T, g.d_fp8_deq, g.stream, shortcut_q8, g.d_act_q8, g.fp8_deq_elems);
         if (T == 1) {
             nc_moe_router_topk_t1_tasks(g.d_router_logits, m.router_biases, g.d_topk_ids, g.d_topk_wts,
@@ -3764,31 +3841,28 @@ struct NcEngine::Impl {
         }
         stats.gpu_route_layers++;
         cudaMemsetAsync(g.d_latent_accum, 0, (size_t)T * L * sizeof(float), g.stream);
+#if !defined(STRATA_USE_HIP)
+        if (use_expert_stream(g, T)) {
+            cudaEventRecord(g.ev_expert_ready, g.stream);
+            cudaStreamWaitEvent(g.expert_stream, g.ev_expert_ready, 0);
+            debug_expert_stream_delay(g, debug_expert_stream_delay_ms, g.expert_stream);
+            launch_tq_experts_gpu_route(g, m, cfg, T, g.d_exp_glat_q8, g.d_exp_inter_q8, g.expert_stream);
+            cudaEventRecord(g.ev_expert_done, g.expert_stream);
+            g.expert_stream_pending = true;
+            stats.expert_stream_layers++;
+        }
+#endif
     }
 
     // GPU-side MoE routing phase 2: run TQ2_T experts from device-built task/group arrays + latent norm + up_proj.
     void finish_moe_gpu_route(GpuCtx& g, const MoeLayerWeights& m, const NcConfig& cfg,
                               __nv_bfloat16* routed_out, int T) {
         const int L = cfg.expert_latent_dim;
-        const int I = cfg.expert_hidden_dim;
-        const int K = cfg.num_experts_per_tok;
-
-        if (T == 1) {
-            m.tq_dispatch.batched(
-                g.d_latent_in, 1,
-                g.d_w1_ptrs, g.d_w2_ptrs, g.d_task_tok, g.d_task_wt,
-                g.d_moe_lat_q8, g.d_moe_inter_q8, g.d_latent_accum,
-                K, L, I, cfg.clamp_scale,
-                m.had_w1, m.d_had_w1_signs, m.had_w2, m.d_had_w2_signs, g.stream);
+        if (g.expert_stream_pending) {
+            cudaStreamWaitEvent(g.stream, g.ev_expert_done, 0);
+            g.expert_stream_pending = false;
         } else {
-            const int max_tasks = T * K;
-            m.tq_dispatch.grouped_dyn(
-                g.d_latent_in, T,
-                g.d_groups, max_tasks, max_tasks,
-                g.d_task_tok, g.d_task_wt,
-                g.d_moe_lat_q8, g.d_moe_glat_q8, g.d_moe_inter_q8, g.d_latent_accum,
-                L, I, cfg.clamp_scale,
-                m.had_w1, m.d_had_w1_signs, m.had_w2, m.d_had_w2_signs, g.stream);
+            launch_tq_experts_gpu_route(g, m, cfg, T, g.d_moe_glat_q8, g.d_moe_inter_q8, g.stream);
         }
 
         uint8_t* lat_q8 = (T <= NC_KQUANT_GEMV_MAX_M && nc_qtype_is_kquant(m.up_proj.qtype)) ? g.d_act_q8 : nullptr;
@@ -5044,7 +5118,11 @@ void NcEngine::unload() {
     impl_->eprof_path.clear();
     impl_->eprof_counts.clear();
     for (auto& g : impl_->gpus) {
-        if (g.copy_stream) { cudaSetDevice(g.dev_id); cudaStreamSynchronize(g.copy_stream); }
+        if (g.copy_stream || g.expert_stream) {
+            cudaSetDevice(g.dev_id);
+            if (g.copy_stream) cudaStreamSynchronize(g.copy_stream);
+            if (g.expert_stream) { cudaStreamSynchronize(g.expert_stream); g.expert_stream_pending = false; }
+        }
     }
     for (auto& bw : impl_->blocks) {
         if (bw.moe.promo_ev) {
@@ -5452,6 +5530,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         free_vram[(size_t)i] = fb;
         NC_CUDA_CHECK(cudaStreamCreate(&g.stream));
         NC_CUDA_CHECK(cudaStreamCreateWithFlags(&g.copy_stream, cudaStreamNonBlocking));
+#if !defined(STRATA_USE_HIP)
+        NC_CUDA_CHECK(cudaStreamCreateWithFlags(&g.expert_stream, cudaStreamNonBlocking));
+#endif
         if (cublasCreate(&g.cublas) != CUBLAS_STATUS_SUCCESS) { err = "cublasCreate failed"; return false; }
         cublasSetMathMode(g.cublas, CUBLAS_DEFAULT_MATH);
         g.gpu_buckets.resize((size_t)cfg_.num_experts);
@@ -5826,6 +5907,11 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             const int max_act_k = std::max({2 * H, cfg_.hidden_dim, I, cfg_.n_heads * cfg_.head_dim, cfg_.gdp_o_dim()});
             if (!(g.d_act_q8       = g.dev_alloc<uint8_t>((size_t)NC_KQUANT_GEMV_MAX_M * nc_act_img_col_bytes(max_act_k), err))) return false;
             if (!(g.d_moe_lat_q8   = g.dev_alloc<uint8_t>((size_t)Tmax * nc_act_img_col_bytes(L), err))) return false;
+            const int exp_t = std::min(Tmax, GpuCtx::GPU_ROUTE_MAX_T);
+            if (exp_t > 0 && K > 0 && L > 0 && I > 0) {
+                if (!(g.d_exp_glat_q8  = g.dev_alloc<uint8_t>((size_t)exp_t * (size_t)K * nc_act_img_col_bytes(L), err))) return false;
+                if (!(g.d_exp_inter_q8 = g.dev_alloc<uint8_t>((size_t)exp_t * (size_t)K * nc_act_img_col_bytes(I), err))) return false;
+            }
             if (impl_->hadamard.active && impl_->hadamard.explicit_signs) {
                 for (const auto& kv : impl_->hadamard.signs_by_width) {
                     float* dp = g.dev_alloc<float>(kv.second.size(), err);
@@ -5862,6 +5948,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         NC_CUDA_CHECK(cudaMallocHost(&g.h_group_pkt, (size_t)GpuCtx::GROUP_PKT_RING * sizeof(GpuGroupPacket)));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_router, cudaEventDisableTiming));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_h2d_groups, cudaEventDisableTiming));
+#if !defined(STRATA_USE_HIP)
+        NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_expert_ready, cudaEventDisableTiming));
+        NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_expert_done, cudaEventDisableTiming));
+#endif
         for (int b = 0; b < 2; ++b) {
             NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_emb_h2d[b], cudaEventDisableTiming));
         }
@@ -5878,10 +5968,22 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
 #if defined(STRATA_USE_HIP)
     impl_->gpu_route_on = false;
+    for (auto& g : impl_->gpus) g.expert_stream_mode = 0;
 #else
     {
         const char* v = std::getenv("STRATA_NC_GPU_ROUTE");
         impl_->gpu_route_on = !(v && v[0] == '0' && v[1] == '\0');
+    }
+    {
+        const char* v = std::getenv("STRATA_NC_EXPERT_STREAM");
+        int env_mode = -1;
+        if (v && v[0] == '0' && v[1] == '\0') env_mode = 0;
+        else if (v && v[0] == '1' && v[1] == '\0') env_mode = 1;
+        else if (v && v[0] == '2' && v[1] == '\0') env_mode = 2;
+        for (auto& g : impl_->gpus) {
+            g.expert_stream_mode = (env_mode >= 0) ? env_mode
+                                                   : ((g.sm_version >= 75 && g.sm_version <= 79) ? 1 : 0);
+        }
     }
 #endif
     impl_->blocks.resize((size_t)n_blocks);
@@ -6841,6 +6943,23 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             return false;
         }
     }
+#if !defined(STRATA_USE_HIP)
+    for (int gi = 0; gi < n_gpus; ++gi) {
+        bool has_tq_moe = (impl_->mtp.loaded && impl_->mtp.gpu_slot == gi && impl_->mtp.moe.is_tq2_t);
+        if (!has_tq_moe) {
+            for (const auto& bw : impl_->blocks) {
+                if (bw.gpu_slot == gi && bw.spec.ffn == FfnKind::MOE && bw.moe.is_tq2_t) {
+                    has_tq_moe = true;
+                    break;
+                }
+            }
+        }
+        if (has_tq_moe) {
+            NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[(size_t)gi].dev_id));
+            nc_tq_warm_tex(impl_->gpus[(size_t)gi].stream);
+        }
+    }
+#endif
     for (int s = 0; s < opts.max_slots; ++s) reset_slot(s);
     impl_->drafter_configured = impl_->mtp.loaded || (opts_.lookup_min_match > 0);
 
@@ -7118,6 +7237,10 @@ void NcEngine::reset_slot(int slot) {
     for (auto& g : impl_->gpus) {
         cudaSetDevice(g.dev_id);
         cudaStreamSynchronize(g.stream);
+        if (g.expert_stream) {
+            cudaStreamSynchronize(g.expert_stream);
+            g.expert_stream_pending = false;
+        }
     }
     impl_->shrink_kv_host_pinned_slot(sl, 0, /*force_exact=*/true);
 }
@@ -7303,6 +7426,11 @@ uint64_t NcEngine::debug_kv_pinned_bytes(int slot) const {
 int NcEngine::debug_slot_mtp_pos(int slot) const {
     if (!impl_ || slot < 0 || slot >= (int)impl_->slots.size()) return -1;
     return impl_->slots[(size_t)slot].mtp_pos;
+}
+
+void NcEngine::debug_set_expert_stream_delay_ms(int delay_ms) {
+    if (!impl_) return;
+    impl_->debug_expert_stream_delay_ms = delay_ms;
 }
 
 void NcEngine::debug_set_kv_register_fail_pos(int slot, int fail_pos, int fail_layer) {
@@ -7604,6 +7732,10 @@ bool NcEngine::debug_evict_moe_expert(int block_idx, int expert_id, std::string&
     auto& g = impl_->gpus[(size_t)bw.gpu_slot];
     NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
     NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
+    if (g.expert_stream) {
+        NC_CUDA_CHECK(cudaStreamSynchronize(g.expert_stream));
+        g.expert_stream_pending = false;
+    }
     Impl::drain_pending_route_ids(g, stats_);
     const int slot = m.expert_to_slot[(size_t)expert_id];
     if (slot < 0) return true;
@@ -9279,6 +9411,7 @@ bool NcEngine::forward_input_pipelined(int slot, const int* token_ids, const uin
         stats_.lru_promotions       += d.lru_promotions;
         stats_.inline_promotions    += d.inline_promotions;
         stats_.gpu_route_layers     += d.gpu_route_layers;
+        stats_.expert_stream_layers += d.expert_stream_layers;
     };
     auto fail_and_reset = [&]() {
         sl.prefix_kv.kv_tokens.clear();
@@ -9961,6 +10094,7 @@ void NcEngine::pipeline_wait_stages(bool& s0_ok, std::string& s0_err, bool& s1_o
         stats_.lru_promotions       += d.lru_promotions;
         stats_.inline_promotions    += d.inline_promotions;
         stats_.gpu_route_layers     += d.gpu_route_layers;
+        stats_.expert_stream_layers += d.expert_stream_layers;
     };
 
     auto invalidate_and_reset_slot = [&](int s) {

@@ -1087,8 +1087,10 @@ void nc_tq_quant_bf16_to_act_img(const __nv_bfloat16* x, uint8_t* act_img,
 namespace {
 
 std::atomic<uint64_t> s_tq_batched_t1_launches{0};
+std::atomic<uint64_t> s_tq_tex_launches{0};
 #if !defined(STRATA_USE_HIP)
 bool nc_tq_tex_enabled(int dev) noexcept;
+bool nc_tq_tex_forced(int dev) noexcept;
 cudaTextureObject_t nc_tq_get_lut_tex(int dev, cudaStream_t stream) noexcept;
 
 // Single-token decode batched W1. Block shapes measured on an RTX 4090 Laptop (sm_89, 10 uncached experts):
@@ -1355,9 +1357,10 @@ void nc_tq_experts_gpu_batched_impl(
         // No shared-memory preference: on an RTX 4090 Laptop the driver's default, 50, 75 and 100 % all give 51 to 55 us per layer.
         int dev = -1;
         if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 32) {
-            if (nc_tq_tex_enabled(dev)) {
+            if (nc_tq_tex_forced(dev)) {
                 const cudaTextureObject_t tex16 = nc_tq_get_lut_tex(dev, stream);
                 if (tex16 != 0) {
+                    s_tq_tex_launches.fetch_add(1, std::memory_order_relaxed);
                     dim3 g1((unsigned)(inter_dim >> 7), gy);
                     k_tq_moe_w1_batched_t1_tex<KB1, 4, 3><<<g1, 128, 0, stream>>>(
                         latent_act_scratch, d_w1_ptrs, d_tok_idx, inter_act_scratch,
@@ -1401,7 +1404,6 @@ void nc_tq_experts_gpu_batched_impl(
 }
 
 std::atomic<uint64_t> s_tq_fast_launches{0};
-std::atomic<uint64_t> s_tq_tex_launches{0};
 std::atomic<int>      s_tq_tex_override{-1};  // -1: env/arch default, 0: off, 1: forced on
 
 #if !defined(STRATA_USE_HIP)
@@ -1546,17 +1548,30 @@ cudaTextureObject_t nc_tq_get_lut_tex(int dev, cudaStream_t stream) noexcept {
     return tq_lut_tex_cache().get(dev, stream);
 }
 
-bool nc_tq_tex_enabled(int dev) noexcept {
-    if (dev < 0 || dev >= 32) return false;
-    const int ov = s_tq_tex_override.load(std::memory_order_relaxed);
-    if (ov == 0) return false;
-    if (ov == 1) return true;
+int nc_tq_tex_env_mode() noexcept {
     static const int env_mode = []() {
         const char* v = std::getenv("STRATA_NC_TQ_TEX");
         if (v && v[0] == '0' && v[1] == '\0') return 0;
         if (v && v[0] == '1' && v[1] == '\0') return 1;
         return -1;
     }();
+    return env_mode;
+}
+
+bool nc_tq_tex_forced(int dev) noexcept {
+    if (dev < 0 || dev >= 32) return false;
+    const int ov = s_tq_tex_override.load(std::memory_order_relaxed);
+    if (ov == 0) return false;
+    if (ov == 1) return true;
+    return nc_tq_tex_env_mode() == 1;
+}
+
+bool nc_tq_tex_enabled(int dev) noexcept {
+    if (dev < 0 || dev >= 32) return false;
+    const int ov = s_tq_tex_override.load(std::memory_order_relaxed);
+    if (ov == 0) return false;
+    if (ov == 1) return true;
+    const int env_mode = nc_tq_tex_env_mode();
     if (env_mode == 0) return false;
     if (env_mode == 1) return true;
     const int sm = nc_device_sm_version(dev);
