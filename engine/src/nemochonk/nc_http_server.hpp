@@ -1300,24 +1300,40 @@ inline int run_openai_http_server_batched(NcEngine& eng,
                         if (job->op_idx < job->prefill_ops.size()) {
                             auto& op = job->prefill_ops[job->op_idx];
                             int pf_step = step_chunk;
+                            bool pf_relay = false;  // two cards, one call for several pieces
                             if (eng.pipeline_active()) {
-                                bool any_decoding = false;
+                                bool any_decoding = false, any_other = !seat_queue.empty();
                                 for (int s = 0; s < n_slots; ++s) {
                                     if (active[(size_t)s] &&
                                         active[(size_t)s]->phase.load(std::memory_order_acquire) == HttpBatchJob::Phase::Decode) {
                                         any_decoding = true;
                                         break;
                                     }
+                                    if (s != pf_slot && active[(size_t)s]) any_other = true;
                                 }
                                 if (!any_decoding) {
                                     const int pf_piece = eng.pipeline_prefill_piece();
-                                    if (pf_piece > 0) pf_step = std::max(step_chunk, 7 * pf_piece);
+                                    if (pf_piece > 0) pf_step = std::max(step_chunk, std::min(7, std::max(2, 7168 / pf_piece)) * pf_piece);
+                                    // Alone: one call for the whole text, so the two cards run empty only once.
+                                    pf_relay = pf_piece > 0;
+                                    if (pf_relay && !any_other) pf_step = op.len;
                                 }
                             }
-                            const int chunk = std::min(op.len - op.off, pf_step);
-                            const bool is_last_chunk_of_op = (op.off + chunk == op.len);
+                            int chunk = std::min(op.len - op.off, pf_step);
+                            bool is_last_chunk_of_op = (op.off + chunk == op.len);
                             const bool is_final_op = (job->op_idx + 1 == job->prefill_ops.size());
-                            const bool is_final = is_last_chunk_of_op && is_final_op;
+                            bool is_final = is_last_chunk_of_op && is_final_op;
+                            const int pf_pos0 = eng.slot_pos(pf_slot);
+                            const std::mt19937_64 rng0 = job->rng;
+                            if (pf_relay) {
+                                // A new request, a cancel or a shutdown ends the call at the next piece.
+                                eng.set_prefill_yield([&]() {
+                                    if (job->cancelled.load(std::memory_order_acquire) ||
+                                        sched.stop.load(std::memory_order_acquire)) return true;
+                                    std::lock_guard<std::mutex> lk(sched.mu);
+                                    return !sched.pending.empty();
+                                });
+                            }
 
                             std::string err;
                             int next_id = 0;
@@ -1341,6 +1357,15 @@ inline int run_openai_http_server_batched(NcEngine& eng,
                             } else {
                                 ok = eng.forward_tokens_slot(
                                     pf_slot, op.ids.data() + op.off, chunk, false, nullptr, nullptr, err);
+                            }
+                            if (pf_relay) {
+                                eng.set_prefill_yield({});
+                                const int got = eng.slot_pos(pf_slot) - pf_pos0;
+                                if (ok && got < chunk) {
+                                    chunk = got;
+                                    is_last_chunk_of_op = is_final = false;
+                                    job->rng = rng0;  // the token drawn there is void; keep seeded answers repeatable
+                                }
                             }
 
                             if (!ok) {
@@ -1405,11 +1430,16 @@ inline int run_openai_http_server_batched(NcEngine& eng,
             if (!mtp_slots.empty()) {
                 std::vector<NcMtpBatchSlot> mb(mtp_slots.size());
                 std::vector<NcSamplingParams> sps(mtp_slots.size());
+                std::vector<NcEmitFilter> filters(mtp_slots.size());
                 for (size_t i = 0; i < mtp_slots.size(); ++i) {
                     auto& job = active[(size_t)mtp_slots[i]];
                     mb[i].slot = mtp_slots[i];
                     mb[i].last_token = job->last_token;
                     mb[i].depth = opts.mtp_depth;
+                    filters[i].fn = [lim = &job->think_limit](int tid) { return lim->next(tid); };
+                    filters[i].stop_id = TekkenTokenizer::ID_EOS;
+                    filters[i].left = job->max_tokens - job->gen_tokens;
+                    mb[i].filter = &filters[i];
                     if (job->temp > 0.0f) {
                         sps[i] = NcSamplingParams{job->temp, job->top_p, job->min_p, job->top_k};
                         mb[i].sp = &sps[i];
@@ -1746,7 +1776,7 @@ inline int run_openai_http_server_batched(NcEngine& eng,
             think_budget = tb2->as_int(think_budget);
             if (think_budget <= 0) req_disable_think_limit = true;
         }
-        const bool disable_think_limit = req_disable_think_limit || opts.load_mtp || opts.lookup_min_match > 0;
+        const bool disable_think_limit = req_disable_think_limit;
         if (disable_think_limit || think_budget < 0) think_budget = 0;
         const auto* revisit_stages = disable_think_limit ? nullptr : &scfg.think_revisit_stages;
         const auto* revisit_phrases = scfg.think_revisit_phrases.empty() ? nullptr : &scfg.think_revisit_phrases;
@@ -2973,22 +3003,24 @@ inline int run_openai_http_server(NcEngine& eng,
             return gen_cnt < max_tokens;
         };
 
-        const bool disable_think_limit = req_disable_think_limit || pl.mtp_loaded || opts.lookup_min_match > 0;
+        const bool disable_think_limit = req_disable_think_limit;
         const int eff_think_budget = disable_think_limit ? 0 : think_budget;
         const auto* revisit_stages = disable_think_limit ? nullptr : &scfg.think_revisit_stages;
         const auto* revisit_phrases = scfg.think_revisit_phrases.empty() ? nullptr : &scfg.think_revisit_phrases;
         NcThinkLimit think_limit(eff_think_budget, scfg.think_nudge, &tok,
                                  &scfg.think_nudge_ids, &scfg.think_end_ids,
                                  revisit_stages, scfg.think_revisit_count, revisit_phrases);
+        NcEmitFilter emit_filter{[&](int tid) { return think_limit.next(tid); }, TekkenTokenizer::ID_EOS};
         next_id = think_limit.next(next_id);
         while (client_alive && gen_cnt < max_tokens) {
             if (!consume_token(next_id)) break;
             if ((pl.mtp_loaded || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
                 std::vector<int> step_toks;
+                emit_filter.left = max_tokens - gen_cnt;
                 const bool step_ok = temp <= 0.0f
-                    ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
+                    ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err, &emit_filter)
                     : eng.step_mtp_sample(next_id, opts.mtp_depth, NcSamplingParams{temp, top_p, min_p, top_k}, rng,
-                                          step_toks, err);
+                                          step_toks, err, &emit_filter);
                 if (!step_ok) {
                     std::fprintf(stderr, "[nc-http] MTP step error: %s\n", err.c_str());
                     break;

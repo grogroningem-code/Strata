@@ -361,6 +361,35 @@ inline int nc_spec_accept_or_resample_q(const NcSamplingDist& p, const NcSamplin
     return last;
 }
 
+// Sees every token a drafting step emits, in order and exactly once, and may replace it (the server's thinking
+// limiter writes its reminders this way). A replaced token ends the chain unless it equals the draft at that position,
+// so the model state never holds a token the caller did not emit.
+struct NcEmitFilter {
+    std::function<int(int)> fn;
+    int stop_id = -1;        // end-of-text token: the caller drops what follows it in the same step
+    int left = std::numeric_limits<int>::max();  // tokens the caller still takes; fn doesn't see the ones after them
+    bool replaced = false;   // set when fn changed a token; the drafting step resets it
+
+    int operator()(int tid) {
+        if (!fn || left <= 0) return tid;
+        const int out = fn(tid);
+        left = (out == stop_id) ? 0 : left - 1;
+        if (out != tid) replaced = true;
+        return out;
+    }
+};
+
+// Greedy counterpart of nc_spec_verify_drafts: targets[i] is the model's best token after drafts[0..i).
+inline int nc_greedy_verify_drafts(const std::vector<int>& drafts, const int32_t* targets,
+                                   std::vector<int>& out_tokens, NcEmitFilter* filter = nullptr) {
+    for (size_t i = 0; i <= drafts.size(); ++i) {
+        const int tid = filter ? (*filter)((int)targets[i]) : (int)targets[i];
+        out_tokens.push_back(tid);
+        if (i == drafts.size() || tid != drafts[i]) return (int)i;
+    }
+    return (int)drafts.size();
+}
+
 // Verifies a chain of drafts by speculative sampling. When draft_dists is non-null and has an entry for position i,
 // verifies against that draft distribution q; otherwise treats drafts[i] as a deterministic (one-hot) draft.
 // target_logits(i) returns the target model's logits (V floats) for the position that follows drafts[0..i), for
@@ -369,7 +398,8 @@ inline int nc_spec_accept_or_resample_q(const NcSamplingDist& p, const NcSamplin
 template <class TargetLogitsFn>
 inline int nc_spec_verify_drafts(const std::vector<int>& drafts, const std::vector<NcSamplingDist>* draft_dists,
                                  int V, const NcSamplingParams& sp,
-                                 TargetLogitsFn&& target_logits, std::mt19937_64& rng, std::vector<int>& out_tokens) {
+                                 TargetLogitsFn&& target_logits, std::mt19937_64& rng, std::vector<int>& out_tokens,
+                                 NcEmitFilter* filter = nullptr) {
     NcSamplingDist d;
     int accepted = 0;
     for (size_t i = 0; i < drafts.size(); ++i) {
@@ -382,6 +412,10 @@ inline int nc_spec_verify_drafts(const std::vector<int>& drafts, const std::vect
         } else {
             out_tokens.push_back(nc_spec_accept_or_resample(d, drafts[i], rng, ok));
         }
+        if (filter) {
+            out_tokens.back() = (*filter)(out_tokens.back());
+            ok = (out_tokens.back() == drafts[i]);
+        }
         if (!ok) return accepted;
         ++accepted;
     }
@@ -389,6 +423,7 @@ inline int nc_spec_verify_drafts(const std::vector<int>& drafts, const std::vect
     if (!lg) return -1;
     nc_sampling_dist(lg, V, sp, d);
     out_tokens.push_back(nc_sample_dist(d, rng));
+    if (filter) out_tokens.back() = (*filter)(out_tokens.back());
     return accepted;
 }
 

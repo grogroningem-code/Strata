@@ -2005,6 +2005,7 @@ struct NcEngine::Impl {
         bool fallback_logged = false;
         int max_rows = 0;
         int pf_piece_rows = 0;
+        std::function<bool()> pf_yield;  // set_prefill_yield
         size_t extra_vram_g1_bytes = 0;
 
         float*   d_streams[2] = {};      // [max(max_rows, pf_piece_rows) * R * H] on GPU1 ([0] aliases g1.d_streams)
@@ -7571,7 +7572,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             auto& g1 = impl_->gpus[1];
             auto& ps = impl_->pipe;
             ps.max_rows = std::max(1, std::min(opts_.max_chunk, (opts_.max_slots + 1) / 2));
-            ps.pf_piece_rows = std::max(1, std::min(1024, opts_.max_chunk));
+            const char* piece_env = std::getenv("STRATA_NC_PIPE_PIECE");
+            const int piece_want = piece_env ? std::atoi(piece_env) : 0;
+            ps.pf_piece_rows = std::max(1, std::min(piece_want > 0 ? piece_want : 2048, opts_.max_chunk));
             const int stream_rows = std::max(ps.max_rows, ps.pf_piece_rows);
             const size_t stream_elems = (size_t)stream_rows * (size_t)R * (size_t)H;
             const size_t logits_elems = (size_t)ps.max_rows * (size_t)cfg_.vocab_size;
@@ -9835,6 +9838,10 @@ int NcEngine::pipeline_max_rows() const {
     return (impl_ && impl_->pipe.eligible) ? impl_->pipe.max_rows : 0;
 }
 
+void NcEngine::set_prefill_yield(std::function<bool()> fn) {
+    if (impl_) impl_->pipe.pf_yield = std::move(fn);
+}
+
 int NcEngine::pipeline_prefill_piece() const {
     return (impl_ && impl_->pipe.eligible) ? impl_->pipe.pf_piece_rows : 0;
 }
@@ -9982,7 +9989,6 @@ bool NcEngine::forward_input_pipelined(int slot, const int* token_ids, const uin
     if (!impl_->ensure_kv_mapped_slot(sl, base_pos + T, cfg_, opts_, stats_, err)) return false;
     impl_->sync_emb_stage(0);
     impl_->sync_emb_stage(1);
-    sl.prefix_kv.on_trunk_write(base_pos, token_ids, T, sl.checkpoints);
 
     std::vector<int> p_off;
     std::vector<int> p_len;
@@ -9992,7 +9998,7 @@ bool NcEngine::forward_input_pipelined(int slot, const int* token_ids, const uin
         p_off.push_back(off);
         p_len.push_back(std::min(P, T - off));
     }
-    const int n_pieces = (int)p_off.size();
+    int n_pieces = (int)p_off.size();   // shrinks when pf_yield ends the read early
     auto stage_piece = [&](int k) {
         const int buf = k & 1;
         const int off = p_off[(size_t)k];
@@ -10028,6 +10034,10 @@ bool NcEngine::forward_input_pipelined(int slot, const int* token_ids, const uin
     };
 
     for (int tick = 0; tick <= n_pieces; ++tick) {
+        if (tick > 0 && tick < n_pieces && ps.pf_yield && ps.pf_yield()) {
+            n_pieces = tick;   // card 1 still finishes the piece card 0 has done
+            T = p_off[(size_t)(tick - 1)] + p_len[(size_t)(tick - 1)];
+        }
         const bool run_s0 = (tick < n_pieces);
         const bool run_s1 = (tick > 0);
 
@@ -10037,6 +10047,7 @@ bool NcEngine::forward_input_pipelined(int slot, const int* token_ids, const uin
             const int off0 = p_off[(size_t)k0];
             const int len0 = p_len[(size_t)k0];
             const int pos0 = base_pos + off0;
+            sl.prefix_kv.on_trunk_write(pos0, token_ids ? token_ids + off0 : nullptr, len0, sl.checkpoints);
 
             ps.s0_ok = true;
             ps.s0_err.clear();
@@ -10843,22 +10854,24 @@ bool NcEngine::pipeline_collect_logits(const std::vector<NcBatchItem>& items, in
     return true;
 }
 
-bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err) {
-    return step_mtp_impl(last_token, depth, nullptr, nullptr, out_tokens, err);
+bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err,
+                               NcEmitFilter* filter) {
+    return step_mtp_impl(last_token, depth, nullptr, nullptr, out_tokens, err, filter);
 }
 
 bool NcEngine::step_mtp_sample(int last_token, int depth, const NcSamplingParams& sp, std::mt19937_64& rng,
-                               std::vector<int>& out_tokens, std::string& err) {
-    return step_mtp_impl(last_token, depth, &sp, &rng, out_tokens, err);
+                               std::vector<int>& out_tokens, std::string& err, NcEmitFilter* filter) {
+    return step_mtp_impl(last_token, depth, &sp, &rng, out_tokens, err, filter);
 }
 
 // sp == nullptr: greedy verification (accept drafts while they equal the target argmax).
 // sp != nullptr: speculative sampling against the target distribution sp (nc_spec_verify_drafts).
 bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
-                             std::vector<int>& out_tokens, std::string& err) {
+                             std::vector<int>& out_tokens, std::string& err, NcEmitFilter* filter) {
     Impl::ScopedPendingRouteGuard route_guard(impl_.get());
     auto& sl = impl_->slots[0];
     out_tokens.clear();
+    if (filter) filter->replaced = false;
     depth = std::min(depth, std::min(5, std::max(0, opts_.max_ctx - sl.cur_pos - 1))); // history holds up to 1 + 5 = 6 positions
     const bool have_lookup = (sl.suffix_drafter && opts_.lookup_min_match > 0 &&
                               nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk) >= 1);
@@ -10882,7 +10895,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         } else if (!forward_tokens(&last_token, 1, false, nullptr, &nxt, err)) {
             return false;
         }
-        out_tokens.push_back(nxt);
+        out_tokens.push_back(filter ? (*filter)(nxt) : nxt);
         route_guard.dismiss();
         return true;
     }
@@ -10924,7 +10937,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             } else if (!forward_tokens(&last_token, 1, false, nullptr, &nxt, err)) {
                 return false;
             }
-            out_tokens.push_back(nxt);
+            out_tokens.push_back(filter ? (*filter)(nxt) : nxt);
             route_guard.dismiss();
             return true;
         }
@@ -11036,24 +11049,13 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             nc_argmax_f32(gl.d_logits + (size_t)i * cfg_.vocab_size, cfg_.vocab_size,
                           gl.d_argmax_id + i, gl.d_argmax_val + i, gl.stream);
         }
-        std::vector<int> target_ids((size_t)Vlen);
+        std::vector<int32_t> target_ids((size_t)Vlen);
         // Also the trunk's error check: forward_tokens left its final sync to this one (defer_final_sync).
         NC_CUDA_CHECK(cudaMemcpyAsync(target_ids.data(), gl.d_argmax_id, (size_t)Vlen * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
         NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
         impl_->drain_all_pending_route_ids(stats_);
 
-        for (int d = 0; d < (int)draft_ids.size(); ++d) {
-            if (target_ids[(size_t)d] == draft_ids[(size_t)d]) {
-                out_tokens.push_back(draft_ids[(size_t)d]);
-                accepted++;
-            } else {
-                out_tokens.push_back(target_ids[(size_t)d]);
-                break;
-            }
-        }
-        if (accepted == (int)draft_ids.size()) {
-            out_tokens.push_back(target_ids[(size_t)draft_ids.size()]);
-        }
+        accepted = nc_greedy_verify_drafts(draft_ids, target_ids.data(), out_tokens, filter);
     } else {
         // Speculative sampling instead of greedy verification (nc_sampling.hpp). Logit rows are copied one at a time,
         // so a rejected draft skips the rows behind it.
@@ -11068,7 +11070,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             if (ce != cudaSuccess) { copy_err = cudaGetErrorString(ce); return nullptr; }
             return row.data();
         };
-        accepted = nc_spec_verify_drafts(draft_ids, use_draft_sample ? &draft_dists : nullptr, V, *sp, target_logits, *rng, out_tokens);
+        accepted = nc_spec_verify_drafts(draft_ids, use_draft_sample ? &draft_dists : nullptr, V, *sp, target_logits, *rng, out_tokens, filter);
         if (accepted < 0) {
             err = "MTP speculative sampling: logits copy failed: " + copy_err;
             return false;
@@ -11077,7 +11079,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     }
 
     if (used_lookup) {
-        sl.suffix_drafter->observe((int)draft_ids.size(), accepted);
+        if (!(filter && filter->replaced)) sl.suffix_drafter->observe((int)draft_ids.size(), accepted);
         stats_.lookup_drafted += (uint64_t)draft_ids.size();
         stats_.lookup_accepted += (uint64_t)accepted;
         stats_.lookup_steps += 1;
@@ -11085,7 +11087,8 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         stats_.mtp_drafted += (uint64_t)draft_ids.size();
         stats_.mtp_accepted += (uint64_t)accepted;
         stats_.mtp_steps += 1;
-        if (opts_.mtp_adaptive && depth > 1 && !draft_ids.empty()) {
+        // Tokens written by the filter say nothing about the drafter.
+        if (opts_.mtp_adaptive && depth > 1 && !draft_ids.empty() && !(filter && filter->replaced)) {
             const double step_acc = (double)accepted / (double)draft_ids.size();
             sl.mtp_accept_ema = 0.80 * sl.mtp_accept_ema + 0.20 * step_acc;
             if (sl.mtp_accept_ema >= 0.65) {
@@ -11233,7 +11236,8 @@ bool NcEngine::step_mtp_batch(std::vector<NcMtpBatchSlot>& batch, std::string& e
         const uint64_t prev_accepted = stats_.mtp_accepted + stats_.lookup_accepted;
         batch[0].drafted = 0;
         batch[0].accepted = 0;
-        if (!step_mtp_impl(batch[0].last_token, batch[0].depth, batch[0].sp, batch[0].rng, batch[0].out_tokens, err)) {
+        if (!step_mtp_impl(batch[0].last_token, batch[0].depth, batch[0].sp, batch[0].rng, batch[0].out_tokens, err,
+                           batch[0].filter)) {
             return false;
         }
         batch[0].drafted = (int)((stats_.mtp_drafted + stats_.lookup_drafted) - prev_drafted);
@@ -11275,6 +11279,7 @@ bool NcEngine::step_mtp_batch(std::vector<NcMtpBatchSlot>& batch, std::string& e
     for (size_t i = 0; i < B; ++i) {
         auto& item = batch[i];
         item.out_tokens.clear();
+        if (item.filter) item.filter->replaced = false;
         item.drafted = 0;
         item.accepted = 0;
         if (item.slot < 0 || item.slot >= (int)impl_->slots.size()) {
@@ -11530,21 +11535,8 @@ bool NcEngine::step_mtp_batch(std::vector<NcMtpBatchSlot>& batch, std::string& e
         for (size_t i = si; i < sj; ++i) {
             const int local_off = row_offs[i] - slice_start_row;
             if (batch[i].sp == nullptr) {
-                int acc = 0;
-                for (int d = 0; d < (int)draft_ids[i].size(); ++d) {
-                    const int tid = slice_argmax[(size_t)(local_off + d)];
-                    if (tid == draft_ids[i][(size_t)d]) {
-                        batch[i].out_tokens.push_back(tid);
-                        ++acc;
-                    } else {
-                        batch[i].out_tokens.push_back(tid);
-                        break;
-                    }
-                }
-                if (acc == (int)draft_ids[i].size()) {
-                    batch[i].out_tokens.push_back(slice_argmax[(size_t)(local_off + (int)draft_ids[i].size())]);
-                }
-                accepted[i] = acc;
+                accepted[i] = nc_greedy_verify_drafts(draft_ids[i], slice_argmax.data() + local_off,
+                                                      batch[i].out_tokens, batch[i].filter);
             } else {
                 std::vector<float>& row = impl_->h_spec_logits;
                 row.resize((size_t)V);
@@ -11559,7 +11551,8 @@ bool NcEngine::step_mtp_batch(std::vector<NcMtpBatchSlot>& batch, std::string& e
                     return row.data();
                 };
                 int acc = nc_spec_verify_drafts(draft_ids[i], !draft_dists[i].empty() ? &draft_dists[i] : nullptr,
-                                                V, *batch[i].sp, target_logits, *batch[i].rng, batch[i].out_tokens);
+                                                V, *batch[i].sp, target_logits, *batch[i].rng, batch[i].out_tokens,
+                                                batch[i].filter);
                 if (acc < 0) {
                     err = "step_mtp_batch speculative sampling logits copy failed: " + copy_err;
                     return false;
@@ -11583,7 +11576,8 @@ bool NcEngine::step_mtp_batch(std::vector<NcMtpBatchSlot>& batch, std::string& e
         batch[i].accepted = accepted[i];
         if (!draft_ids[i].empty()) {
             if (used_lookup[i]) {
-                sl.suffix_drafter->observe((int)draft_ids[i].size(), accepted[i]);
+                if (!(batch[i].filter && batch[i].filter->replaced))
+                    sl.suffix_drafter->observe((int)draft_ids[i].size(), accepted[i]);
                 stats_.lookup_drafted += (uint64_t)draft_ids[i].size();
                 stats_.lookup_accepted += (uint64_t)accepted[i];
                 stats_.lookup_steps += 1;
@@ -11591,7 +11585,7 @@ bool NcEngine::step_mtp_batch(std::vector<NcMtpBatchSlot>& batch, std::string& e
                 stats_.mtp_drafted += (uint64_t)draft_ids[i].size();
                 stats_.mtp_accepted += (uint64_t)accepted[i];
                 stats_.mtp_steps += 1;
-                if (opts_.mtp_adaptive && eff_cap_depth[i] > 1) {
+                if (opts_.mtp_adaptive && eff_cap_depth[i] > 1 && !(batch[i].filter && batch[i].filter->replaced)) {
                     const double step_acc = (double)accepted[i] / (double)draft_ids[i].size();
                     sl.mtp_accept_ema = 0.80 * sl.mtp_accept_ema + 0.20 * step_acc;
                     if (sl.mtp_accept_ema >= 0.65) {

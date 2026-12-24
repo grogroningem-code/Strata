@@ -159,7 +159,7 @@ void print_usage() {
         "  --system TEXT          Optional system prompt for --chat\n"
         "  --reasoning EFFORT     low | high | max | none (default: low)\n"
         "  --think-budget N       Thinking token budget per block (default: 0 = off)\n"
-        "                         (--think-*: --port only, not with --mtp 1 or --lookup; a request can set\n"
+        "                         (--think-*: --port only; a request can set\n"
         "                         reasoning_budget_tokens, 0 = off)\n"
         "  --think-nudge R        Force reminder message when R budget tokens remain (default: 400; off if 0 or >= N)\n"
         "  --think-nudge-msg TEXT Override thinking reminder message text\n"
@@ -1205,12 +1205,6 @@ int main(int argc, char** argv) {
             "[kld] Deterministic mode: no promotions, --overlap 0 (fixed expert placement). "
             "Note: on K>2 MoE models, GPU FP32 atomicAdd in MoE W2 latent_accum (and cuBLAS split-K) "
             "can still introduce ~1-ULP non-associative variance across runs.\n");
-    }
-
-    if ((http_cfg.think_budget > 0 || !http_cfg.think_revisit_raw.empty()) &&
-        (opts.load_mtp || opts.lookup_min_match > 0)) {
-        std::fprintf(stderr, "ERROR: --think-budget / --think-revisit cannot be used with drafting (--mtp 1 or lookup)\n");
-        return 2;
     }
 
     // Load tokenizer when needed

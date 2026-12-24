@@ -334,6 +334,7 @@ struct NcMtpBatchSlot {
     std::vector<int> out_tokens;          // accepted draft tokens + bonus/corrected token
     int drafted = 0;                      // number of draft tokens kept for this slot in this step
     int accepted = 0;                     // number of draft tokens accepted for this slot in this step
+    NcEmitFilter* filter = nullptr;       // optional: may replace each emitted token
 };
 
 class NcEngine {
@@ -404,13 +405,14 @@ public:
     // Given the last accepted token id and the trunk's final normalized hidden state (saved internally),
     // drafts up to `depth` tokens, verifies them in one trunk batch, rolls back state for rejected tokens,
     // and appends all accepted tokens (plus bonus token) to `out_tokens`.
-    bool step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err);
+    bool step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err,
+                         NcEmitFilter* filter = nullptr);
 
     // Same draft + verify step for temperature > 0: each draft is accepted with its probability under the target
     // distribution `sp` and the first rejected one is resampled (nc_sampling.hpp), so out_tokens is distributed exactly
     // as plain sampling with the same parameters. Draws from `rng`.
     bool step_mtp_sample(int last_token, int depth, const NcSamplingParams& sp, std::mt19937_64& rng,
-                         std::vector<int>& out_tokens, std::string& err);
+                         std::vector<int>& out_tokens, std::string& err, NcEmitFilter* filter = nullptr);
 
     // ---- Parallel batch-slot API (--parallel / --slots N) ----
     int num_slots() const { return opts_.max_slots; }
@@ -452,6 +454,10 @@ public:
     bool pipeline_active() const;
     int pipeline_max_rows() const;
     int pipeline_prefill_piece() const;
+    // Asked before each further piece of a pipelined prompt read. When it returns true the read ends early: the call
+    // still succeeds, slot_pos() tells how many tokens were read, and logits or sampled ids of that call are void.
+    // Empty = never.
+    void set_prefill_yield(std::function<bool()> fn);
     uint64_t pipeline_prefill_overlap_ticks() const;
     void pipeline_note_fallback_once(const char* reason);
     void pipeline_inject_stage_error_once(int stage);  // test hook: fail stage 0 or 1 after running blocks
@@ -500,7 +506,7 @@ public:
 
 private:
     bool step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
-                       std::vector<int>& out_tokens, std::string& err);
+                       std::vector<int>& out_tokens, std::string& err, NcEmitFilter* filter);
     bool forward_input_impl(int slot, const int* token_ids, const uint16_t* emb_bf16, int T,
                             bool need_full_logits,
                             std::vector<float>* out_last_logits,

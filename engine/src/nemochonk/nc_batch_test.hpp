@@ -974,6 +974,209 @@ inline bool test_mtp_batch_2slot(const std::string& model_dir, const std::string
     return true;
 }
 
+// A filter that replaces tokens (the thinking limiter) must give the same greedy text with and without drafting, see
+// each emitted token once, and leave a state that matches the emitted text, for 1 and 2 slots, greedy and sampled.
+inline bool test_mtp_emit_filter(const std::string& model_dir, NcKvType kv_type) {
+    const char* kv = nc_kv_type_name(kv_type);
+    std::printf("[nc_batch_test] MTP with a token-replacing filter kv=%s...\n", kv);
+    const std::vector<std::vector<int>> prompts = {{1, 5, 12, 23, 7, 19, 31, 4, 8, 15},
+                                                   {2, 9, 14, 6, 27, 3, 18, 22, 11, 25, 30, 4}};
+    constexpr int kTokens = 120;
+
+    // Replaces emitted tokens 3..6 (a reminder written over several steps) and every 9th one later.
+    struct Script {
+        int seen = 0;
+        std::vector<int> emitted;
+        int next(int tid) {
+            const int i = seen++;
+            if (i >= 3 && i <= 6) tid = 40 + i;
+            else if (i > 9 && i % 9 == 0) tid = 60 + i % 50;
+            emitted.push_back(tid);
+            return tid;
+        }
+    };
+
+    auto load = [&](NcEngine& eng, bool mtp, int slots, int lookup = 0) -> bool {
+        NcEngineOpts o;
+        o.model_dir = model_dir;
+        o.max_ctx = 256;
+        o.max_chunk = 64;
+        o.kv_type = kv_type;
+        o.max_slots = slots;
+        o.gpu_ids = {0};
+        o.load_mtp = mtp;
+        o.lookup_min_match = lookup;
+        o.mtp_depth = 3;
+        o.mtp_adaptive = false;
+        o.quiet = true;
+        std::string err;
+        if (!eng.load(o, err)) { std::fprintf(stderr, "FAIL (emit filter): load: %s\n", err.c_str()); return false; }
+        return true;
+    };
+
+    NcEngine plain;
+    if (!load(plain, false, 1)) return false;
+    std::string err;
+    std::vector<int> ref[2];
+    for (int p = 0; p < 2; ++p) {
+        plain.reset_state();
+        Script sc;
+        int tok = 0;
+        if (!plain.forward_tokens(prompts[(size_t)p].data(), (int)prompts[(size_t)p].size(), false, nullptr, &tok, err)) return false;
+        tok = sc.next(tok);
+        while ((int)sc.emitted.size() < kTokens) {
+            int nxt = 0;
+            if (!plain.forward_tokens(&tok, 1, false, nullptr, &nxt, err)) return false;
+            tok = sc.next(nxt);
+        }
+        ref[p] = sc.emitted;
+    }
+
+    NcEngine fresh;
+    if (!load(fresh, true, 1)) return false;
+
+    // Reads prompt + emitted text from scratch and compares the next token with the one the drafting engine gives,
+    // then drafts on from there on both: a damaged drafter cache changes how many drafts are accepted.
+    auto state_ok = [&](NcEngine& eng, int slot, const std::vector<int>& prompt, const std::vector<int>& emitted) -> bool {
+        std::vector<int> all = prompt;
+        all.insert(all.end(), emitted.begin(), emitted.end());
+        if (eng.slot_pos(slot) != (int)all.size() - 1) {
+            std::fprintf(stderr, "FAIL (emit filter kv=%s): slot %d pos %d != %d\n", kv, slot, eng.slot_pos(slot), (int)all.size() - 1);
+            return false;
+        }
+        plain.reset_state();
+        std::vector<float> want, got;
+        int w = 0, g = 0, last = all.back();
+        for (size_t off = 0; off < all.size(); off += 64) {
+            const int n = (int)std::min<size_t>(64, all.size() - off);
+            if (!plain.forward_tokens(all.data() + off, n, true, &want, &w, err)) return false;
+        }
+        if (!eng.forward_tokens_slot(slot, &last, 1, true, &got, &g, err)) return false;
+        float worst = 0.0f;
+        for (size_t i = 0; i < want.size(); ++i) worst = std::max(worst, std::fabs(want[i] - got[i]));
+        if (w != g || !(worst < 0.25f)) {
+            std::fprintf(stderr, "FAIL (emit filter kv=%s): slot %d state differs from the emitted text (next %d vs %d, logit gap %.4f)\n",
+                         kv, slot, g, w, worst);
+            return false;
+        }
+        if (eng.slot_tokens(slot) != all) {
+            std::fprintf(stderr, "FAIL (emit filter kv=%s): slot %d token list differs from the emitted text\n", kv, slot);
+            return false;
+        }
+        if (!eng.placement().mtp_loaded) return true;
+        fresh.reset_state();
+        int f = 0, taken = 0;
+        for (size_t off = 0; off < all.size(); off += 64) {
+            if (!fresh.forward_tokens(all.data() + off, (int)std::min<size_t>(64, all.size() - off), false, nullptr, &f, err)) return false;
+        }
+        for (int k = 0; k < 12; ++k) {
+            std::vector<int> want_toks;
+            std::vector<NcMtpBatchSlot> b(1);
+            b[0].slot = slot;
+            b[0].last_token = g;
+            b[0].depth = 3;
+            if (!fresh.step_mtp_greedy(f, 3, want_toks, err) || !eng.step_mtp_batch(b, err)) return false;
+            if (b[0].out_tokens != want_toks) {
+                std::fprintf(stderr, "FAIL (emit filter kv=%s): slot %d drafts differ from a fresh engine at step %d (%zu vs %zu tokens)\n",
+                             kv, slot, k, b[0].out_tokens.size(), want_toks.size());
+                return false;
+            }
+            taken += (int)want_toks.size() - 1;
+            f = g = want_toks.back();
+        }
+        if (taken == 0) { std::fprintf(stderr, "FAIL (emit filter): no draft accepted after the check\n"); return false; }
+        return true;
+    };
+
+    // Seen with the MTP model: all drafts accepted / a token replaced after an accepted draft; [greedy, sampled].
+    bool saw_full[2] = {}, saw_draft_replaced[2] = {};
+    for (int mode = 0; mode < 4; ++mode) {
+        const int slots = 1 + (mode & 1);
+        const bool lookup = mode >= 2;  // n-gram drafts instead of the MTP model
+        NcEngine eng;
+        if (!load(eng, !lookup, slots, lookup ? 3 : 0)) return false;
+        for (int sampled = 0; sampled < 2; ++sampled) {
+            Script sc[2];
+            NcEmitFilter filt[2];
+            std::vector<int> out[2];
+            std::mt19937_64 rng[2] = {std::mt19937_64(11), std::mt19937_64(22)};
+            const NcSamplingParams sp{0.1f, 1.0f, 0.0f, 0};  // cold: most drafts are accepted
+            bool saw_partial = false, saw_replaced = false;
+            int step = 0;
+            for (int s = 0; s < slots; ++s) {
+                eng.reset_slot(s);
+                filt[s].fn = [&sc, s](int t) { return sc[s].next(t); };
+                int tok = 0;
+                if (!eng.forward_tokens_slot(s, prompts[(size_t)s].data(), (int)prompts[(size_t)s].size(), false, nullptr, &tok, err)) return false;
+                out[s].push_back(sc[s].next(tok));
+            }
+            while ((int)out[0].size() < kTokens || (slots == 2 && (int)out[1].size() < kTokens)) {
+                const int depth = 1 + step++ % 3;
+                std::vector<NcMtpBatchSlot> batch((size_t)slots);
+                for (int s = 0; s < slots; ++s) {
+                    auto& b = batch[(size_t)s];
+                    b.slot = s;
+                    b.last_token = out[s].back();
+                    b.depth = depth;
+                    b.filter = &filt[s];
+                    if (sampled) { b.sp = &sp; b.rng = &rng[s]; }
+                }
+                if (!eng.step_mtp_batch(batch, err)) {
+                    std::fprintf(stderr, "FAIL (emit filter kv=%s): step: %s\n", kv, err.c_str());
+                    return false;
+                }
+                for (int s = 0; s < slots; ++s) {
+                    const auto& t = batch[(size_t)s].out_tokens;
+                    out[s].insert(out[s].end(), t.begin(), t.end());
+                    if (t.size() > 1) saw_partial = true;
+                    if (filt[s].replaced) saw_replaced = true;
+                    if (!lookup && (int)t.size() == depth + 1) saw_full[sampled] = true;
+                    if (!lookup && filt[s].replaced && t.size() > 1) saw_draft_replaced[sampled] = true;
+                }
+            }
+            if (!saw_partial || !saw_replaced) {
+                std::fprintf(stderr, "FAIL (emit filter kv=%s): no accepted draft (%d) or no replaced token (%d)\n", kv, saw_partial, saw_replaced);
+                return false;
+            }
+            for (int s = 0; s < slots; ++s) {
+                if (out[s] != sc[s].emitted) {
+                    std::fprintf(stderr, "FAIL (emit filter kv=%s slots=%d sampled=%d): slot %d emitted tokens differ from what the filter returned\n", kv, slots, sampled, s);
+                    return false;
+                }
+                if (!sampled && !std::equal(ref[s].begin(), ref[s].end(), out[s].begin())) {
+                    std::fprintf(stderr, "FAIL (emit filter kv=%s slots=%d): slot %d greedy text differs from the run without drafting\n", kv, slots, s);
+                    return false;
+                }
+                if (!state_ok(eng, s, prompts[(size_t)s], out[s])) return false;
+            }
+        }
+    }
+    if (!saw_full[0] || !saw_full[1] || !saw_draft_replaced[0] || !saw_draft_replaced[1]) {
+        std::fprintf(stderr, "FAIL (emit filter kv=%s): full acceptance %d %d, replaced after an accepted draft %d %d\n",
+                     kv, saw_full[0], saw_full[1], saw_draft_replaced[0], saw_draft_replaced[1]);
+        return false;
+    }
+    // Tokens after the end-of-text token or the caller's limit don't reach the filter.
+    {
+        int calls = 0;
+        std::vector<int> toks;
+        NcEmitFilter f{[&](int t) { ++calls; return t; }, 7};
+        const int32_t best[4] = {5, 7, 9, 11};
+        nc_greedy_verify_drafts({5, 7, 9}, best, toks, &f);
+        const int after_stop = calls;
+        calls = 0;
+        toks.clear();
+        f.left = 1;
+        nc_greedy_verify_drafts({5, 7, 9}, best, toks, &f);
+        if (after_stop != 2 || calls != 1) {
+            std::fprintf(stderr, "FAIL (emit filter): %d calls up to end of text, %d with one token left\n", after_stop, calls);
+            return false;
+        }
+    }
+    std::printf("[nc_batch_test]   PASS: MTP with a token-replacing filter kv=%s\n", kv);
+    return true;
+}
+
 inline bool test_mtp_batch_2slot_sample(const std::string& model_dir) {
     std::printf("[nc_batch_test] 5. 2-slot MTP batch speculative sampling (temp=0.8, fixed seeds)...\n");
 
@@ -7204,6 +7407,74 @@ inline bool test_pipeline_prefill_piece_counts_and_kv(const std::string& model_d
     return true;
 }
 
+// A pipelined read that set_prefill_yield ends early must leave the slot as if only the read pieces had been sent.
+inline bool test_pipeline_prefill_yield(const std::string& model_dir) {
+    bool two_phys = false;
+    const auto gids = pipe_test_detail::pick_pipeline_gpu_ids(two_phys);
+    if (gids.empty()) {
+        std::printf("[nc_batch_test] SKIP pipeline_prefill_yield: no CUDA GPU available\n");
+        return true;
+    }
+    std::printf("[nc_batch_test] pipeline prefill ended early...\n");
+    constexpr int kPiece = 128, kLen = 659;
+    NcEngineOpts o;
+    o.model_dir = model_dir;
+    o.gpu_ids = gids;
+    o.split_block = 2;
+    o.max_ctx = 768;
+    o.max_slots = 2;
+    o.max_chunk = kPiece;
+    o.kv_type = NcKvType::KVARN65;
+    o.quiet = true;
+    NcEngineOpts op = o;
+    op.pipeline = true;
+    NcEngine ref, eng;
+    std::string err;
+    if (!ref.load(o, err) || !eng.load(op, err)) { std::fprintf(stderr, "FAIL (pf_yield): load: %s\n", err.c_str()); return false; }
+    std::vector<int> prompt((size_t)kLen);
+    for (int i = 0; i < kLen; ++i) prompt[(size_t)i] = 1 + ((29 + i * 11 + (i / 17) * 5) % 120);
+    std::vector<float> want;
+    int gw = -1;
+    if (!ref.forward_tokens_slot(0, prompt.data(), kLen, true, &want, &gw, err)) return false;
+    for (int stop_after = 1; stop_after <= 5; ++stop_after) {
+        eng.reset_slot(0);
+        int calls = 0;
+        eng.set_prefill_yield([&]() { return ++calls == stop_after; });
+        std::vector<float> got;
+        int gg = -1;
+        if (!eng.forward_tokens_slot(0, prompt.data(), kLen, true, &got, &gg, err)) { std::fprintf(stderr, "FAIL (pf_yield): %s\n", err.c_str()); return false; }
+        eng.set_prefill_yield({});
+        int pos = eng.slot_pos(0);
+        if (pos != stop_after * kPiece) {
+            std::fprintf(stderr, "FAIL (pf_yield): read %d tokens, want %d\n", pos, stop_after * kPiece);
+            return false;
+        }
+        if (eng.slot_tokens(0) != std::vector<int>(prompt.begin(), prompt.begin() + pos)) {
+            std::fprintf(stderr, "FAIL (pf_yield): token list doesn't match the %d tokens read\n", pos);
+            return false;
+        }
+        if (stop_after == 2) {  // the cache must not claim tokens that were never read
+            const int kept = eng.reuse_prefix_slot(0, prompt.data(), kLen, err);
+            if (kept < 0 || kept > pos || eng.slot_pos(0) != kept) {
+                std::fprintf(stderr, "FAIL (pf_yield): reuse kept %d of %d read tokens (pos %d)\n", kept, pos, eng.slot_pos(0));
+                return false;
+            }
+            pos = kept;
+        }
+        const std::vector<int> other = {3, 4, 5};
+        if (!eng.forward_tokens_slot(1, other.data(), 3, false, nullptr, nullptr, err)) return false;
+        if (!eng.forward_tokens_slot(0, prompt.data() + pos, kLen - pos, true, &got, &gg, err)) { std::fprintf(stderr, "FAIL (pf_yield): rest: %s\n", err.c_str()); return false; }
+        if (eng.slot_pos(0) != kLen || gg != gw || got.size() != want.size() ||
+            std::memcmp(got.data(), want.data(), want.size() * sizeof(float)) != 0) {
+            std::fprintf(stderr, "FAIL (pf_yield): logits differ after ending at %d (greedy %d vs %d)\n", pos, gg, gw);
+            return false;
+        }
+        eng.reset_slot(1);
+    }
+    std::printf("  PASS: pipeline prefill ended early\n");
+    return true;
+}
+
 inline bool test_pipeline_prefill_multiturn_and_image(const std::string& model_dir) {
     bool two_phys = false;
     const auto gids = pipe_test_detail::pick_pipeline_gpu_ids(two_phys);
@@ -7490,37 +7761,37 @@ inline bool test_pipeline_prefill_alias_and_call_modes(const std::string& model_
         std::printf("[nc_batch_test] SKIP pipeline_prefill_alias_and_call_modes: no CUDA GPU available\n");
         return true;
     }
-    std::printf("[nc_batch_test] pipeline prefill aliased 2048-chunk buffers + call modes (%s)...\n",
+    std::printf("[nc_batch_test] pipeline prefill aliased 4096-chunk buffers + call modes (%s)...\n",
                 two_phys ? "2 physical GPUs" : "2 stages on 1 GPU");
 
-    // Part A: max_chunk = 2048 so 2 * stream_rows (2 * 1024) <= max_chunk aliases both halves of g1.d_streams / h_streams_bridge.
+    // Part A: max_chunk = 4096 so 2 * stream_rows (2 * 2048) <= max_chunk aliases both halves of g1.d_streams / h_streams_bridge.
     {
         NcEngineOpts o_ref;
         o_ref.model_dir = model_dir;
         o_ref.gpu_ids = gids;
         o_ref.split_block = 2;
-        o_ref.max_ctx = 2600;
+        o_ref.max_ctx = 5200;
         o_ref.max_slots = 1;
-        o_ref.max_chunk = 1024;
+        o_ref.max_chunk = 2048;
         o_ref.quiet = true;
         o_ref.pipeline = false;
 
         NcEngineOpts o_pipe = o_ref;
-        o_pipe.max_chunk = 2048;
+        o_pipe.max_chunk = 4096;
         o_pipe.pipeline = true;
 
         NcEngine eng_ref, eng_pipe;
         std::string err;
         if (!eng_ref.load(o_ref, err) || !eng_pipe.load(o_pipe, err)) {
-            std::fprintf(stderr, "FAIL (pf_alias_2048): load: %s\n", err.c_str());
+            std::fprintf(stderr, "FAIL (pf_alias_4096): load: %s\n", err.c_str());
             return false;
         }
-        if (!eng_pipe.pipeline_active() || eng_pipe.pipeline_prefill_piece() != 1024) {
-            std::fprintf(stderr, "FAIL (pf_alias_2048): piece=%d != 1024\n", eng_pipe.pipeline_prefill_piece());
+        if (!eng_pipe.pipeline_active() || eng_pipe.pipeline_prefill_piece() != 2048) {
+            std::fprintf(stderr, "FAIL (pf_alias_4096): piece=%d != 2048\n", eng_pipe.pipeline_prefill_piece());
             return false;
         }
 
-        const int n_tok = 2500;  // 1024 + 1024 + 452 = 3 pieces -> 2 overlap ticks (exercises both aliased halves)
+        const int n_tok = 5000;  // 2048 + 2048 + 904 = 3 pieces -> 2 overlap ticks (exercises both aliased halves)
         std::vector<int> prompt((size_t)n_tok);
         for (int i = 0; i < n_tok; ++i) prompt[(size_t)i] = 1 + ((i * 37 + (i / 29) * 13) % 120);
 
@@ -7529,12 +7800,12 @@ inline bool test_pipeline_prefill_alias_and_call_modes(const std::string& model_
         int g_ref = -1, g_pipe = -1;
         if (!eng_ref.forward_tokens_slot(0, prompt.data(), n_tok, true, &lg_ref, &g_ref, err) ||
             !eng_pipe.forward_tokens_slot(0, prompt.data(), n_tok, true, &lg_pipe, &g_pipe, err)) {
-            std::fprintf(stderr, "FAIL (pf_alias_2048): prefill: %s\n", err.c_str());
+            std::fprintf(stderr, "FAIL (pf_alias_4096): prefill: %s\n", err.c_str());
             return false;
         }
         if (eng_pipe.pipeline_prefill_overlap_ticks() - t0 != 2u ||
             std::memcmp(lg_ref.data(), lg_pipe.data(), lg_ref.size() * sizeof(float)) != 0 || g_ref != g_pipe) {
-            std::fprintf(stderr, "FAIL (pf_alias_2048): prefill logits mismatch\n");
+            std::fprintf(stderr, "FAIL (pf_alias_4096): prefill logits mismatch\n");
             return false;
         }
         int tok = g_pipe;
@@ -7543,11 +7814,11 @@ inline bool test_pipeline_prefill_alias_and_call_modes(const std::string& model_
             int nr = -1, np = -1;
             if (!eng_ref.forward_tokens_slot(0, &tok, 1, true, &dr, &nr, err) ||
                 !eng_pipe.forward_tokens_slot(0, &tok, 1, true, &dp, &np, err)) {
-                std::fprintf(stderr, "FAIL (pf_alias_2048): decode %d: %s\n", step, err.c_str());
+                std::fprintf(stderr, "FAIL (pf_alias_4096): decode %d: %s\n", step, err.c_str());
                 return false;
             }
             if (std::memcmp(dr.data(), dp.data(), dr.size() * sizeof(float)) != 0 || nr != np) {
-                std::fprintf(stderr, "FAIL (pf_alias_2048): decode %d mismatch\n", step);
+                std::fprintf(stderr, "FAIL (pf_alias_4096): decode %d mismatch\n", step);
                 return false;
             }
             tok = np;
@@ -9137,6 +9408,8 @@ inline int run_nc_batch_tests() {
     if (ok) {
         const std::string draft_vocab_path = tmp_mtp_dir + "/draft_vocab.bin";
         ok = ok && test_mtp_batch_2slot_sample(tmp_mtp_dir);
+        ok = ok && test_mtp_emit_filter(tmp_mtp_dir, NcKvType::BF16);
+        ok = ok && test_mtp_emit_filter(tmp_mtp_dir, NcKvType::KVARN65);
         ok = ok && test_mtp_draft_sampling_shortlist(tmp_mtp_dir, draft_vocab_path);
         ok = ok && test_mtp_draft_cutoff(tmp_mtp_dir, NcKvType::BF16);
         ok = ok && test_mtp_draft_cutoff(tmp_mtp_dir, NcKvType::KVARN5);
@@ -9226,6 +9499,7 @@ inline int run_nc_batch_tests() {
             ok = ok && test_pipeline_kv_features_and_error(tmp_pipe_moe_dir);
             ok = ok && test_pipeline_fallbacks(tmp_dir, tmp_mtp_dir);
             ok = ok && test_pipeline_prefill_piece_counts_and_kv(tmp_pipe_moe_dir);
+            ok = ok && test_pipeline_prefill_yield(tmp_pipe_moe_dir);
             ok = ok && test_pipeline_prefill_multiturn_and_image(tmp_pipe_moe_dir);
             ok = ok && test_pipeline_prefill_error_recovery(tmp_pipe_moe_dir);
             ok = ok && test_pipeline_prefill_alias_and_call_modes(tmp_pipe_moe_dir);
