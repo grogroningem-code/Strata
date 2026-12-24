@@ -247,6 +247,9 @@ struct NcPlacementSummary {
     std::vector<double> kv_state_gib;  // per GPU
     std::vector<double> expert_vram_gib;
     std::vector<int> vram_slots_per_moe;
+    std::vector<int> vram_slots_min_per_moe;
+    std::vector<int> vram_slots_max_per_moe;
+    std::vector<int> vram_slots_per_layer;
     double expert_ram_gib = 0.0;
     int total_vram_experts = 0;
     int total_moe_experts = 0;
@@ -479,6 +482,10 @@ public:
     int debug_slot_mtp_pos(int slot) const;  // -1 for a bad slot
     void debug_set_kv_register_fail_pos(int slot, int fail_pos, int fail_layer = -1);
     void debug_set_expert_stream_delay_ms(int delay_ms);
+    // Test-only cold-expert prefill streaming hook: fault_mask bits: 1=reuse buffer early,
+    // 2=compute before copy done, 4=drop last round, 8=force legacy 2-buffer path.
+    void debug_set_cold_stream_test_mode(int copy_delay_ms, int fault_mask);
+    int  debug_cold_ring_capacity_experts() const;
     bool debug_quantize_output_head_q8_0(std::string& err);
     bool debug_quantize_all_q8_0(std::string& err);
     bool debug_evict_moe_expert(int block_idx, int expert_id, std::string& err);
@@ -622,6 +629,77 @@ inline std::string nc_decode_serve_path(const std::string& in) {
         out.push_back(in[i]);
     }
     return out;
+}
+
+// Divide VRAM expert places across MoE layers on one GPU by each layer's own share
+// (count / max(1, layer_total)). Keeps every layer in [min(min_slots, num_experts), num_experts]
+// whenever total_budget_bytes covers the floor, never exceeds total_budget_bytes, handles
+// varying expert_bytes and layers with no counts, and gives equal places for equal counts.
+inline std::vector<int> nc_plan_moe_layer_slots(
+    int num_experts,
+    const std::vector<size_t>& expert_bytes,
+    const std::vector<const uint64_t*>& layer_counts,
+    size_t total_budget_bytes,
+    int min_slots = 128) {
+    const int n_layers = (int)expert_bytes.size();
+    if (n_layers <= 0) return {};
+    if (num_experts <= 0) return std::vector<int>((size_t)n_layers, 0);
+
+    uint64_t sum_eb = 0;
+    for (size_t eb : expert_bytes) sum_eb += (uint64_t)eb;
+    if (sum_eb == 0) return std::vector<int>((size_t)n_layers, num_experts);
+
+    const int equal_slots = (int)std::min<uint64_t>((uint64_t)num_experts, (uint64_t)total_budget_bytes / sum_eb);
+    const int floor_slots = std::clamp(min_slots, 0, num_experts);
+    if (equal_slots >= num_experts) return std::vector<int>((size_t)n_layers, num_experts);
+    if (floor_slots > equal_slots) return std::vector<int>((size_t)n_layers, equal_slots);
+
+    std::vector<int> slots((size_t)n_layers, floor_slots);
+    uint64_t used_bytes = (uint64_t)floor_slots * sum_eb;
+
+    struct SlotCand {
+        double share;
+        int rank;
+        int layer;
+    };
+    std::vector<SlotCand> cands;
+    cands.reserve((size_t)n_layers * (size_t)(num_experts - floor_slots));
+    std::vector<uint64_t> sorted_c((size_t)num_experts);
+
+    for (int li = 0; li < n_layers; ++li) {
+        const uint64_t* c = ((size_t)li < layer_counts.size()) ? layer_counts[(size_t)li] : nullptr;
+        uint64_t layer_total = 0;
+        if (c != nullptr) {
+            for (int e = 0; e < num_experts; ++e) {
+                sorted_c[(size_t)e] = c[e];
+                layer_total += c[e];
+            }
+            std::sort(sorted_c.begin(), sorted_c.end(), std::greater<uint64_t>());
+        } else {
+            std::fill(sorted_c.begin(), sorted_c.end(), 0ULL);
+        }
+        // use per byte: a smaller expert with the same use is worth more
+        const double inv_tot = (layer_total > 0 && expert_bytes[(size_t)li] > 0) ? (1.0 / ((double)layer_total * (double)expert_bytes[(size_t)li])) : 0.0;
+        for (int r = floor_slots; r < num_experts; ++r) {
+            cands.push_back({(double)sorted_c[(size_t)r] * inv_tot, r, li});
+        }
+    }
+
+    std::sort(cands.begin(), cands.end(), [](const SlotCand& a, const SlotCand& b) {
+        if (a.share != b.share) return a.share > b.share;
+        if (a.rank != b.rank) return a.rank < b.rank;
+        return a.layer < b.layer;
+    });
+
+    for (const auto& cand : cands) {
+        const size_t li = (size_t)cand.layer;
+        const uint64_t eb = (uint64_t)expert_bytes[li];
+        if (slots[li] < num_experts && used_bytes + eb <= (uint64_t)total_budget_bytes) {
+            slots[li]++;
+            used_bytes += eb;
+        }
+    }
+    return slots;
 }
 
 }  // namespace strata::nemochonk

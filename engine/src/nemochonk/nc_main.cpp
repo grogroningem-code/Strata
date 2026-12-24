@@ -1197,12 +1197,12 @@ int main(int argc, char** argv) {
         }
         // Determinism hardening for teacher-forced KLD runs: disable async dynamic LRU promotion
         // and CPU/GPU MoE overlap so expert placement stays fixed across windows and runs.
-        if (opts.promote_thresh != 0 || opts.shortcut_overlap) {
-            opts.promote_thresh = 0;
-            opts.shortcut_overlap = false;
-        }
+        // The threshold is out of reach instead of 0: with 0 the missing experts would run on the processor, and the
+        // measurement would leave out the path a server uses (they are copied to the card for each piece).
+        opts.promote_thresh = 1 << 30;
+        opts.shortcut_overlap = false;
         std::fprintf(stderr,
-            "[kld] Deterministic mode: forced --promote 0 --overlap 0 (fixed expert placement). "
+            "[kld] Deterministic mode: no promotions, --overlap 0 (fixed expert placement). "
             "Note: on K>2 MoE models, GPU FP32 atomicAdd in MoE W2 latent_accum (and cuBLAS split-K) "
             "can still introduce ~1-ULP non-associative variance across runs.\n");
     }

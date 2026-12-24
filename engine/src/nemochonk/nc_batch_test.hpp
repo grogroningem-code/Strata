@@ -8723,6 +8723,23 @@ inline bool test_kvarn_mqa_prefill_tc() {
         }
         if (!run_pair("T17_extreme_dom80", pool_dom, h_q_dom, &h_sp_dom, 96, 0, kT17, 16, false, nullptr, false)) return false;
 
+        // Sealed group 1: scale 2048, zero point 40000, column factor 0.5. Code 31 decodes to 51744, but 31 * 2048 + 40000 = 103488
+        // is above the FP16 limit, so a decode in FP16 has to notice it.
+        KvarnTestPool pool_big_v;
+        if (!pool_big_v.init(kCtxA, 6, 5, false, false) || !pool_big_v.append_kv(h_ka, h_va, kCtxA)) return false;
+        std::vector<uint32_t> h_tm(128u * 2u * 2u);
+        const std::vector<uint16_t> h_half(128u, (uint16_t)0x3800u);
+        if (cudaMemcpy(h_tm.data(), pool_big_v.st.tok_meta + 128u * 8u, h_tm.size() * 4u, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+        for (size_t r = 1; r < h_tm.size(); r += 2) h_tm[r] = 0x6800u | (0x78E2u << 16);
+        if (cudaMemcpy(pool_big_v.st.tok_meta + 128u * 8u, h_tm.data(), h_tm.size() * 4u, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(pool_big_v.st.grp_meta + 2u * 384u + 256u, h_half.data(), 256u, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(pool_big_v.st.grp_meta + 3u * 384u + 256u, h_half.data(), 256u, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+        std::vector<int32_t> h_sp_big((size_t)kT17 * 96u);
+        for (int t = 0; t < kT17; ++t) {
+            for (int j = 0; j < 96; ++j) h_sp_big[(size_t)t * 96u + (size_t)j] = 128 + j + t;
+        }
+        if (!run_pair("T17_v_fp16_overflow", pool_big_v, h_q_dom, &h_sp_big, 96, 0, kT17, 16, false, nullptr, false)) return false;
+
         // (b) All rows equal K, distinct V
         std::vector<uint16_t> h_k_eq((size_t)kCtxA * 256u);
         for (int r = 0; r < kCtxA; ++r) {

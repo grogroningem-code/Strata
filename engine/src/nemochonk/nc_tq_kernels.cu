@@ -148,9 +148,13 @@ k_tq_moe_w1_grouped(const uint8_t* __restrict__ latent_img,
                 const int task = grp.tok_offset + off + warp_id;
                 uint8_t* dst = inter_act_img + (size_t)task * i_cs;
                 const int qblk0 = row_base >> 5;
-                #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    tq_store_q8_block_32(v[k], qblk0 + k, lane, dst, I, i_dsz);
+                if (had_w2) {
+                    tq_store_q8_block_128(v, qblk0, lane, dst, I, i_dsz);
+                } else {
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        tq_store_q8_block_32(v[k], qblk0 + k, lane, dst, I, i_dsz);
+                    }
                 }
             }
             __syncthreads();
@@ -353,9 +357,13 @@ k_tq_moe_w1_grouped_1tok(const uint8_t* __restrict__ latent_img,
                 const int task = grp.tok_offset + off;
                 uint8_t* dst = inter_act_img + (size_t)task * i_cs;
                 const int qblk0 = row_base >> 5;
-                #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    tq_store_q8_block_32(v[k], qblk0 + k, lane, dst, I, i_dsz);
+                if (had_w2) {
+                    tq_store_q8_block_128(v, qblk0, lane, dst, I, i_dsz);
+                } else {
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        tq_store_q8_block_32(v[k], qblk0 + k, lane, dst, I, i_dsz);
+                    }
                 }
             }
             __syncthreads();
@@ -541,9 +549,13 @@ k_tq_moe_w1_grouped_fast(const uint8_t* __restrict__ latent_img,
                 const int task = grp.tok_offset + off + warp_id;
                 uint8_t* dst = inter_act_img + (size_t)task * i_cs;
                 const int qblk0 = row_base >> 5;
-                #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    tq_store_q8_block_32(v[k], qblk0 + k, lane, dst, I, i_dsz);
+                if (had_w2) {
+                    tq_store_q8_block_128(v, qblk0, lane, dst, I, i_dsz);
+                } else {
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        tq_store_q8_block_32(v[k], qblk0 + k, lane, dst, I, i_dsz);
+                    }
                 }
             }
             __syncthreads();
@@ -555,9 +567,10 @@ k_tq_moe_w1_grouped_fast(const uint8_t* __restrict__ latent_img,
 // ============================================================================
 // 4b. Grouped Prefill INT8 Tensor Core (sm_75+ IMMA m8n8k16) TQ2_T MoE Kernels
 //     Decodes 16 rows x 128 weights on the fly into m8n8k16 A registers and
-//     reuses them across up to 32 tokens (4x N=8 tiles) per chunk.
-//     Activations are tiled in K_TILE=256 (8 KiB) with XOR-swizzled uint4 loads
-//     for conflict-free LDS.32 reads; zero extra VRAM required.
+//     reuses them across all tokens of a chunk, because decoding costs as much
+//     as the products of about 45 tokens. Chunks of up to 32 tokens use K_TILE=256,
+//     chunks of 33 to 128 tokens K_TILE=128 (8 or 16 KiB of activations), with
+//     XOR-swizzled uint4 loads for conflict-free LDS.32 reads; no extra VRAM.
 // ============================================================================
 __device__ __forceinline__ void tq_mma_m8n8k16_s8(int (&d)[2], int a, int b) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
@@ -571,6 +584,53 @@ __device__ __forceinline__ void tq_mma_m8n8k16_s8(int (&d)[2], int a, int b) {
 #endif
 }
 
+__device__ __forceinline__ void tq_mma_m8n8k16_s8_zero(int (&d)[2], int a, int b) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+    asm volatile(
+        "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%4, %4};\n"
+        : "=r"(d[0]), "=r"(d[1])
+        : "r"(a), "r"(b), "r"(0));
+#else
+    (void)d; (void)a; (void)b;
+    __trap();
+#endif
+}
+
+// One m16n8k32 product; a0/a2 = rows 0-7 (k 0-15, 16-31), a1/a3 = rows 8-15. Four m8n8k16 products below sm_80.
+__device__ __forceinline__ void tq_mma_m16n8k32_s8(int (&d)[4], int a0, int a1, int a2, int a3, int b0, int b1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    int u[2] = {d[0], d[1]}, v[2] = {d[2], d[3]};
+    tq_mma_m8n8k16_s8(u, a0, b0);
+    tq_mma_m8n8k16_s8(u, a2, b1);
+    tq_mma_m8n8k16_s8(v, a1, b0);
+    tq_mma_m8n8k16_s8(v, a3, b1);
+    d[0] = u[0]; d[1] = u[1]; d[2] = v[0]; d[3] = v[1];
+#endif
+}
+
+__device__ __forceinline__ void tq_mma_m16n8k32_s8_zero(int (&d)[4], int a0, int a1, int a2, int a3, int b0, int b1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %10, %10, %10};\n"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
+#else
+    int u[2], v[2];
+    tq_mma_m8n8k16_s8_zero(u, a0, b0);
+    tq_mma_m8n8k16_s8(u, a2, b1);
+    tq_mma_m8n8k16_s8_zero(v, a1, b0);
+    tq_mma_m8n8k16_s8(v, a3, b1);
+    d[0] = u[0]; d[1] = u[1]; d[2] = v[0]; d[3] = v[1];
+#endif
+}
+
 template <int NH>
 __device__ __forceinline__ uint64_t tq_imma_fetch_h(uint32_t p01, uint32_t p23, int lbase, int h_raw) {
     const int h = (h_raw < NH) ? h_raw : (h_raw - NH);
@@ -578,13 +638,68 @@ __device__ __forceinline__ uint64_t tq_imma_fetch_h(uint32_t p01, uint32_t p23, 
     return (uint64_t)(((h & 4) == 0) ? (pv & 0xFFFFu) : (pv >> 16));
 }
 
-template <int KB, int N_BLK>
+template <int KB>
+__device__ __forceinline__ void tq_imma_decode_q(const uint16_t* const (&qs16)[2],
+                                                 uint32_t (&prev_q)[2],
+                                                 const uint32_t (&p01)[2],
+                                                 const uint32_t (&p23)[2],
+                                                 int q, int t, int lbase, uint32_t sh,
+                                                 const uint16_t* __restrict__ s_lut,
+                                                 int (&a_lo)[2], int (&a_hi)[2]) {
+    #pragma unroll
+    for (int m = 0; m < 2; ++m) {
+        uint32_t st0, st1;
+        if constexpr (KB == 8) {
+            const uint32_t uq = (uint32_t)__ldg(qs16[m] + (q << 2) + t);
+            const uint32_t p0 = __shfl_sync(0xFFFFFFFFu, uq, lbase + 0);
+            const uint32_t p1 = __shfl_sync(0xFFFFFFFFu, uq, lbase + 1);
+            const uint32_t p2 = __shfl_sync(0xFFFFFFFFu, uq, lbase + 2);
+            const uint32_t p3 = __shfl_sync(0xFFFFFFFFu, uq, lbase + 3);
+            const uint32_t w_lo = p0 | (p1 << 16);
+            const uint32_t w_hi = p2 | (p3 << 16);
+
+            const uint32_t w_lo_prev = (w_lo << 8) | prev_q[m];
+            const uint32_t w_hi_prev = (w_hi << 8) | (w_lo >> 24);
+            prev_q[m] = w_hi >> 24;
+
+            st0 = ((((w_lo_prev >> sh) & 0xFFu) << 8) | ((w_lo >> sh) & 0xFFu)) & 0x7FFFu;
+            st1 = ((((w_hi_prev >> sh) & 0xFFu) << 8) | ((w_hi >> sh) & 0xFFu)) & 0x7FFFu;
+        } else {
+            constexpr int NH = 2 * KB;
+            const int off_lo_q = (24 - 8 * q) * KB;
+            const int h_base = off_lo_q >> 4;
+            const int bit0   = off_lo_q & 15;
+            const uint64_t w0 = tq_imma_fetch_h<NH>(p01[m], p23[m], lbase, h_base + 0);
+            const uint64_t w1 = tq_imma_fetch_h<NH>(p01[m], p23[m], lbase, h_base + 1);
+            const uint64_t w2 = tq_imma_fetch_h<NH>(p01[m], p23[m], lbase, h_base + 2);
+            const uint64_t w3 = tq_imma_fetch_h<NH>(p01[m], p23[m], lbase, h_base + 3);
+            if constexpr (KB == 6) {
+                const uint64_t w64 = w0 | (w1 << 16) | (w2 << 32) | (w3 << 48);
+                st0 = (uint32_t)(w64 >> ((7 - t) * 6)) & 0x7FFFu;
+                st1 = (uint32_t)(w64 >> ((3 - t) * 6)) & 0x7FFFu;
+            } else {
+                const uint64_t w4 = tq_imma_fetch_h<NH>(p01[m], p23[m], lbase, h_base + 4);
+                const uint64_t w_lo64 = w0 | (w1 << 16) | (w2 << 32) | (w3 << 48);
+                const uint64_t w_hi64 = w1 | (w2 << 16) | (w3 << 32) | (w4 << 48);
+                st0 = (uint32_t)(w_hi64 >> (bit0 + (7 - t) * 7 - 16)) & 0x7FFFu;
+                st1 = (uint32_t)(w_lo64 >> (bit0 + (3 - t) * 7)) & 0x7FFFu;
+            }
+        }
+
+        const uint32_t x0 = st0 * 0x9e3779b1u;
+        a_lo[m] = (int)((uint32_t)s_lut[x0 >> 21] | ((uint32_t)s_lut[(x0 >> 10) & 2047u] << 16));
+        const uint32_t x1 = st1 * 0x9e3779b1u;
+        a_hi[m] = (int)((uint32_t)s_lut[x1 >> 21] | ((uint32_t)s_lut[(x1 >> 10) & 2047u] << 16));
+    }
+}
+
+template <int KB, int N_BLK, bool SCALE128, int NT, int NU, int ND>
 __device__ __forceinline__ void tq_imma_tile_16xN(const uint8_t* const (&w_row)[2],
                                                   int blk0,
                                                   int nblk_tile,
                                                   const uint16_t* __restrict__ s_lut,
-                                                  const uint4 (&s_act_q)[32][16],
-                                                  const float (&s_act_d)[8][32],
+                                                  const uint4 (&s_act_q)[NT][NU],
+                                                  const float (&s_act_d)[ND][NT],
                                                   int lane,
                                                   float (&acc)[2][N_BLK][2]) {
     constexpr size_t BLK_BYTES = 2u + 4u * (size_t)KB;
@@ -628,96 +743,105 @@ __device__ __forceinline__ void tq_imma_tile_16xN(const uint8_t* const (&w_row)[
             }
         }
 
-        #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            int a_lo[2], a_hi[2];
+        if constexpr (SCALE128) {
+            int A_lo[4][2], A_hi[4][2];
             #pragma unroll
-            for (int m = 0; m < 2; ++m) {
-                uint32_t st0, st1;
-                if constexpr (KB == 8) {
-                    const uint32_t uq = (uint32_t)__ldg(qs16[m] + (q << 2) + t);
-                    const uint32_t p0 = __shfl_sync(0xFFFFFFFFu, uq, lbase + 0);
-                    const uint32_t p1 = __shfl_sync(0xFFFFFFFFu, uq, lbase + 1);
-                    const uint32_t p2 = __shfl_sync(0xFFFFFFFFu, uq, lbase + 2);
-                    const uint32_t p3 = __shfl_sync(0xFFFFFFFFu, uq, lbase + 3);
-                    const uint32_t w_lo = p0 | (p1 << 16);
-                    const uint32_t w_hi = p2 | (p3 << 16);
-
-                    const uint32_t w_lo_prev = (w_lo << 8) | prev_q[m];
-                    const uint32_t w_hi_prev = (w_hi << 8) | (w_lo >> 24);
-                    prev_q[m] = w_hi >> 24;
-
-                    st0 = ((((w_lo_prev >> sh) & 0xFFu) << 8) | ((w_lo >> sh) & 0xFFu)) & 0x7FFFu;
-                    st1 = ((((w_hi_prev >> sh) & 0xFFu) << 8) | ((w_hi >> sh) & 0xFFu)) & 0x7FFFu;
-                } else {
-                    constexpr int NH = 2 * KB;
-                    const int off_lo_q = (24 - 8 * q) * KB;
-                    const int h_base = off_lo_q >> 4;
-                    const int bit0   = off_lo_q & 15;
-                    const uint64_t w0 = tq_imma_fetch_h<NH>(p01[m], p23[m], lbase, h_base + 0);
-                    const uint64_t w1 = tq_imma_fetch_h<NH>(p01[m], p23[m], lbase, h_base + 1);
-                    const uint64_t w2 = tq_imma_fetch_h<NH>(p01[m], p23[m], lbase, h_base + 2);
-                    const uint64_t w3 = tq_imma_fetch_h<NH>(p01[m], p23[m], lbase, h_base + 3);
-                    if constexpr (KB == 6) {
-                        const uint64_t w64 = w0 | (w1 << 16) | (w2 << 32) | (w3 << 48);
-                        st0 = (uint32_t)(w64 >> ((7 - t) * 6)) & 0x7FFFu;
-                        st1 = (uint32_t)(w64 >> ((3 - t) * 6)) & 0x7FFFu;
-                    } else {
-                        const uint64_t w4 = tq_imma_fetch_h<NH>(p01[m], p23[m], lbase, h_base + 4);
-                        const uint64_t w_lo64 = w0 | (w1 << 16) | (w2 << 32) | (w3 << 48);
-                        const uint64_t w_hi64 = w1 | (w2 << 16) | (w3 << 32) | (w4 << 48);
-                        st0 = (uint32_t)(w_hi64 >> (bit0 + (7 - t) * 7 - 16)) & 0x7FFFu;
-                        st1 = (uint32_t)(w_lo64 >> (bit0 + (3 - t) * 7)) & 0x7FFFu;
-                    }
-                }
-
-                const uint32_t x0 = st0 * 0x9e3779b1u;
-                a_lo[m] = (int)((uint32_t)s_lut[x0 >> 21] | ((uint32_t)s_lut[(x0 >> 10) & 2047u] << 16));
-                const uint32_t x1 = st1 * 0x9e3779b1u;
-                a_hi[m] = (int)((uint32_t)s_lut[x1 >> 21] | ((uint32_t)s_lut[(x1 >> 10) & 2047u] << 16));
+            for (int q = 0; q < 4; ++q) {
+                tq_imma_decode_q<KB>(qs16, prev_q, p01, p23, q, t, lbase, sh, s_lut, A_lo[q], A_hi[q]);
             }
-
-            const int u0 = (kb << 3) + (q << 1);
-            const int u1 = u0 + 1;
-            const int d_row = (kb << 2) + q;
-            int b_lo[N_BLK], b_hi[N_BLK];
-            float2 da2[N_BLK];
             #pragma unroll
             for (int nb = 0; nb < N_BLK; ++nb) {
                 const int n = (nb << 3) + g;
-                const int swz0 = (u0 & ~7) | ((u0 ^ n) & 7);
-                const int swz1 = (u1 & ~7) | ((u1 ^ n) & 7);
-                b_lo[nb] = static_cast<int>(reinterpret_cast<const uint32_t*>(&s_act_q[n][swz0])[t]);
-                b_hi[nb] = static_cast<int>(reinterpret_cast<const uint32_t*>(&s_act_q[n][swz1])[t]);
-                da2[nb]  = *reinterpret_cast<const float2*>(&s_act_d[d_row][(nb << 3) + (t << 1)]);
+                int c[4];
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const int u0 = (kb << 3) + (q << 1);
+                    const int u1 = u0 + 1;
+                    const int swz0 = (u0 & ~7) | ((u0 ^ n) & 7);
+                    const int swz1 = (u1 & ~7) | ((u1 ^ n) & 7);
+                    const int b_lo = static_cast<int>(reinterpret_cast<const uint32_t*>(&s_act_q[n][swz0])[t]);
+                    const int b_hi = static_cast<int>(reinterpret_cast<const uint32_t*>(&s_act_q[n][swz1])[t]);
+                    if (q == 0) tq_mma_m16n8k32_s8_zero(c, A_lo[q][0], A_lo[q][1], A_hi[q][0], A_hi[q][1], b_lo, b_hi);
+                    else        tq_mma_m16n8k32_s8(c, A_lo[q][0], A_lo[q][1], A_hi[q][0], A_hi[q][1], b_lo, b_hi);
+                }
+                const float2 da2 = *reinterpret_cast<const float2*>(&s_act_d[kb][(nb << 3) + (t << 1)]);
+                #pragma unroll
+                for (int m = 0; m < 2; ++m) {
+                    acc[m][nb][0] = fmaf(dw[m] * da2.x, (float)c[2 * m], acc[m][nb][0]);
+                    acc[m][nb][1] = fmaf(dw[m] * da2.y, (float)c[2 * m + 1], acc[m][nb][1]);
+                }
             }
-
+        } else {
             #pragma unroll
-            for (int m = 0; m < 2; ++m) {
+            for (int q = 0; q < 4; ++q) {
+                int a_lo[2], a_hi[2];
+                tq_imma_decode_q<KB>(qs16, prev_q, p01, p23, q, t, lbase, sh, s_lut, a_lo, a_hi);
+
+                const int u0 = (kb << 3) + (q << 1);
+                const int u1 = u0 + 1;
+                const int d_row = (kb << 2) + q;
                 #pragma unroll
                 for (int nb = 0; nb < N_BLK; ++nb) {
-                    int c[2] = {0, 0};
-                    tq_mma_m8n8k16_s8(c, a_lo[m], b_lo[nb]);
-                    tq_mma_m8n8k16_s8(c, a_hi[m], b_hi[nb]);
-                    acc[m][nb][0] = fmaf(dw[m] * da2[nb].x, (float)c[0], acc[m][nb][0]);
-                    acc[m][nb][1] = fmaf(dw[m] * da2[nb].y, (float)c[1], acc[m][nb][1]);
+                    const int n = (nb << 3) + g;
+                    const int swz0 = (u0 & ~7) | ((u0 ^ n) & 7);
+                    const int swz1 = (u1 & ~7) | ((u1 ^ n) & 7);
+                    const int b_lo = static_cast<int>(reinterpret_cast<const uint32_t*>(&s_act_q[n][swz0])[t]);
+                    const int b_hi = static_cast<int>(reinterpret_cast<const uint32_t*>(&s_act_q[n][swz1])[t]);
+                    const float2 da2 = *reinterpret_cast<const float2*>(&s_act_d[d_row][(nb << 3) + (t << 1)]);
+                    int c[4];
+                    tq_mma_m16n8k32_s8_zero(c, a_lo[0], a_lo[1], a_hi[0], a_hi[1], b_lo, b_hi);
+                    #pragma unroll
+                    for (int m = 0; m < 2; ++m) {
+                        acc[m][nb][0] = fmaf(dw[m] * da2.x, (float)c[2 * m], acc[m][nb][0]);
+                        acc[m][nb][1] = fmaf(dw[m] * da2.y, (float)c[2 * m + 1], acc[m][nb][1]);
+                    }
                 }
             }
         }
     }
 }
 
-template <int KB, int N_BLK>
+// Rows of 128 intermediate values per token: optional rotation, then the Q8_1 image.
+__device__ __forceinline__ void tq_w1_imma_epilogue(const float (&s_rel)[32][132], int nc, int row_base, int task0,
+                                                    uint8_t* __restrict__ inter_act_img, int I, size_t i_cs, size_t i_dsz,
+                                                    bool had_w2, const float* __restrict__ had_w2_signs,
+                                                    int warp_id, int lane) {
+    const int qblk0 = row_base >> 5;
+    for (int j = warp_id; j < nc; j += 8) {
+        float v[4];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) v[k] = s_rel[j][(k << 5) + lane];
+        if (had_w2) {
+            if (had_w2_signs != nullptr) {
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) v[k] *= __ldg(had_w2_signs + row_base + (k << 5) + lane);
+            }
+            tq_fwht128_warp(v, lane);
+        }
+        uint8_t* dst = inter_act_img + (size_t)(task0 + j) * i_cs;
+        if (had_w2) {
+            tq_store_q8_block_128(v, qblk0, lane, dst, I, i_dsz);
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) tq_store_q8_block_32(v[k], qblk0 + k, lane, dst, I, i_dsz);
+        }
+    }
+}
+
+template <int KB, int N_BLK, bool SCALE128, int NT, int NU, int ND>
 __device__ __forceinline__ void tq_w1_imma_chunk(const uint8_t* __restrict__ latent_img,
                                                  const uint8_t* __restrict__ w1_packed,
                                                  const int32_t* __restrict__ s_tok_id,
                                                  const uint16_t* __restrict__ s_lut,
-                                                 uint4 (&s_act_q)[32][16],
-                                                 float (&s_act_d)[8][32],
-                                                 float (&s_rel)[32][128],
+                                                 uint4 (&s_act_q)[NT][NU],
+                                                 float (&s_act_d)[ND][NT],
+                                                 float (&s_rel)[32][132],
                                                  int row_base, int nc, int L, int I,
                                                  size_t l_cs, size_t rb,
                                                  float clamp_scale,
+                                                 int task0, uint8_t* __restrict__ inter_act_img,
+                                                 size_t i_cs, size_t i_dsz,
+                                                 bool had_w2, const float* __restrict__ had_w2_signs,
                                                  int warp_id, int lane) {
     const int g = lane >> 2;
     const int t = lane & 3;
@@ -737,13 +861,11 @@ __device__ __forceinline__ void tq_w1_imma_chunk(const uint8_t* __restrict__ lat
             acc[m][nb][1] = 0.0f;
         }
 
-    for (int k0 = 0; k0 < L; k0 += 256) {
-        const int k_tile    = (L - k0 < 256) ? (L - k0) : 256;
+    for (int k0 = 0; k0 < L; k0 += NU * 16) {
+        const int k_tile    = (L - k0 < NU * 16) ? (L - k0) : NU * 16;
         const int nblk_tile = k_tile >> 7;
         const int q_u4      = k_tile >> 4;
-        const int d_f       = k_tile >> 5;
         const int q_shift   = (k_tile == 256) ? 4 : 3;
-        const int d_shift   = (k_tile == 256) ? 3 : 2;
 
         const int tot_q = nc * q_u4;
         for (int idx = threadIdx.x; idx < tot_q; idx += 256) {
@@ -754,38 +876,60 @@ __device__ __forceinline__ void tq_w1_imma_chunk(const uint8_t* __restrict__ lat
             const int swz_u  = (u & ~7) | ((u ^ j) & 7);
             s_act_q[j][swz_u] = __ldg(src + u);
         }
-        const int tot_d = nc * d_f;
-        for (int idx = threadIdx.x; idx < tot_d; idx += 256) {
-            const int j   = idx >> d_shift;
-            const int f   = idx & (d_f - 1);
-            const int tok = s_tok_id[j];
-            const float* src_d = reinterpret_cast<const float*>(latent_img + (size_t)tok * l_cs + L);
-            s_act_d[f][j] = __ldg(src_d + (k0 >> 5) + f);
+        if constexpr (SCALE128) {
+            const int d_shift = (k_tile == 256) ? 1 : 0;
+            const int tot_d   = nc << d_shift;
+            for (int idx = threadIdx.x; idx < tot_d; idx += 256) {
+                const int j   = idx >> d_shift;
+                const int b   = idx & (nblk_tile - 1);
+                const int tok = s_tok_id[j];
+                const float* src_d = reinterpret_cast<const float*>(latent_img + (size_t)tok * l_cs + L);
+                s_act_d[b][j] = __ldg(src_d + (k0 >> 5) + (b << 2));
+            }
+        } else {
+            const int d_f     = k_tile >> 5;
+            const int d_shift = (k_tile == 256) ? 3 : 2;
+            const int tot_d   = nc * d_f;
+            for (int idx = threadIdx.x; idx < tot_d; idx += 256) {
+                const int j   = idx >> d_shift;
+                const int f   = idx & (d_f - 1);
+                const int tok = s_tok_id[j];
+                const float* src_d = reinterpret_cast<const float*>(latent_img + (size_t)tok * l_cs + L);
+                s_act_d[f][j] = __ldg(src_d + (k0 >> 5) + f);
+            }
         }
         __syncthreads();
 
-        tq_imma_tile_16xN<KB, N_BLK>(w_row, k0 >> 7, nblk_tile, s_lut, s_act_q, s_act_d, lane, acc);
+        tq_imma_tile_16xN<KB, N_BLK, SCALE128>(w_row, k0 >> 7, nblk_tile, s_lut, s_act_q, s_act_d, lane, acc);
         __syncthreads();
     }
 
-    #pragma unroll
-    for (int m = 0; m < 2; ++m) {
-        const int local_r = warp_id * 16 + m * 8 + g;
-        const int row     = row_base + local_r;
+    for (int jb = 0; jb < nc; jb += 32) {
+        const int jn = (nc - jb < 32) ? (nc - jb) : 32;
         #pragma unroll
-        for (int nb = 0; nb < N_BLK; ++nb) {
-            const int j0 = (nb << 3) + (t << 1);
-            if (j0 < nc) {
-                s_rel[j0][local_r] = (row < I) ? tq_clamped_relu2(acc[m][nb][0], clamp_scale) : 0.0f;
-            }
-            if (j0 + 1 < nc) {
-                s_rel[j0 + 1][local_r] = (row < I) ? tq_clamped_relu2(acc[m][nb][1], clamp_scale) : 0.0f;
+        for (int m = 0; m < 2; ++m) {
+            const int local_r = warp_id * 16 + m * 8 + g;
+            const int row     = row_base + local_r;
+            #pragma unroll
+            for (int nb = 0; nb < N_BLK; ++nb) {
+                const int j0 = (nb << 3) + (t << 1) - jb;
+                if (j0 >= 0 && j0 < jn) {
+                    s_rel[j0][local_r] = (row < I) ? tq_clamped_relu2(acc[m][nb][0], clamp_scale) : 0.0f;
+                    if (j0 + 1 < jn) {
+                        s_rel[j0 + 1][local_r] = (row < I) ? tq_clamped_relu2(acc[m][nb][1], clamp_scale) : 0.0f;
+                    }
+                }
             }
         }
+        __syncthreads();
+        tq_w1_imma_epilogue(s_rel, jn, row_base, task0 + jb, inter_act_img, I, i_cs, i_dsz, had_w2, had_w2_signs, warp_id, lane);
+        __syncthreads();
     }
 }
 
-template <int KB>
+// WIDE = false runs the groups of up to 32 tokens, WIDE = true the larger ones. Two kernels, because the wide one
+// needs more registers and shared memory, and fewer blocks per SM would slow the small groups down.
+template <int KB, bool WIDE, bool SCALE128>
 __global__ void __launch_bounds__(256, 2)
 k_tq_moe_w1_grouped_imma(const uint8_t* __restrict__ latent_img,
                          const GpuExpertGroup* __restrict__ groups,
@@ -798,17 +942,23 @@ k_tq_moe_w1_grouped_imma(const uint8_t* __restrict__ latent_img,
                          float clamp_scale,
                          bool had_w2,
                          const float* __restrict__ had_w2_signs) {
+    constexpr int NT = WIDE ? 128 : 32, NU = WIDE ? 8 : 16;  // tokens per chunk, 16-value units per tile
+    constexpr int ND = SCALE128 ? (NU / 8) : (NU / 2);       // scales per tile (1 per 128 or 1 per 32)
     const int row_base = blockIdx.x * 128;
     if (row_base >= I) return;
+    if (gridDim.y == (unsigned)n_groups) {
+        const int c = groups[blockIdx.y].count;
+        if (c <= 0 || (c > 32) != WIDE) return;
+    }
 
     __shared__ alignas(16) uint16_t s_lut[2048];
-    __shared__ int32_t s_tok_id[32];
+    __shared__ int32_t s_tok_id[NT];
     union W1ImmaSmem {
         struct {
-            uint4 q[32][16];   // 8 KiB (32 tokens x 256 int8)
-            float d[8][32];    // 1 KiB (8 Q8_1 scales x 32 tokens)
+            uint4 q[NT][NU];   // int8 activations of one tile, 8 or 16 KiB
+            float d[ND][NT];   // their Q8_1 scales, 0.25-2 KiB
         } act;
-        float rel[32][128];    // 16 KiB epilogue buffer
+        float rel[32][132];    // conflict-free epilogue buffer (16.5 KiB)
     };
     __shared__ alignas(16) W1ImmaSmem smem;
 
@@ -823,9 +973,10 @@ k_tq_moe_w1_grouped_imma(const uint8_t* __restrict__ latent_img,
 
     for (int g = blockIdx.y; g < n_groups; g += gridDim.y) {
         const GpuExpertGroup grp = groups[g];
+        if (grp.count <= 0 || (grp.count > 32) != WIDE) continue;
 
-        for (int off = 0; off < grp.count; off += 32) {
-            const int nc = (grp.count - off < 32) ? (grp.count - off) : 32;
+        for (int off = 0, nc = 0; off < grp.count; off += nc) {
+            nc = (grp.count - off < NT) ? (grp.count - off) : NT;
             if (nc == 1) {
                 const int tok = (group_tok_ids != nullptr)
                     ? __ldg(group_tok_ids + grp.tok_offset + off)
@@ -849,6 +1000,10 @@ k_tq_moe_w1_grouped_imma(const uint8_t* __restrict__ latent_img,
                         smem.rel[0][local_r0 + 1] = (r1 < I) ? tq_clamped_relu2(s1, clamp_scale) : 0.0f;
                     }
                 }
+                __syncthreads();
+                tq_w1_imma_epilogue(smem.rel, 1, row_base, grp.tok_offset + off, inter_act_img, I, i_cs, i_dsz,
+                                    had_w2, had_w2_signs, warp_id, lane);
+                __syncthreads();
             } else {
                 if (threadIdx.x < nc) {
                     s_tok_id[threadIdx.x] = (group_tok_ids != nullptr)
@@ -857,60 +1012,56 @@ k_tq_moe_w1_grouped_imma(const uint8_t* __restrict__ latent_img,
                 }
                 __syncthreads();
 
-                if (nc <= 8) {
-                    tq_w1_imma_chunk<KB, 1>(latent_img, grp.w1_packed, s_tok_id, s_lut,
-                                            smem.act.q, smem.act.d, smem.rel,
-                                            row_base, nc, L, I, l_cs, rb, clamp_scale, warp_id, lane);
-                } else if (nc <= 16) {
-                    tq_w1_imma_chunk<KB, 2>(latent_img, grp.w1_packed, s_tok_id, s_lut,
-                                            smem.act.q, smem.act.d, smem.rel,
-                                            row_base, nc, L, I, l_cs, rb, clamp_scale, warp_id, lane);
-                } else if (nc <= 24) {
-                    tq_w1_imma_chunk<KB, 3>(latent_img, grp.w1_packed, s_tok_id, s_lut,
-                                            smem.act.q, smem.act.d, smem.rel,
-                                            row_base, nc, L, I, l_cs, rb, clamp_scale, warp_id, lane);
-                } else {
-                    tq_w1_imma_chunk<KB, 4>(latent_img, grp.w1_packed, s_tok_id, s_lut,
-                                            smem.act.q, smem.act.d, smem.rel,
-                                            row_base, nc, L, I, l_cs, rb, clamp_scale, warp_id, lane);
-                }
-            }
-            __syncthreads();
-
-            for (int j = warp_id; j < nc; j += 8) {
-                float v[4];
-                #pragma unroll
-                for (int k = 0; k < 4; ++k) v[k] = smem.rel[j][(k << 5) + lane];
-                if (had_w2) {
-                    if (had_w2_signs != nullptr) {
-                        #pragma unroll
-                        for (int k = 0; k < 4; ++k) {
-                            v[k] *= __ldg(had_w2_signs + row_base + (k << 5) + lane);
-                        }
+                if constexpr (WIDE) {
+                    if (nc <= 48) {
+                        tq_w1_imma_chunk<KB, 6, SCALE128>(latent_img, grp.w1_packed, s_tok_id, s_lut, smem.act.q, smem.act.d, smem.rel,
+                                                row_base, nc, L, I, l_cs, rb, clamp_scale, grp.tok_offset + off,
+                                                inter_act_img, i_cs, i_dsz, had_w2, had_w2_signs, warp_id, lane);
+                    } else if (nc <= 64) {
+                        tq_w1_imma_chunk<KB, 8, SCALE128>(latent_img, grp.w1_packed, s_tok_id, s_lut, smem.act.q, smem.act.d, smem.rel,
+                                                row_base, nc, L, I, l_cs, rb, clamp_scale, grp.tok_offset + off,
+                                                inter_act_img, i_cs, i_dsz, had_w2, had_w2_signs, warp_id, lane);
+                    } else if (nc <= 96) {
+                        tq_w1_imma_chunk<KB, 12, SCALE128>(latent_img, grp.w1_packed, s_tok_id, s_lut, smem.act.q, smem.act.d, smem.rel,
+                                                row_base, nc, L, I, l_cs, rb, clamp_scale, grp.tok_offset + off,
+                                                inter_act_img, i_cs, i_dsz, had_w2, had_w2_signs, warp_id, lane);
+                    } else {
+                        tq_w1_imma_chunk<KB, 16, SCALE128>(latent_img, grp.w1_packed, s_tok_id, s_lut, smem.act.q, smem.act.d, smem.rel,
+                                                row_base, nc, L, I, l_cs, rb, clamp_scale, grp.tok_offset + off,
+                                                inter_act_img, i_cs, i_dsz, had_w2, had_w2_signs, warp_id, lane);
                     }
-                    tq_fwht128_warp(v, lane);
-                }
-                const int task = grp.tok_offset + off + j;
-                uint8_t* dst = inter_act_img + (size_t)task * i_cs;
-                const int qblk0 = row_base >> 5;
-                #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    tq_store_q8_block_32(v[k], qblk0 + k, lane, dst, I, i_dsz);
+                } else {
+                    if (nc <= 8) {
+                        tq_w1_imma_chunk<KB, 1, SCALE128>(latent_img, grp.w1_packed, s_tok_id, s_lut, smem.act.q, smem.act.d, smem.rel,
+                                                row_base, nc, L, I, l_cs, rb, clamp_scale, grp.tok_offset + off,
+                                                inter_act_img, i_cs, i_dsz, had_w2, had_w2_signs, warp_id, lane);
+                    } else if (nc <= 16) {
+                        tq_w1_imma_chunk<KB, 2, SCALE128>(latent_img, grp.w1_packed, s_tok_id, s_lut, smem.act.q, smem.act.d, smem.rel,
+                                                row_base, nc, L, I, l_cs, rb, clamp_scale, grp.tok_offset + off,
+                                                inter_act_img, i_cs, i_dsz, had_w2, had_w2_signs, warp_id, lane);
+                    } else if (nc <= 24) {
+                        tq_w1_imma_chunk<KB, 3, SCALE128>(latent_img, grp.w1_packed, s_tok_id, s_lut, smem.act.q, smem.act.d, smem.rel,
+                                                row_base, nc, L, I, l_cs, rb, clamp_scale, grp.tok_offset + off,
+                                                inter_act_img, i_cs, i_dsz, had_w2, had_w2_signs, warp_id, lane);
+                    } else {
+                        tq_w1_imma_chunk<KB, 4, SCALE128>(latent_img, grp.w1_packed, s_tok_id, s_lut, smem.act.q, smem.act.d, smem.rel,
+                                                row_base, nc, L, I, l_cs, rb, clamp_scale, grp.tok_offset + off,
+                                                inter_act_img, i_cs, i_dsz, had_w2, had_w2_signs, warp_id, lane);
+                    }
                 }
             }
-            __syncthreads();
         }
     }
 }
 
-template <int KB, int N_BLK>
+template <int KB, int N_BLK, bool SCALE128, int NT, int NU, int ND>
 __device__ __forceinline__ void tq_w2_imma_chunk(const uint8_t* __restrict__ xb_g,
                                                  const uint8_t* __restrict__ w2_packed,
                                                  const int32_t* __restrict__ s_tok_id,
                                                  const float* __restrict__ s_tok_wt,
                                                  const uint16_t* __restrict__ s_lut,
-                                                 uint4 (&s_act_q)[32][16],
-                                                 float (&s_act_d)[8][32],
+                                                 uint4 (&s_act_q)[NT][NU],
+                                                 float (&s_act_d)[ND][NT],
                                                  float* __restrict__ latent_accum,
                                                  int block_row0, int nc, int L, int I,
                                                  size_t i_cs, size_t rb,
@@ -933,32 +1084,44 @@ __device__ __forceinline__ void tq_w2_imma_chunk(const uint8_t* __restrict__ xb_
             acc[m][nb][1] = 0.0f;
         }
 
-    for (int k0 = 0; k0 < I; k0 += 256) {
-        const int k_tile    = (I - k0 < 256) ? (I - k0) : 256;
+    constexpr int THREADS = (NT > 32) ? 256 : 128;
+    for (int k0 = 0; k0 < I; k0 += NU * 16) {
+        const int k_tile    = (I - k0 < NU * 16) ? (I - k0) : NU * 16;
         const int nblk_tile = k_tile >> 7;
         const int q_u4      = k_tile >> 4;
-        const int d_f       = k_tile >> 5;
         const int q_shift   = (k_tile == 256) ? 4 : 3;
-        const int d_shift   = (k_tile == 256) ? 3 : 2;
 
         const int tot_q = nc * q_u4;
-        for (int idx = threadIdx.x; idx < tot_q; idx += 128) {
+        for (int idx = threadIdx.x; idx < tot_q; idx += THREADS) {
             const int j = idx >> q_shift;
             const int u = idx & (q_u4 - 1);
             const uint4* src = reinterpret_cast<const uint4*>(xb_g + (size_t)j * i_cs + k0);
             const int swz_u  = (u & ~7) | ((u ^ j) & 7);
             s_act_q[j][swz_u] = __ldg(src + u);
         }
-        const int tot_d = nc * d_f;
-        for (int idx = threadIdx.x; idx < tot_d; idx += 128) {
-            const int j = idx >> d_shift;
-            const int f = idx & (d_f - 1);
-            const float* src_d = reinterpret_cast<const float*>(xb_g + (size_t)j * i_cs + I);
-            s_act_d[f][j] = __ldg(src_d + (k0 >> 5) + f);
+        if constexpr (SCALE128) {
+            const int d_shift = (k_tile == 256) ? 1 : 0;
+            const int tot_d   = nc << d_shift;
+            for (int idx = threadIdx.x; idx < tot_d; idx += THREADS) {
+                const int j = idx >> d_shift;
+                const int b = idx & (nblk_tile - 1);
+                const float* src_d = reinterpret_cast<const float*>(xb_g + (size_t)j * i_cs + I);
+                s_act_d[b][j] = __ldg(src_d + (k0 >> 5) + (b << 2));
+            }
+        } else {
+            const int d_f     = k_tile >> 5;
+            const int d_shift = (k_tile == 256) ? 3 : 2;
+            const int tot_d   = nc * d_f;
+            for (int idx = threadIdx.x; idx < tot_d; idx += THREADS) {
+                const int j = idx >> d_shift;
+                const int f = idx & (d_f - 1);
+                const float* src_d = reinterpret_cast<const float*>(xb_g + (size_t)j * i_cs + I);
+                s_act_d[f][j] = __ldg(src_d + (k0 >> 5) + f);
+            }
         }
         __syncthreads();
 
-        tq_imma_tile_16xN<KB, N_BLK>(w_row, k0 >> 7, nblk_tile, s_lut, s_act_q, s_act_d, lane, acc);
+        tq_imma_tile_16xN<KB, N_BLK, SCALE128>(w_row, k0 >> 7, nblk_tile, s_lut, s_act_q, s_act_d, lane, acc);
         __syncthreads();
     }
 
@@ -981,8 +1144,8 @@ __device__ __forceinline__ void tq_w2_imma_chunk(const uint8_t* __restrict__ xb_
     __syncthreads();
 }
 
-template <int KB>
-__global__ void __launch_bounds__(128, 4)
+template <int KB, bool WIDE, bool SCALE128>
+__global__ void __launch_bounds__(WIDE ? 256 : 128, WIDE ? 2 : 4)
 k_tq_moe_w2_grouped_imma(const uint8_t* __restrict__ inter_act_img,
                          const GpuExpertGroup* __restrict__ groups,
                          int n_groups,
@@ -991,29 +1154,38 @@ k_tq_moe_w2_grouped_imma(const uint8_t* __restrict__ inter_act_img,
                          float* __restrict__ latent_accum,
                          int L, int I,
                          size_t i_cs) {
-    const int block_row0 = blockIdx.x * 64;
+    constexpr int NT = WIDE ? 128 : 32, NU = WIDE ? 8 : 16;
+    constexpr int ND = SCALE128 ? (NU / 8) : (NU / 2);
+    constexpr int THREADS = WIDE ? 256 : 128;
+    const int block_row0 = blockIdx.x * (THREADS / 2);
     if (block_row0 >= L) return;
+    if (gridDim.y == (unsigned)n_groups) {
+        const int c = groups[blockIdx.y].count;
+        if (c <= 0 || (c > 32) != WIDE) return;
+    }
 
     __shared__ alignas(16) uint16_t s_lut[2048];
-    __shared__ alignas(16) uint4 s_act_q[32][16];  // 8 KiB
-    __shared__ alignas(16) float s_act_d[8][32];   // 1 KiB
-    __shared__ int32_t s_tok_id[32];
-    __shared__ float   s_tok_wt[32];
+    struct W2ImmaSmem { uint4 q[NT][NU]; float d[ND][NT]; };  // 8.25-18 KiB
+    __shared__ alignas(16) W2ImmaSmem smem;
+    __shared__ int32_t s_tok_id[NT];
+    __shared__ float   s_tok_wt[NT];
 
-    reinterpret_cast<uint4*>(s_lut)[threadIdx.x]       = __ldg(reinterpret_cast<const uint4*>(tq_lut_i8) + threadIdx.x);
-    reinterpret_cast<uint4*>(s_lut)[threadIdx.x + 128] = __ldg(reinterpret_cast<const uint4*>(tq_lut_i8) + threadIdx.x + 128);
+    for (int i = threadIdx.x; i < 256; i += THREADS) {
+        reinterpret_cast<uint4*>(s_lut)[i] = __ldg(reinterpret_cast<const uint4*>(tq_lut_i8) + i);
+    }
     __syncthreads();
 
     constexpr size_t BLK_BYTES = 2u + 4u * (size_t)KB;
-    const int warp_id = threadIdx.x >> 5;  // 0..3
+    const int warp_id = threadIdx.x >> 5;  // 0..3, wide 0..7
     const int lane    = threadIdx.x & 31;
     const size_t rb   = (size_t)(I >> 7) * BLK_BYTES;
 
     for (int g = blockIdx.y; g < n_groups; g += gridDim.y) {
         const GpuExpertGroup grp = groups[g];
+        if (grp.count <= 0 || (grp.count > 32) != WIDE) continue;
 
-        for (int off = 0; off < grp.count; off += 32) {
-            const int nc = (grp.count - off < 32) ? (grp.count - off) : 32;
+        for (int off = 0, nc = 0; off < grp.count; off += nc) {
+            nc = (grp.count - off < NT) ? (grp.count - off) : NT;
             const uint8_t* xb_g = inter_act_img + (size_t)(grp.tok_offset + off) * i_cs;
             if (nc == 1) {
                 const int idx = grp.tok_offset + off;
@@ -1047,18 +1219,34 @@ k_tq_moe_w2_grouped_imma(const uint8_t* __restrict__ inter_act_img,
                 }
                 __syncthreads();
 
-                if (nc <= 8) {
-                    tq_w2_imma_chunk<KB, 1>(xb_g, grp.w2_packed, s_tok_id, s_tok_wt, s_lut, s_act_q, s_act_d,
-                                            latent_accum, block_row0, nc, L, I, i_cs, rb, warp_id, lane);
-                } else if (nc <= 16) {
-                    tq_w2_imma_chunk<KB, 2>(xb_g, grp.w2_packed, s_tok_id, s_tok_wt, s_lut, s_act_q, s_act_d,
-                                            latent_accum, block_row0, nc, L, I, i_cs, rb, warp_id, lane);
-                } else if (nc <= 24) {
-                    tq_w2_imma_chunk<KB, 3>(xb_g, grp.w2_packed, s_tok_id, s_tok_wt, s_lut, s_act_q, s_act_d,
-                                            latent_accum, block_row0, nc, L, I, i_cs, rb, warp_id, lane);
+                if constexpr (WIDE) {
+                    if (nc <= 48) {
+                        tq_w2_imma_chunk<KB, 6, SCALE128>(xb_g, grp.w2_packed, s_tok_id, s_tok_wt, s_lut, smem.q, smem.d,
+                                                latent_accum, block_row0, nc, L, I, i_cs, rb, warp_id, lane);
+                    } else if (nc <= 64) {
+                        tq_w2_imma_chunk<KB, 8, SCALE128>(xb_g, grp.w2_packed, s_tok_id, s_tok_wt, s_lut, smem.q, smem.d,
+                                                latent_accum, block_row0, nc, L, I, i_cs, rb, warp_id, lane);
+                    } else if (nc <= 96) {
+                        tq_w2_imma_chunk<KB, 12, SCALE128>(xb_g, grp.w2_packed, s_tok_id, s_tok_wt, s_lut, smem.q, smem.d,
+                                                latent_accum, block_row0, nc, L, I, i_cs, rb, warp_id, lane);
+                    } else {
+                        tq_w2_imma_chunk<KB, 16, SCALE128>(xb_g, grp.w2_packed, s_tok_id, s_tok_wt, s_lut, smem.q, smem.d,
+                                                latent_accum, block_row0, nc, L, I, i_cs, rb, warp_id, lane);
+                    }
                 } else {
-                    tq_w2_imma_chunk<KB, 4>(xb_g, grp.w2_packed, s_tok_id, s_tok_wt, s_lut, s_act_q, s_act_d,
-                                            latent_accum, block_row0, nc, L, I, i_cs, rb, warp_id, lane);
+                    if (nc <= 8) {
+                        tq_w2_imma_chunk<KB, 1, SCALE128>(xb_g, grp.w2_packed, s_tok_id, s_tok_wt, s_lut, smem.q, smem.d,
+                                                latent_accum, block_row0, nc, L, I, i_cs, rb, warp_id, lane);
+                    } else if (nc <= 16) {
+                        tq_w2_imma_chunk<KB, 2, SCALE128>(xb_g, grp.w2_packed, s_tok_id, s_tok_wt, s_lut, smem.q, smem.d,
+                                                latent_accum, block_row0, nc, L, I, i_cs, rb, warp_id, lane);
+                    } else if (nc <= 24) {
+                        tq_w2_imma_chunk<KB, 3, SCALE128>(xb_g, grp.w2_packed, s_tok_id, s_tok_wt, s_lut, smem.q, smem.d,
+                                                latent_accum, block_row0, nc, L, I, i_cs, rb, warp_id, lane);
+                    } else {
+                        tq_w2_imma_chunk<KB, 4, SCALE128>(xb_g, grp.w2_packed, s_tok_id, s_tok_wt, s_lut, smem.q, smem.d,
+                                                latent_accum, block_row0, nc, L, I, i_cs, rb, warp_id, lane);
+                    }
                 }
             }
         }
@@ -1159,10 +1347,7 @@ k_tq_moe_w1_batched_t1(const uint8_t* __restrict__ latent_img,
             }
         }
         tq_fwht128_warp(v, lane);
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            tq_store_q8_block_32(v[k], qblk0 + k, lane, dst, I, i_dsz);
-        }
+        tq_store_q8_block_128(v, qblk0, lane, dst, I, i_dsz);
     }
 }
 
@@ -1271,8 +1456,7 @@ k_tq_moe_w1_batched_t1_tex(const uint8_t* __restrict__ latent_img,
             for (int k = 0; k < 4; ++k) v[k] *= __ldg(had_w2_signs + row_base + (k << 5) + lane);
         }
         tq_fwht128_warp(v, lane);
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) tq_store_q8_block_32(v[k], qblk0 + k, lane, dst, I, i_dsz);
+        tq_store_q8_block_128(v, qblk0, lane, dst, I, i_dsz);
     }
 }
 
@@ -1745,9 +1929,13 @@ k_tq_moe_w1_grouped_tex(const uint8_t* __restrict__ latent_img,
                     const int task = grp.tok_offset + off;
                     uint8_t* dst = inter_act_img + (size_t)task * i_cs;
                     const int qblk0 = row_base >> 5;
-                    #pragma unroll
-                    for (int k = 0; k < 4; ++k) {
-                        tq_store_q8_block_32(v[k], qblk0 + k, lane, dst, I, i_dsz);
+                    if (had_w2) {
+                        tq_store_q8_block_128(v, qblk0, lane, dst, I, i_dsz);
+                    } else {
+                        #pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            tq_store_q8_block_32(v[k], qblk0 + k, lane, dst, I, i_dsz);
+                        }
                     }
                 }
                 if (off + 1 < grp.count || g + (int)gridDim.y < n_groups) {
@@ -1812,9 +2000,13 @@ k_tq_moe_w1_grouped_tex(const uint8_t* __restrict__ latent_img,
                     const int task = grp.tok_offset + off + warp_id;
                     uint8_t* dst = inter_act_img + (size_t)task * i_cs;
                     const int qblk0 = row_base >> 5;
-                    #pragma unroll
-                    for (int k = 0; k < 4; ++k) {
-                        tq_store_q8_block_32(v[k], qblk0 + k, lane, dst, I, i_dsz);
+                    if (had_w2) {
+                        tq_store_q8_block_128(v, qblk0, lane, dst, I, i_dsz);
+                    } else {
+                        #pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            tq_store_q8_block_32(v[k], qblk0 + k, lane, dst, I, i_dsz);
+                        }
                     }
                 }
                 if (off + 4 < grp.count || g + (int)gridDim.y < n_groups) {
@@ -2049,8 +2241,8 @@ bool nc_tq_imma_bin_ok_impl(int dev) noexcept {
     int8_t bin_ok = s_imma_bin_ok[dev].load(std::memory_order_relaxed);
     if (bin_ok == 0) {
         cudaFuncAttributes a1{}, a2{};
-        const cudaError_t q1 = cudaFuncGetAttributes(&a1, k_tq_moe_w1_grouped_imma<KB1>);
-        const cudaError_t q2 = cudaFuncGetAttributes(&a2, k_tq_moe_w2_grouped_imma<KB2>);
+        const cudaError_t q1 = cudaFuncGetAttributes(&a1, k_tq_moe_w1_grouped_imma<KB1, false, false>);
+        const cudaError_t q2 = cudaFuncGetAttributes(&a2, k_tq_moe_w2_grouped_imma<KB2, false, false>);
         if (q1 == cudaSuccess && q2 == cudaSuccess &&
             a1.binaryVersion >= 75 && a2.binaryVersion >= 75 &&
             a1.ptxVersion >= 75 && a2.ptxVersion >= 75) {
@@ -2101,8 +2293,14 @@ void nc_tq_experts_gpu_grouped_impl(
                 const cudaError_t errs[] = {
                     cudaFuncSetAttribute(k_tq_moe_w1_grouped<KB1>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared),
                     cudaFuncSetAttribute(k_tq_moe_w2_grouped<KB2>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared),
-                    cudaFuncSetAttribute(k_tq_moe_w1_grouped_imma<KB1>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared),
-                    cudaFuncSetAttribute(k_tq_moe_w2_grouped_imma<KB2>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared),
+                    cudaFuncSetAttribute(k_tq_moe_w1_grouped_imma<KB1, true, false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared),
+                    cudaFuncSetAttribute(k_tq_moe_w1_grouped_imma<KB1, true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared),
+                    cudaFuncSetAttribute(k_tq_moe_w1_grouped_imma<KB1, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared),
+                    cudaFuncSetAttribute(k_tq_moe_w1_grouped_imma<KB1, false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared),
+                    cudaFuncSetAttribute(k_tq_moe_w2_grouped_imma<KB2, true, false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared),
+                    cudaFuncSetAttribute(k_tq_moe_w2_grouped_imma<KB2, true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared),
+                    cudaFuncSetAttribute(k_tq_moe_w2_grouped_imma<KB2, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared),
+                    cudaFuncSetAttribute(k_tq_moe_w2_grouped_imma<KB2, false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared),
                     cudaFuncSetAttribute(k_tq_moe_w1_grouped_1tok<KB1>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared),
                     cudaFuncSetAttribute(k_tq_moe_w2_grouped_1tok<KB2>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared),
                     cudaFuncSetAttribute(k_tq_moe_w1_grouped_fast<KB1>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared),
@@ -2139,15 +2337,47 @@ void nc_tq_experts_gpu_grouped_impl(
         const size_t i_cs   = nc_act_img_col_bytes(inter_dim);
         const unsigned gy_grp = (unsigned)((n_groups > 65535) ? 65535 : n_groups);
 
-        dim3 g1((unsigned)(inter_dim >> 7), gy_grp);
-        k_tq_moe_w1_grouped_imma<KB1><<<g1, 256, 0, stream>>>(
-            latent_act_scratch, d_groups, d_group_tok_ids, n_groups, inter_act_scratch,
-            latent_dim, inter_dim, l_cs, i_cs, i_dsz, clamp_scale, had_w2, d_had_w2_signs);
-
-        dim3 g2((unsigned)((latent_dim + 63) / 64), gy_grp);
-        k_tq_moe_w2_grouped_imma<KB2><<<g2, 128, 0, stream>>>(
-            inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum,
-            latent_dim, inter_dim, i_cs);
+        const dim3 g1((unsigned)(inter_dim >> 7), gy_grp);
+        const dim3 g2((unsigned)((latent_dim + 63) / 64), gy_grp), g2w((unsigned)(latent_dim >> 7), gy_grp);
+        const bool wide = n_tokens > 32;  // a group cannot hold more tokens than the piece
+        if (had_w1) {
+            k_tq_moe_w1_grouped_imma<KB1, false, true><<<g1, 256, 0, stream>>>(
+                latent_act_scratch, d_groups, d_group_tok_ids, n_groups, inter_act_scratch,
+                latent_dim, inter_dim, l_cs, i_cs, i_dsz, clamp_scale, had_w2, d_had_w2_signs);
+            if (wide) {
+                k_tq_moe_w1_grouped_imma<KB1, true, true><<<g1, 256, 0, stream>>>(
+                    latent_act_scratch, d_groups, d_group_tok_ids, n_groups, inter_act_scratch,
+                    latent_dim, inter_dim, l_cs, i_cs, i_dsz, clamp_scale, had_w2, d_had_w2_signs);
+            }
+        } else {
+            k_tq_moe_w1_grouped_imma<KB1, false, false><<<g1, 256, 0, stream>>>(
+                latent_act_scratch, d_groups, d_group_tok_ids, n_groups, inter_act_scratch,
+                latent_dim, inter_dim, l_cs, i_cs, i_dsz, clamp_scale, had_w2, d_had_w2_signs);
+            if (wide) {
+                k_tq_moe_w1_grouped_imma<KB1, true, false><<<g1, 256, 0, stream>>>(
+                    latent_act_scratch, d_groups, d_group_tok_ids, n_groups, inter_act_scratch,
+                    latent_dim, inter_dim, l_cs, i_cs, i_dsz, clamp_scale, had_w2, d_had_w2_signs);
+            }
+        }
+        if (had_w2) {
+            k_tq_moe_w2_grouped_imma<KB2, false, true><<<g2, 128, 0, stream>>>(
+                inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum,
+                latent_dim, inter_dim, i_cs);
+            if (wide) {
+                k_tq_moe_w2_grouped_imma<KB2, true, true><<<g2w, 256, 0, stream>>>(
+                    inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum,
+                    latent_dim, inter_dim, i_cs);
+            }
+        } else {
+            k_tq_moe_w2_grouped_imma<KB2, false, false><<<g2, 128, 0, stream>>>(
+                inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum,
+                latent_dim, inter_dim, i_cs);
+            if (wide) {
+                k_tq_moe_w2_grouped_imma<KB2, true, false><<<g2w, 256, 0, stream>>>(
+                    inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum,
+                    latent_dim, inter_dim, i_cs);
+            }
+        }
         s_tq_imma_launches.fetch_add(1, std::memory_order_relaxed);
         return;
     }

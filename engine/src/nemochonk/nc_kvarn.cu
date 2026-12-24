@@ -323,6 +323,75 @@ k_mqa_attn_kvarn_mqa16(const __nv_bfloat16* __restrict__ q,
 }
 
 #if !defined(STRATA_USE_HIP)
+__device__ __forceinline__ half2 kv_h2(uint32_t bits) {
+    half2 h;
+    memcpy(&h, &bits, sizeof(h));
+    return h;
+}
+
+// Rare FP32 decode for rows whose values leave the FP16 range; out of line so its registers don't weigh on the kernel.
+__device__ __noinline__ uint4 kv_decode8_h2_clamped(const strata::kernels::KvarnAttnPool* kp, bool is_v, int cell, int phys_blk, int d0) {
+    return strata::kernels::kv_kvarn_decode8_h2(*kp, is_v, 256, cell, phys_blk, 0, d0, -1);
+}
+
+// kv_kvarn_decode8_h2(kp, IS_V, 256, cell, phys_blk, 0, d0, stg_slot) in packed FP16: the codes and scales are at most FP16
+// already, and format conversions (I2F, F2F) run at a quarter of the rate of HFMA2, two values per instruction.
+// If any of the 8 values leaves the FP16 range, the FP32 path with its +-65504 clamp decodes them instead.
+template <bool IS_V>
+__device__ __forceinline__ uint4 kv_decode8_h2_packed(const strata::kernels::KvarnAttnPool& kp,
+                                                      const strata::kernels::KvarnAttnPool* kp_desc, int cell, int phys_blk,
+                                                      int d0, int stg_slot) {
+    using namespace strata::kernels;
+    if (stg_slot >= 0) {
+        const uint16_t* stage = IS_V ? kp.v_kvarn_stage : kp.k_kvarn_stage;
+        const size_t off = (((size_t)stg_slot * KVARN_GROUP + (size_t)(cell & (KVARN_GROUP - 1))) * (size_t)kp.n_head_kv) * 256u;
+        return __ldg(reinterpret_cast<const uint4*>(stage + off + (size_t)d0));
+    }
+    const int bits = IS_V ? (int)kp.v_bits : (int)kp.k_bits;
+    const int n_kv_heads = (int)kp.n_head_kv;
+    const int sl    = d0 >> 7;
+    const int d_in  = d0 & (KVARN_RECORD_DIM - 1);
+    const int ps    = (int)kp.page_size;
+    const int g     = cell >> 7;
+    const size_t row_idx = (((size_t)phys_blk * (size_t)ps + (size_t)(cell & (ps - 1))) * (size_t)n_kv_heads) * 2u + (size_t)sl;
+    const uint8_t* row_ptr = (IS_V ? kp.v_kvarn : kp.k_kvarn) + row_idx * (size_t)kv_kvarn_slice_bytes(bits);
+    const int grp32 = d_in >> 5, sub8 = (d_in >> 3) & 3;
+    uint64_t pack;
+    if (bits == 5) {
+        const uint32_t* p32 = reinterpret_cast<const uint32_t*>(row_ptr + grp32 * 20) + sub8;
+        const uint32_t w_lo = __ldg(p32), w_hi = __ldg(p32 + 1);
+        pack = (((uint64_t)w_hi << 32) | (uint64_t)w_lo) >> (sub8 * 8);
+    } else if (bits == 4) {
+        pack = (uint64_t)__ldg(reinterpret_cast<const uint32_t*>(row_ptr + (d_in >> 1)));
+    } else {
+        const uint32_t* p32 = reinterpret_cast<const uint32_t*>(row_ptr + grp32 * 24) + sub8 + (sub8 >> 1);
+        const uint32_t w_lo = __ldg(p32), w_hi = __ldg(p32 + 1);
+        pack = (((uint64_t)w_hi << 32) | (uint64_t)w_lo) >> ((sub8 & 1) << 4);
+    }
+    const uint16_t* gm = kp.kvarn_grp_meta + (((size_t)g * (size_t)n_kv_heads) * 2u + (size_t)sl) * (size_t)(3 * KVARN_RECORD_DIM);
+    const uint4 ga = __ldg(reinterpret_cast<const uint4*>(gm + (IS_V ? 2 * KVARN_RECORD_DIM : 0) + d_in));  // V: factor, K: scale
+    const uint4 gb = IS_V ? make_uint4(0u, 0u, 0u, 0u) : __ldg(reinterpret_cast<const uint4*>(gm + KVARN_RECORD_DIM + d_in));  // K: zero point
+    const uint32_t tw = __ldg(reinterpret_cast<const uint32_t*>(kp.kvarn_tok_meta + row_idx * 4) + (IS_V ? 1 : 0));
+    const half2 t0 = kv_h2((tw & 0xFFFFu) * 0x10001u);                 // K: row factor, V: row scale
+    const half2 t1 = kv_h2((tw >> 16) * 0x10001u);                     // V: row zero point
+    const half2 k1024 = kv_h2(0x64006400u);
+    const uint32_t mask = (1u << bits) - 1u;
+    const uint32_t aw[4] = {ga.x, ga.y, ga.z, ga.w}, bw[4] = {gb.x, gb.y, gb.z, gb.w};
+    uint32_t ow[4];
+    uint32_t non_finite = 0u;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t c = (uint32_t)(pack >> (2 * j * bits));
+        // 0x6400 is 1024.0 with a unit in the last place of 1: OR in the code, subtract 1024 (exact)
+        const half2 q = __hsub2(kv_h2(0x64006400u | (c & mask) | (((c >> bits) & mask) << 16)), k1024);
+        const half2 v = IS_V ? __hmul2(__hfma2(q, t0, t1), kv_h2(aw[j])) : __hmul2(__hfma2(q, kv_h2(aw[j]), kv_h2(bw[j])), t0);
+        memcpy(&ow[j], &v, sizeof(v));
+        non_finite |= (ow[j] & 0x7FFF7FFFu) + 0x04000400u;  // sets bit 15 / 31 if the half is Inf or NaN
+    }
+    if ((non_finite & 0x80008000u) != 0u) return kv_decode8_h2_clamped(kp_desc, IS_V, cell, phys_blk, d0);
+    return make_uint4(ow[0], ow[1], ow[2], ow[3]);
+}
+
 // FP16 Tensor-Core MQA FlashAttention for KVarN prefill (T > 16, n_splits == 1, sm_75+).
 // 8 warps (256 threads), 16 Q heads x 32 KV rows per tile, head_dim = 256.
 // Uses mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 with FP32 accumulation, per-head Q max-abs scaling,
@@ -475,7 +544,7 @@ k_mqa_attn_kvarn_mqa16_tc(const __nv_bfloat16* __restrict__ q,
             const int r = wid * 4 + rr;
             const int pos = s_pos[r];
             const uint4 kh = (pos >= 0)
-                ? strata::kernels::kv_kvarn_decode8_h2(kp, false, 256, pos, s_phys[r], 0, d0, s_stg[r])
+                ? kv_decode8_h2_packed<false>(kp, kp_desc, pos, s_phys[r], d0, s_stg[r])
                 : make_uint4(0u, 0u, 0u, 0u);
             reinterpret_cast<uint4*>(s_buf.kv[r])[lane] = kh;
         }
@@ -532,7 +601,7 @@ k_mqa_attn_kvarn_mqa16_tc(const __nv_bfloat16* __restrict__ q,
             const int r = wid * 4 + rr;
             const int pos = s_pos[r];
             const uint4 vh = (pos >= 0)
-                ? strata::kernels::kv_kvarn_decode8_h2(kp, true, 256, pos, s_phys[r], 0, d0, s_stg[r])
+                ? kv_decode8_h2_packed<true>(kp, kp_desc, pos, s_phys[r], d0, s_stg[r])
                 : make_uint4(0u, 0u, 0u, 0u);
             reinterpret_cast<uint4*>(s_buf.kv[r])[lane] = vh;
         }

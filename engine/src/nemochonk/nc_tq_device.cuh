@@ -111,6 +111,56 @@ __device__ __forceinline__ void tq_store_q8_block_32(float v, int blk, int lane,
     }
 }
 
+__device__ __forceinline__ uint32_t tq_warp_max_u32(uint32_t v) {
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        const uint32_t o = __shfl_xor_sync(0xFFFFFFFFu, v, d);
+        if (o > v) v = o;
+    }
+    return v;
+}
+
+// Rotated Q8_1 block writer: one scale over all 128 values, stored identically in all four
+// 32-element sub-blocks. Abs-bit max catches NaN and Inf in the same reduction; the four
+// per-32 int8 sums (|sum| <= 4064) are biased by +128 and packed two per uint32 so 32-lane
+// addition never carries across bit 16 (3 warp reductions = 15 shuffles instead of 60).
+__device__ __forceinline__ void tq_store_q8_block_128(const float (&v)[4], int qblk0, int lane,
+                                                      uint8_t* act_img, int K, size_t dsz) {
+    uint32_t ab = __float_as_uint(v[0]) & 0x7FFFFFFFu;
+    #pragma unroll
+    for (int k = 1; k < 4; ++k) {
+        const uint32_t bk = __float_as_uint(v[k]) & 0x7FFFFFFFu;
+        if (bk > ab) ab = bk;
+    }
+    ab = tq_warp_max_u32(ab);
+    const float amax = __uint_as_float(ab);
+    const bool live = (ab < 0x7F800000u) && (amax >= 1e-30f);
+    const float id = live ? (127.0f / amax) : 0.0f;
+
+    int q[4];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float r = live ? fminf(127.0f, fmaxf(-127.0f, v[k] * id)) : 0.0f;
+        q[k] = live ? __float2int_rn(r) : 0;
+        reinterpret_cast<int8_t*>(act_img)[((qblk0 + k) << 5) + lane] = (int8_t)q[k];
+    }
+    const uint32_t p01 = (uint32_t)(q[0] + 128) | ((uint32_t)(q[1] + 128) << 16);
+    const uint32_t p23 = (uint32_t)(q[2] + 128) | ((uint32_t)(q[3] + 128) << 16);
+    const uint32_t s01 = (uint32_t)tq_warp_sum_i32((int)p01);
+    const uint32_t s23 = (uint32_t)tq_warp_sum_i32((int)p23);
+    if (lane == 0) {
+        const float d = live ? (amax / 127.0f) : 0.0f;
+        const int sq0 = (int)(s01 & 0xFFFFu) - 4096;
+        const int sq1 = (int)(s01 >> 16) - 4096;
+        const int sq2 = (int)(s23 & 0xFFFFu) - 4096;
+        const int sq3 = (int)(s23 >> 16) - 4096;
+        float* dp = reinterpret_cast<float*>(act_img + K) + qblk0;
+        float* sp = reinterpret_cast<float*>(act_img + K + dsz) + qblk0;
+        *reinterpret_cast<float4*>(dp) = make_float4(d, d, d, d);
+        *reinterpret_cast<float4*>(sp) = make_float4(d * (float)sq0, d * (float)sq1, d * (float)sq2, d * (float)sq3);
+    }
+}
+
 template <bool Smem, typename T>
 __device__ __forceinline__ T tq_ld_act(const T* p) {
     if constexpr (Smem) return *p;
@@ -154,9 +204,13 @@ k_tq_quant_bf16_to_act_img(const __nv_bfloat16* __restrict__ x,
 
     uint8_t* xc = act_img + (size_t)t * col_bytes;
     const int qblk0 = b128 << 2;
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        tq_store_q8_block_32(v[k], qblk0 + k, lane, xc, K, dsz);
+    if (had_rotate) {
+        tq_store_q8_block_128(v, qblk0, lane, xc, K, dsz);
+    } else {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            tq_store_q8_block_32(v[k], qblk0 + k, lane, xc, K, dsz);
+        }
     }
 }
 
@@ -1135,9 +1189,13 @@ k_tq_moe_w1_batched(const uint8_t* __restrict__ latent_act_img,
             }
             uint8_t* dst = inter_act_img + (size_t)task * i_cs;
             const int qblk0 = row_block >> 5;
-            #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                tq_store_q8_block_32(v[k], qblk0 + k, lane, dst, I, i_dsz);
+            if (had_w2) {
+                tq_store_q8_block_128(v, qblk0, lane, dst, I, i_dsz);
+            } else {
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    tq_store_q8_block_32(v[k], qblk0 + k, lane, dst, I, i_dsz);
+                }
             }
         }
         __syncthreads();

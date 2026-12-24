@@ -229,6 +229,14 @@ bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_
                        float* ssm_state, __nv_bfloat16* out,
                        int T, int n_heads, float decay_lower_bound, cudaStream_t stream,
                        bool neg_exp_a_prebaked = false, bool hh_outer = false);
+size_t nc_gdp_wy_workspace_bytes_legacy(int max_sub_T, int n_heads);
+bool nc_gdp_wy_prefill_legacy(cublasHandle_t cublas, void* workspace, size_t workspace_bytes,
+                              const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
+                              const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
+                              const float* A_log, const float* dt_bias,
+                              float* ssm_state, __nv_bfloat16* out,
+                              int T, int n_heads, float decay_lower_bound, cudaStream_t stream,
+                              bool neg_exp_a_prebaked = false, bool hh_outer = false);
 
 void nc_gdp_o_norm_gated(const __nv_bfloat16* x, const __nv_bfloat16* z,
                          const __nv_bfloat16* w, __nv_bfloat16* out,
@@ -592,5 +600,11 @@ void nc_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val, cud
 void nc_route_down_fused(const float* streams, const float* read_param, const __nv_bfloat16* norm_w, const __nv_bfloat16* Wg, const __nv_bfloat16* Wd,
                          float* router, __nv_bfloat16* latent, int NG, int ND, float eps, cudaStream_t stream);
 void nc_rmsnorm_up_fused(const __nv_bfloat16* in, const __nv_bfloat16* nw, const __nv_bfloat16* Wu, __nv_bfloat16* out, int N, float eps, cudaStream_t stream);
+
+// Vectorized (uint4) BF16 <-> FP16 casts (byte-identical to scalar reference) and scalar reference launchers for unit tests.
+void nc_kq_bf16_to_f16(const __nv_bfloat16* in, __half* out, int64_t n, cudaStream_t stream);
+void nc_kq_f16_to_bf16(const __half* in, __nv_bfloat16* out, int64_t n, cudaStream_t stream);
+void nc_kq_bf16_to_f16_ref(const __nv_bfloat16* in, __half* out, int64_t n, cudaStream_t stream);
+void nc_kq_f16_to_bf16_ref(const __half* in, __nv_bfloat16* out, int64_t n, cudaStream_t stream);
 
 }  // namespace strata::nemochonk
