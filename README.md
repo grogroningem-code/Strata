@@ -8,7 +8,7 @@ This fork of [Strata](https://github.com/Niko1221/Strata) runs agentionai's Gyro
 | Gyro-M-Fast | 2x RTX 2080 Ti 22 GB, Linux | 8 | 315 |
 | Gyro-S | RTX 4090 Laptop 16 GB, Windows, 58% of the experts on the card | 1 | 107 |
 
-All without a drafter. Both machines read long prompts at about 2,500 to 2,700 tokens/s with one chat.
+All without a drafter. With one chat, the two 2080 Tis read long prompts at about 3,240 tokens/s and the laptop at about 3,870.
 
 It's experimental. The code starts from Strata commit 1503ce9f3 rather than the newest release, nobody upstream has reviewed it, and it needs an NVIDIA card. Looking for the normal Strata app with its installer and the other models? That's [Niko1221/Strata](https://github.com/Niko1221/Strata).
 
@@ -52,7 +52,7 @@ Each chat can grow to 400,000 tokens. All experts stay on the cards. `--reasonin
 
 ### One 16 GB card, Windows
 
-    build\strata-nemochonk.exe --model NemoChonk-Nano-95B-A7B-Gyro-S.gguf --port 8080 --gpus 1 --parallel 1 --ctx 163840 --cuda-graph 1 --kv kvarn65 --kv-idx q8 --kv-resident 32768 --reasoning none --temp 1 --top-p 1 --min-p 0.005
+    build\strata-nemochonk.exe --model NemoChonk-Nano-95B-A7B-Gyro-S.gguf --port 8080 --gpus 1 --parallel 1 --ctx 163840 --chunk 4096 --cuda-graph 1 --kv kvarn65 --kv-idx q8 --kv-resident 32768 --reasoning none --temp 1 --top-p 1 --min-p 0.005
 
 Close programs that use the graphics card first. Then chat for a few minutes and restart the server once. **The 107 needs that restart:** the engine counts which experts your chats use, saves the counts next to the model in a file ending in `.eprof`, and loads the busiest experts first at the next start. My runs used a file learned from 16 other prompts (12 prose, 4 code).
 
@@ -61,7 +61,7 @@ If you get less:
 - Send one chat at a time. I haven't measured several on this laptop.
 - Look for `--cuda-graph: coalesced decode / verify segments and T=1 experts run as CUDA graphs` in the startup log. Without that line the flag is off.
 - Look for `eprof=1` in the `Loaded in` line; `eprof=0` means there's no saved expert file yet.
-- Check `experts=... (296/512 slots/MoE = 57.8%)`. More free card memory means more experts on the card.
+- Check the `experts=...` part of the `GPU 0` line. My runs had 296 of 512 experts per layer on the card (57.8%) with the default pieces, and 284 (55.5%) with `--chunk 4096`. More free card memory means more experts on the card.
 - `cold-expert GPU prefill ON, decode(T<=8) ON` should follow the PCIe probe, which showed 23.8 GB/s here. I haven't tried a slower link.
 
 ## Thinking guard
@@ -110,22 +110,37 @@ The drafter always proposes its most likely word. `--mtp-draft-temp 1` makes it 
 
 ## Prompt reading speed
 
-Two RTX 2080 Ti, Linux, Gyro-M-Fast, one chat: 2,667 and 2,672 tokens/s for prompts of 16,000 and 15,500 tokens, average of three starts. The version of 22 December was just as fast there.
+The code of 24 December reads long prompts 21% to 54% faster than the version I published the night before. All numbers are tokens/s with one chat and no drafting; each machine ran the command from this guide, except that the 2080 Tis also had `--expert-profile off`.
 
-RTX 4090 Laptop 16 GB, Windows, Gyro-S, one chat, the [Windows command](#one-16-gb-card-windows):
+| | Before | Now | Starts now |
+|---|---:|---:|---:|
+| 2x RTX 2080 Ti, Gyro-M-Fast, 16,000 tokens | 2,512 | 3,228 to 3,268 | 3 |
+| 2x RTX 2080 Ti, Gyro-M-Fast, 70,000 tokens | 2,212 | 3,227 to 3,253 | 3 |
+| RTX 4090 Laptop 16 GB, Gyro-S, 16,000 tokens | not measured | 3,902 to 3,960 | 3 |
+| RTX 4090 Laptop 16 GB, Gyro-S, 48,000 tokens | 2,517 | 3,863 to 3,874 | 3 |
 
-| Prompt length | Speed or time | Runs |
+Two of those gains come from settings. `--kv-idx q8` matters on RTX 20 cards, because they can search the 8-bit index with their integer units and have no fast path for the uncompressed one; the "before" runs there used the uncompressed index. (An older test of mine, on 23 December, read 16,000 tokens at 2,667, so count that row as a gain of 21% to 29%.) On the laptop, `--chunk 4096` reads 4,096 tokens per step. Steps of 2,048 were 4% slower and 8,192 gained less than 1%.
+
+The rest is new GPU code:
+
+- The experts use one input scale per 128 values, so a step does less work per expert.
+- The recurrent layers got a new program for steps of 512 tokens or more.
+- The attention unpacks the `kvarn` cache in pairs of 16-bit numbers, and falls back to the old 32-bit code when a value doesn't fit.
+- The 2,048 chosen tokens come out of a bitmap instead of a sort. Same list, less time.
+
+Writing speed didn't move: about 104 tokens/s with one chat and 306 to 326 with eight on the 2080 Tis, 101 to 104 on the laptop after a 48,000-token prompt.
+
+It costs a little accuracy. Against the version before, KL divergence on a novel is 0.0036 on the 2080 Tis, where running the old code twice gives 0.0032. On the laptop it's 0.0041 against 0.0038 for the step before the new expert scales. The attention change added nothing I could measure.
+
+Short prompts, on the laptop with the code of 23 December and default steps (I haven't repeated these):
+
+| Prompt length | Time | Runs |
 |---|---:|---:|
 | about 11 tokens | 120 ms | 15 |
 | about 26 tokens | 110 ms | 5 |
 | about 46 tokens | 134 ms | 11 |
 | about 100 tokens | 170 ms | 12 |
 | about 240 tokens | 208 ms | 12 |
-| 16,000 tokens, first prompt after a start | 2,183 tokens/s | 3 |
-| 15,500 tokens, second prompt | 2,581 tokens/s | 3 |
-| 48,000 tokens | 2,531 tokens/s | 3 |
-
-These are averages, measured with the Gyro-S file of 21 December. agentionai has since replaced it with a better one of the same size; two starts with that file wrote prose at 107 and 108 tokens/s and read 48,000 tokens at 2,481 tokens/s. The short prompts ran on a build half an hour older than the published one. The version of 22 December read the 16,000-token prompts at 360 and 498 tokens/s with its default settings.
 
 ## What makes it fast on a 16 GB card
 
@@ -220,7 +235,7 @@ Short windows hide the damage: plain 4 bits looks free at 8,192 tokens and isn't
 
 So you get 1.18 GiB back across the two cards, and a very long chat writes 2% faster. Short chats don't change: those differences sit inside the noise. The quality cost is small but shows up on all four texts. Reading the long text took about 75 seconds either way.
 
-I haven't run it on the RTX 4090 Laptop or with eight long chats at once, so the commands in this guide still say `q8`. The speeds in this table are from before the changes of 24 December. Apart from the first one, the KL values for `q8` come from earlier builds.
+I haven't run it on the RTX 4090 Laptop or with eight long chats at once, so the commands in this guide still say `q8`. The speeds in this table are from before the changes of 24 December, and I haven't repeated the comparison with the new reading code. Apart from the first one, the KL values for `q8` come from earlier builds.
 
 ## What to know first
 
