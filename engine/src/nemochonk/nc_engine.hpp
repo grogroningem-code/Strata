@@ -488,6 +488,7 @@ public:
     int debug_slot_mtp_pos(int slot) const;  // -1 for a bad slot
     void debug_set_kv_register_fail_pos(int slot, int fail_pos, int fail_layer = -1);
     void debug_set_expert_stream_delay_ms(int delay_ms);
+    void debug_set_streams_in_delay_ms(int delay_ms);
     // Test-only cold-expert prefill streaming hook: fault_mask bits: 1=reuse buffer early,
     // 2=compute before copy done, 4=drop last round, 8=force legacy 2-buffer path.
     void debug_set_cold_stream_test_mode(int copy_delay_ms, int fault_mask);

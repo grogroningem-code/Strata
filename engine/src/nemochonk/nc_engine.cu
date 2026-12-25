@@ -626,6 +626,7 @@ struct GpuCtx {
     bool            h2d_groups_pending = false;
     bool            latents_on_host = false;   // h_latent_in holds the latents of the queued layer
     cudaEvent_t     ev_emb_h2d[2] = {};
+    cudaEvent_t     ev_streams_in = nullptr;  // this card has taken over the previous card's wide streams
     float*         h_latent_cpu_ring[CPU_OUT_RING] = {};
     cudaEvent_t    cpu_ring_ev[CPU_OUT_RING] = {};
     bool           cpu_ring_busy[CPU_OUT_RING] = {};
@@ -917,6 +918,7 @@ struct GpuCtx {
         for (int b = 0; b < 2; ++b) {
             if (ev_emb_h2d[b]) { cudaEventDestroy(ev_emb_h2d[b]); ev_emb_h2d[b] = nullptr; }
         }
+        if (ev_streams_in) { cudaEventDestroy(ev_streams_in); ev_streams_in = nullptr; }
         if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
         if (expert_stream) { cudaStreamDestroy(expert_stream); expert_stream = nullptr; }
         if (copy_stream) { cudaStreamDestroy(copy_stream); copy_stream = nullptr; }
@@ -1065,6 +1067,8 @@ struct NcEngine::Impl {
     uint16_t* h_emb_stage[2] = {};         // double-buffered pinned embedding staging
     int       emb_stage_gpu[2] = {-1, -1}; // GPU index whose ev_emb_h2d[b] guards h_emb_stage[b]
     float*    h_streams_bridge = nullptr;  // pinned
+    int       streams_bridge_gpu = -1;     // card whose ev_streams_in guards h_streams_bridge
+    int       debug_streams_in_delay_ms = 0;  // test only: the next card takes the wide streams this much later
     bool p2p_ok = false;
     std::vector<bool> p2p_pair; // p2p_pair[gi] = true if GPU gi-1 <-> GPU gi supports peer access
     bool taps_dumped = false;
@@ -5422,6 +5426,37 @@ struct NcEngine::Impl {
         }
     }
 
+    // Every path that writes h_streams_bridge (ps.h_bridge[0] is the same memory) calls this first.
+    void sync_streams_bridge() {
+        if (streams_bridge_gpu >= 0) cudaEventSynchronize(gpus[(size_t)streams_bridge_gpu].ev_streams_in);
+        streams_bridge_gpu = -1;
+    }
+
+    // Hands the wide streams of card gi - 1 to card gi. The next piece overwrites h_streams_bridge (or, with P2P, the
+    // previous card's d_streams) while card gi may still be one piece behind, so the copy into card gi must end first.
+    bool pass_streams_to_card(int gi, size_t sbytes, std::string& err) {
+        auto& g = gpus[(size_t)gi];
+        auto& gprev = gpus[(size_t)(gi - 1)];
+        NC_CUDA_CHECK(cudaSetDevice(gprev.dev_id));
+        NC_CUDA_CHECK(cudaStreamSynchronize(gprev.stream));
+        if (p2p_pair[(size_t)gi]) {
+            NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+            debug_expert_stream_delay(g, debug_streams_in_delay_ms, g.stream);
+            NC_CUDA_CHECK(cudaMemcpyPeerAsync(g.d_streams, g.dev_id, gprev.d_streams, gprev.dev_id, sbytes, g.stream));
+            NC_CUDA_CHECK(cudaEventRecord(g.ev_streams_in, g.stream));
+            NC_CUDA_CHECK(cudaStreamWaitEvent(gprev.stream, g.ev_streams_in, 0));
+        } else {
+            sync_streams_bridge();
+            NC_CUDA_CHECK(cudaMemcpy(h_streams_bridge, gprev.d_streams, sbytes, cudaMemcpyDeviceToHost));
+            NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+            debug_expert_stream_delay(g, debug_streams_in_delay_ms, g.stream);
+            NC_CUDA_CHECK(cudaMemcpyAsync(g.d_streams, h_streams_bridge, sbytes, cudaMemcpyHostToDevice, g.stream));
+            NC_CUDA_CHECK(cudaEventRecord(g.ev_streams_in, g.stream));
+            streams_bridge_gpu = gi;
+        }
+        return true;
+    }
+
     // Per-slot MTP forward (T=1 for drafting/boundary, T=chunk-1 for fast prefill KV catchup)
     void run_mtp_batch_slot(SlotState& sl, GpuCtx& gl, const NcConfig& cfg, const int* tok_ids, const __nv_bfloat16* prev_h,
                             int T, __nv_bfloat16* out_h, bool overlap_cpu, int promote_thresh, NcStats& stats,
@@ -5662,6 +5697,7 @@ void NcEngine::unload() {
         if (impl_->h_emb_stage[b]) { cudaFreeHost(impl_->h_emb_stage[b]); impl_->h_emb_stage[b] = nullptr; }
         impl_->emb_stage_gpu[b] = -1;
     }
+    impl_->streams_bridge_gpu = -1;
     if (impl_->h_streams_bridge) { cudaFreeHost(impl_->h_streams_bridge); impl_->h_streams_bridge = nullptr; }
     impl_->cpu_pool.reset();
     impl_->copy_crew.reset();
@@ -6454,6 +6490,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_expert_ready, cudaEventDisableTiming));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_expert_done, cudaEventDisableTiming));
 #endif
+        NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_streams_in, cudaEventDisableTiming));
         for (int b = 0; b < 2; ++b) {
             NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_emb_h2d[b], cudaEventDisableTiming));
         }
@@ -8031,6 +8068,10 @@ void NcEngine::debug_set_expert_stream_delay_ms(int delay_ms) {
     impl_->debug_expert_stream_delay_ms = delay_ms;
 }
 
+void NcEngine::debug_set_streams_in_delay_ms(int delay_ms) {
+    if (impl_) impl_->debug_streams_in_delay_ms = delay_ms;
+}
+
 void NcEngine::debug_set_cold_stream_test_mode(int copy_delay_ms, int fault_mask) {
     if (!impl_) return;
     impl_->debug_cold_stream_delay_ms = std::max(0, copy_delay_ms);
@@ -9020,20 +9061,7 @@ bool NcEngine::forward_input_impl(int slot, const int* token_ids, const uint16_t
             NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
 
             if (gi > 0) {
-                auto& gprev = impl_->gpus[(size_t)(gi - 1)];
-                size_t sbytes = (size_t)chunk * R * H * sizeof(float);
-                if (impl_->p2p_pair[(size_t)gi]) {
-                    cudaSetDevice(gprev.dev_id);
-                    cudaStreamSynchronize(gprev.stream);
-                    cudaSetDevice(g.dev_id);
-                    NC_CUDA_CHECK(cudaMemcpyPeerAsync(g.d_streams, g.dev_id, gprev.d_streams, gprev.dev_id, sbytes, g.stream));
-                } else {
-                    cudaSetDevice(gprev.dev_id);
-                    cudaStreamSynchronize(gprev.stream);
-                    NC_CUDA_CHECK(cudaMemcpy(impl_->h_streams_bridge, gprev.d_streams, sbytes, cudaMemcpyDeviceToHost));
-                    cudaSetDevice(g.dev_id);
-                    NC_CUDA_CHECK(cudaMemcpyAsync(g.d_streams, impl_->h_streams_bridge, sbytes, cudaMemcpyHostToDevice, g.stream));
-                }
+                if (!impl_->pass_streams_to_card(gi, (size_t)chunk * R * H * sizeof(float), err)) return false;
             }
 
             const int b0 = placement_.block_start[(size_t)gi];
@@ -9580,20 +9608,7 @@ bool NcEngine::forward_batch_impl(const std::vector<NcBatchItem>& items,
         NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
 
         if (gi > 0) {
-            auto& gprev = impl_->gpus[(size_t)(gi - 1)];
-            size_t sbytes = (size_t)T_total * R * H * sizeof(float);
-            if (impl_->p2p_pair[(size_t)gi]) {
-                cudaSetDevice(gprev.dev_id);
-                cudaStreamSynchronize(gprev.stream);
-                cudaSetDevice(g.dev_id);
-                NC_CUDA_CHECK(cudaMemcpyPeerAsync(g.d_streams, g.dev_id, gprev.d_streams, gprev.dev_id, sbytes, g.stream));
-            } else {
-                cudaSetDevice(gprev.dev_id);
-                cudaStreamSynchronize(gprev.stream);
-                NC_CUDA_CHECK(cudaMemcpy(impl_->h_streams_bridge, gprev.d_streams, sbytes, cudaMemcpyDeviceToHost));
-                cudaSetDevice(g.dev_id);
-                NC_CUDA_CHECK(cudaMemcpyAsync(g.d_streams, impl_->h_streams_bridge, sbytes, cudaMemcpyHostToDevice, g.stream));
-            }
+            if (!impl_->pass_streams_to_card(gi, (size_t)T_total * R * H * sizeof(float), err)) return false;
         }
 
         const int b0 = placement_.block_start[(size_t)gi];
@@ -9989,6 +10004,7 @@ bool NcEngine::forward_input_pipelined(int slot, const int* token_ids, const uin
     if (!impl_->ensure_kv_mapped_slot(sl, base_pos + T, cfg_, opts_, stats_, err)) return false;
     impl_->sync_emb_stage(0);
     impl_->sync_emb_stage(1);
+    impl_->sync_streams_bridge();
 
     std::vector<int> p_off;
     std::vector<int> p_len;
@@ -10368,6 +10384,7 @@ bool NcEngine::pipeline_launch_stage0(const std::vector<NcBatchItem>& items, int
     }
 
     impl_->sync_emb_stage();
+    impl_->sync_streams_bridge();
     for (int i = 0; i < T_total; ++i) {
         const auto& it = items[(size_t)i];
         auto& sl = impl_->slots[(size_t)it.slot];

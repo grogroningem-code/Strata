@@ -7224,6 +7224,48 @@ inline bool test_pipeline_kv_features_and_error(const std::string& model_dir) {
     return true;
 }
 
+// A prompt in several pieces on two cards, card 1 late: piece k + 1 must not overwrite piece k before card 1 has it.
+inline bool test_prompt_pieces_late_card1(const std::string& model_dir) {
+    bool two_phys = false;
+    const auto gids = pipe_test_detail::pick_pipeline_gpu_ids(two_phys);
+    if (gids.empty()) {
+        std::printf("[nc_batch_test] SKIP prompt_pieces_late_card1: no CUDA GPU available\n");
+        return true;
+    }
+    NcEngineOpts opts;
+    opts.model_dir = model_dir;
+    opts.gpu_ids = gids;
+    opts.split_block = 1;
+    opts.max_ctx = 512;
+    opts.max_slots = 2;
+    opts.max_chunk = 64;
+    opts.quiet = true;
+    NcEngine eng;
+    std::string err;
+    if (!eng.load(opts, err)) {
+        std::fprintf(stderr, "FAIL (prompt_pieces_late_card1): load: %s\n", err.c_str());
+        return false;
+    }
+    const int V = eng.config().vocab_size;
+    std::vector<int> toks(64 * 6);
+    for (size_t i = 0; i < toks.size(); ++i) toks[i] = 1 + (int)((i * 13 + 5) % (size_t)(V - 2));
+    std::vector<float> want, got;
+    for (int late = 0; late < 2; ++late) {
+        eng.debug_set_streams_in_delay_ms(late ? 8 : 0);
+        eng.reset_slot(0);
+        if (!eng.forward_tokens(toks.data(), (int)toks.size(), true, late ? &got : &want, nullptr, err)) {
+            std::fprintf(stderr, "FAIL (prompt_pieces_late_card1): forward: %s\n", err.c_str());
+            return false;
+        }
+    }
+    if (want != got) {
+        std::fprintf(stderr, "FAIL (prompt_pieces_late_card1): a late card 1 changed the result\n");
+        return false;
+    }
+    std::printf("[nc_batch_test] PASS prompt_pieces_late_card1 (%s)\n", two_phys ? "2 physical GPUs" : "2 stages on 1 GPU");
+    return true;
+}
+
 inline bool test_pipeline_fallbacks(const std::string& model_dir, const std::string& mtp_dir) {
     bool two_phys = false;
     const auto gids = pipe_test_detail::pick_pipeline_gpu_ids(two_phys);
@@ -9497,6 +9539,7 @@ inline int run_nc_batch_tests() {
             ok = ok && test_pipeline_parity_counts(tmp_pipe_moe_dir);
             ok = ok && test_pipeline_lifecycle(tmp_pipe_moe_dir);
             ok = ok && test_pipeline_kv_features_and_error(tmp_pipe_moe_dir);
+            ok = ok && test_prompt_pieces_late_card1(tmp_dir);  // no experts on card 1: nothing else waits for it
             ok = ok && test_pipeline_fallbacks(tmp_dir, tmp_mtp_dir);
             ok = ok && test_pipeline_prefill_piece_counts_and_kv(tmp_pipe_moe_dir);
             ok = ok && test_pipeline_prefill_yield(tmp_pipe_moe_dir);
